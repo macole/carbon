@@ -36,7 +36,8 @@ import {
   toast,
   toastError
 } from "@carbon/react";
-import { MODEL_RAW_KEEP_MAX_BYTES, requireAffected } from "@carbon/utils";
+import { MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils/const";
+import { requireAffected } from "@carbon/utils/require-affected";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ChangeEvent } from "react";
 import { useCallback } from "react";
@@ -290,7 +291,7 @@ const Documents = ({
                 <Tr>
                   <Td>
                     <HStack>
-                      <LuAxis3D className="text-emerald-500 w-6 h-6" />
+                      <LuAxis3D className="text-emerald-500 w-6 h-6 shrink-0" />
                       <Hyperlink
                         target="_blank"
                         to={
@@ -299,7 +300,9 @@ const Documents = ({
                             : ""
                         }
                       >
-                        {modelUpload.modelName}
+                        <span className="min-w-0 [overflow-wrap:anywhere]">
+                          {modelUpload.modelName}
+                        </span>
                       </Hyperlink>
                       <ModelOptimizedIndicator
                         modelPath={modelUpload.modelPath}

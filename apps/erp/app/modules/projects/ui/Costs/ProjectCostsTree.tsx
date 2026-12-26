@@ -9,6 +9,7 @@ import {
   PrefetchLink,
   Tooltip,
   TooltipContent,
+  MoneyText,
   TooltipTrigger
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
@@ -19,14 +20,14 @@ import { useParams } from "react-router";
 import { Empty } from "~/components";
 import { LevelLine, TreeView, useTree } from "~/components/TreeView";
 import { useCurrencyFormatter } from "~/hooks";
-import { path } from "~/utils/path";
 import type {
   ProjectCostFigures,
   ProjectElementType
-} from "../../projects.models";
-import { buildElementTree } from "../../projects.models";
-import { ElementTypeIcon } from "../Elements/ElementTypeIcon";
-import { useGovernmentContracting } from "../useGovernmentContracting";
+} from "~/modules/projects/projects.models";
+import { buildElementTree } from "~/modules/projects/projects.models";
+import { ElementTypeIcon } from "~/modules/projects/ui/Elements/ElementTypeIcon";
+import { useGovernmentContracting } from "~/modules/projects/ui/useGovernmentContracting";
+import { path } from "~/utils/path";
 import type { ProjectBurdenPoolRow } from "./ProjectBurdenByPool.ee";
 import ProjectBurdenByPool from "./ProjectBurdenByPool.ee";
 
@@ -100,9 +101,12 @@ export default function ProjectCostsTree({
       isEager: true
     });
 
+  // Strings for the sentences (the burden tooltip, the preproduction note).
   const money = (value: number | null) =>
     value === null ? "—" : formatMoney.format(value);
   const preproductionAmount = money(preproduction);
+  const amount = (value: number | null) =>
+    value === null ? "—" : <MoneyText value={value} formatter={formatMoney} />;
 
   const figureCells = (figures: ProjectCostFigures, burden = 0) => {
     const actual = isGovernmentContracting
@@ -110,9 +114,9 @@ export default function ProjectCostsTree({
       : figures.actual;
     return (
       <>
-        <span className={WIDE_CELL}>{money(figures.plan)}</span>
-        <span className={FIGURE_CELL}>{money(figures.budget)}</span>
-        <span className={FIGURE_CELL}>{money(figures.committed)}</span>
+        <span className={WIDE_CELL}>{amount(figures.plan)}</span>
+        <span className={FIGURE_CELL}>{amount(figures.budget)}</span>
+        <span className={FIGURE_CELL}>{amount(figures.committed)}</span>
         {burden !== 0 ? (
           <Tooltip>
             {/* relative z-10: above the row's stretched name link, or the
@@ -124,7 +128,7 @@ export default function ProjectCostsTree({
                   "relative z-10 underline decoration-dotted"
                 )}
               >
-                {money(actual)}
+                {amount(actual)}
               </span>
             </TooltipTrigger>
             <TooltipContent>
@@ -132,10 +136,10 @@ export default function ProjectCostsTree({
             </TooltipContent>
           </Tooltip>
         ) : (
-          <span className={FIGURE_CELL}>{money(actual)}</span>
+          <span className={FIGURE_CELL}>{amount(actual)}</span>
         )}
         {isGovernmentContracting && (
-          <span className={WIDEST_CELL}>{money(figures.unallowable)}</span>
+          <span className={WIDEST_CELL}>{amount(figures.unallowable)}</span>
         )}
         <span
           className={cn(
@@ -145,9 +149,11 @@ export default function ProjectCostsTree({
               "text-red-500"
           )}
         >
-          {money(figures.remaining)}
+          {amount(figures.remaining)}
         </span>
-        <span className={WIDE_CELL}>{money(figures.estimateAtCompletion)}</span>
+        <span className={WIDE_CELL}>
+          {amount(figures.estimateAtCompletion)}
+        </span>
       </>
     );
   };

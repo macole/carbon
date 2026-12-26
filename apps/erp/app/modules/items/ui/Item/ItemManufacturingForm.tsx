@@ -12,7 +12,7 @@ import {
   CardTitle,
   useViewport
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useFetcher, useParams } from "react-router";
 import type { z } from "zod";
@@ -25,8 +25,8 @@ import {
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
 
+import { itemManufacturingValidator } from "~/modules/items/items.models";
 import type { action } from "~/routes/x+/part+/$itemId.details";
-import { itemManufacturingValidator } from "../../items.models";
 
 type ItemManufacturingFormProps = {
   initialValues: z.infer<typeof itemManufacturingValidator>;
@@ -92,7 +92,7 @@ const ItemManufacturingForm = ({
                 className="col-span-3 max-md:col-span-1"
               />
             )}
-            <CustomFormFields table="partReplenishment" />
+            <CustomFormFields table="itemReplenishment" />
           </div>
         </CardContent>
         <CardFooter className="flex justify-between">

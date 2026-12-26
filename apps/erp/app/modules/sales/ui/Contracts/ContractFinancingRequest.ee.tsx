@@ -2,6 +2,7 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
+import { Permissions } from "@carbon/database/access";
 import type { FinancingOverride } from "@carbon/ee/contract-financing";
 import {
   ESTIMATE_MAX_AGE_MONTHS,
@@ -39,9 +40,10 @@ import {
   Th,
   Thead,
   Tr,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { parseDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
@@ -53,6 +55,7 @@ import {
   Submit,
   TextArea
 } from "~/components/Form";
+import Money from "~/components/Money";
 import {
   useCurrencyDecimals,
   useCurrencyFormatter,
@@ -94,7 +97,7 @@ export default function ContractFinancingRequest({
   const personName = (id: string) =>
     people.find((person) => person.id === id)?.name ?? id;
   const permissions = usePermissions();
-  const canUpdate = permissions.has({ "sales.serviceContracts": "Edit" });
+  const canUpdate = permissions.has(Permissions.Sales.ServiceContracts.Edit);
   const fetcher = useFetcher();
   const editor = useDrawerItem<Sf1443OverridableLine>();
   const editing = editor.item;
@@ -120,7 +123,11 @@ export default function ContractFinancingRequest({
     fetcher.submit({ intent }, { method: "post", action });
 
   const amount = (value: number | boolean | undefined) =>
-    typeof value === "number" ? formatMoney.format(value) : "—";
+    typeof value === "number" ? (
+      <MoneyText value={value} formatter={formatMoney} />
+    ) : (
+      "—"
+    );
 
   const visibleLines = SF1443_LINES.filter(
     (line) =>
@@ -202,7 +209,7 @@ export default function ContractFinancingRequest({
                         <Td>{event.description}</Td>
                         <Td>{event.lineItemNumber ?? t`Whole contract`}</Td>
                         <Td className="text-right tabular-nums">
-                          {formatMoney.format(event.amount)}
+                          <Money value={event.amount} currency={currency} />
                         </Td>
                       </Tr>
                     ))}
@@ -272,7 +279,11 @@ export default function ContractFinancingRequest({
                           {amount(lines[line])}
                         </Td>
                         <Td className="text-right tabular-nums font-medium">
-                          {override ? formatMoney.format(override.value) : ""}
+                          {override ? (
+                            <Money value={override.value} currency={currency} />
+                          ) : (
+                            ""
+                          )}
                         </Td>
                         <Td>
                           {canOverride && (
@@ -298,7 +309,10 @@ export default function ContractFinancingRequest({
                 <Trans>Amount of this request</Trans>
               </span>
               <span className="tabular-nums">
-                {formatMoney.format(Number(request.requestedAmount))}
+                <Money
+                  value={Number(request.requestedAmount)}
+                  currency={currency}
+                />
               </span>
             </div>
             {request.approvedAmount !== null && (
@@ -307,7 +321,10 @@ export default function ContractFinancingRequest({
                   <Trans>Approved</Trans>
                 </span>
                 <span className="tabular-nums">
-                  {formatMoney.format(Number(request.approvedAmount))}
+                  <Money
+                    value={Number(request.approvedAmount)}
+                    currency={currency}
+                  />
                 </span>
               </div>
             )}
@@ -354,7 +371,7 @@ export default function ContractFinancingRequest({
               <Button
                 isDisabled={
                   !canUpdate ||
-                  !permissions.has({ "invoicing.payments": "Create" }) ||
+                  !permissions.has(Permissions.Invoicing.Payments.Create) ||
                   busy
                 }
                 isLoading={busy}

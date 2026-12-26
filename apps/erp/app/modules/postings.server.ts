@@ -9,11 +9,13 @@
 // permission first, on the input as its schema parses it; without a client it
 // runs as the system.
 
-import { ServerFnError } from "@carbon/api/errors";
 import {
   batchOperationsInput,
+  completeIssueWithDispositionInput,
   createInput,
+  MES_POSTING_PERMISSIONS,
   issueInput,
+  ownTimeRule,
   postInventoryAdjustmentInput,
   postMaintenanceEventInput,
   postPickingInput,
@@ -34,6 +36,7 @@ import * as production from "./production/production.service";
 import * as projects from "./projects/projects.service";
 import * as purchasing from "./purchasing/purchasing.service";
 import * as quality from "./quality/quality.server";
+import * as qualityService from "./quality/quality.service";
 import * as resources from "./resources/resources.service";
 import * as sales from "./sales/sales.service";
 import * as service from "./service/service.service";
@@ -41,10 +44,12 @@ import * as shared from "./shared/shared.service";
 import { invokePosting } from "./shared/shared.service";
 
 /**
- * The permission each posting checks a caller's client against. Checked by
- * `apps/erp/test/posting-permissions.test.ts`.
+ * The permission each posting checks a caller's client against; one MES calls
+ * is the very rule MES gates its route with. Checked by
+ * `apps/erp/app/modules/shared/shared.posting-permissions.test.ts`.
  */
 export const postingPermissions = {
+  ...MES_POSTING_PERMISSIONS,
   "post-sales-invoice": invoicing.postSalesInvoicePermission,
   "post-purchase-invoice": invoicing.postPurchaseInvoicePermission,
   "post-receipt": inventory.postReceiptPermission,
@@ -63,20 +68,13 @@ export const postingPermissions = {
   "propose-revenue-recognition-run":
     accounting.proposeRevenueRecognitionRunPermission,
   "post-project-burden": projects.postProjectBurdenPermission,
-  issue: inventory.issueMaterialPermission,
   "post-picking": inventory.postPickingPermission,
-  "post-production-event": production.postProductionEventPermission,
-  "post-maintenance-event": resources.postMaintenanceEventPermission,
-  "post-service-job": service.postServiceJobPermission,
-  "post-inventory-adjustment": inventory.postInventoryAdjustmentPermission,
   create: shared.createDocumentPermission,
-  "batch-operations": production.batchOperationPermission,
-  recalculate: production.recalculateRequirementsPermission,
-  "trigger-rework": production.triggerReworkPermission,
-  "trigger-correction": production.triggerCorrectionPermission,
-  "reject-inspection": quality.rejectInspection.permission,
-  "save-timesheet-entry": projects.saveTimesheetEntryPermission,
-  "submit-timesheet-week": projects.submitTimesheetWeekPermission,
+  "complete-issue-with-disposition":
+    qualityService.completeIssueWithDispositionPermission,
+  // Your own time needs company membership, as the ERP's My Time has it.
+  "save-timesheet-entry": ownTimeRule(projects.saveTimesheetEntryPermission),
+  "submit-timesheet-week": ownTimeRule(projects.submitTimesheetWeekPermission),
   "post-timesheet": projects.postTimesheetPermission
 };
 
@@ -89,7 +87,9 @@ export const postings: Postings = {
       invoicing.postSalesInvoice,
       {
         as: postingPermissions["post-sales-invoice"],
-        schema: invoicing.postSalesInvoiceInput
+        schema: invoicing.postSalesInvoiceInput,
+        // A past date needs Edit on Journal Entries, decided by the body.
+        callerGrants: true
       }
     ),
   "post-purchase-invoice": (handles, input) =>
@@ -100,7 +100,9 @@ export const postings: Postings = {
       invoicing.postPurchaseInvoice,
       {
         as: postingPermissions["post-purchase-invoice"],
-        schema: invoicing.postPurchaseInvoiceInput
+        schema: invoicing.postPurchaseInvoiceInput,
+        // A past date needs Edit on Journal Entries, decided by the body.
+        callerGrants: true
       }
     ),
   "post-receipt": (handles, input) =>
@@ -116,7 +118,9 @@ export const postings: Postings = {
   "post-payment": (handles, input) =>
     invokePosting(handles, "post-payment", input, invoicing.postPayment, {
       as: postingPermissions["post-payment"],
-      schema: invoicing.postPaymentInput
+      schema: invoicing.postPaymentInput,
+      // A void's past date needs Edit on Journal Entries, decided by the body.
+      callerGrants: true
     }),
   "post-charge": (handles, input) =>
     invokePosting(handles, "post-charge", input, accounting.postCharge, {
@@ -303,14 +307,25 @@ export const postings: Postings = {
       input,
       async (ctx, raw) => {
         const result = await quality.rejectInspection(ctx, raw);
-        if (result.error) {
-          throw new ServerFnError(result.error.message, result.error.status);
-        }
-        return result.data;
+        if (result.isErr()) throw result.error;
+        return result.value;
       },
       {
         as: postingPermissions["reject-inspection"],
         schema: quality.rejectInspection.input
+      }
+    ),
+  // An integration that owns an issue's outcome (Mount) completes it with the
+  // disposition it decided, through the same close as the Complete button.
+  "complete-issue-with-disposition": (handles, input) =>
+    invokePosting(
+      handles,
+      "complete-issue-with-disposition",
+      input,
+      qualityService.completeIssueWithDisposition,
+      {
+        as: postingPermissions["complete-issue-with-disposition"],
+        schema: completeIssueWithDispositionInput
       }
     ),
   "trigger-rework": (handles, input) =>

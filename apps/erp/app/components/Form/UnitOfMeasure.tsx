@@ -6,13 +6,12 @@ import type { ComboboxProps } from "@carbon/form";
 import { CreatableCombobox, useControlField } from "@carbon/form";
 import { useLoaderQuery } from "@carbon/query";
 import { useMemo, useRef } from "react";
+import { Enumerable } from "~/components/Enumerable";
 import { useDrawerItem, useRouteData } from "~/hooks";
-import type { getUnitOfMeasuresList } from "~/modules/items/items.service";
 import { selectableUnitsOfMeasure } from "~/modules/items/items.utils";
 import type { UnitOfMeasureListItem } from "~/modules/items/types";
 import UnitOfMeasureForm from "~/modules/items/ui/UnitOfMeasure/UnitOfMeasureForm";
 import { path } from "~/utils/path";
-import { Enumerable } from "../Enumerable";
 import { useEmptyState } from "./emptyStates";
 
 type UnitOfMeasureSelectProps = Omit<ComboboxProps, "options" | "inline"> & {
@@ -90,9 +89,10 @@ export const useUnitOfMeasure = () => {
 
   const hasSharedPartData = sharedPartData?.unitOfMeasures?.length;
 
-  const uomFetcher = useLoaderQuery<
-    Awaited<ReturnType<typeof getUnitOfMeasuresList>>
-  >(!hasSharedPartData ? path.to.api.unitOfMeasures : null);
+  // What `api/items/uoms` sends: the operation's `{ data, error }`.
+  const uomFetcher = useLoaderQuery<{ data: UnitOfMeasureListItem[] | null }>(
+    !hasSharedPartData ? path.to.api.unitOfMeasures : null
+  );
 
   const options = useMemo(() => {
     const dataSource =

@@ -26,14 +26,15 @@ import {
   toast,
   VStack
 } from "@carbon/react";
-import { formatDate, INPUT_FORMAT } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { LuCheck, LuList, LuQrCode } from "react-icons/lu";
 import { Number as NumberInput } from "~/components/Form";
 import { useQuantityFormatter } from "~/hooks";
+import { assignBatchValidator } from "~/modules/inventory/inventory.models";
 import { path } from "~/utils/path";
-import { assignBatchValidator } from "../../inventory.models";
 
 /** A batch number the item already has at the location. */
 export type ExistingBatch = {
@@ -187,7 +188,10 @@ function AssignBatchBody({
                             selected && "border-primary"
                           )}
                         >
-                          <VStack spacing={0} className="min-w-0">
+                          <VStack
+                            spacing={0}
+                            className="min-w-0 [&>*]:max-w-full"
+                          >
                             <p className="truncate text-base font-medium">
                               {batch.readableId}
                             </p>

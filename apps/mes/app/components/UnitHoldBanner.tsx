@@ -5,11 +5,13 @@
 import { Alert, AlertDescription, AlertTitle } from "@carbon/react";
 import { Trans } from "@lingui/react/macro";
 import { LuTriangleAlert } from "react-icons/lu";
-import type { HoldingIssue } from "~/utils/unitHold";
+import type { HoldingIssue } from "#/utils/unitHold";
 
-// Shown on a serial unit with an open quality issue when the company holds
-// such units. Work that needs the unit open is also refused server-side
-// (`resolveWorkUnit`).
+/**
+ * Shown on a serial unit with an open quality issue when the company holds
+ * such units. Work that needs the unit open is also refused server-side
+ * (`resolveWorkUnit`).
+ */
 export function UnitHoldBanner({
   serialNumber,
   issues

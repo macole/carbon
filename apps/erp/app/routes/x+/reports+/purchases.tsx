@@ -5,15 +5,16 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { downloadText } from "@carbon/files";
 import { CSV_CONTENT_TYPE, encodeCsvTable } from "@carbon/files/csv";
 import { VStack } from "@carbon/react";
 import {
   computeReportPeriodBuckets,
-  datetime,
-  defaultReportRange,
-  redirect
-} from "@carbon/utils";
+  defaultReportRange
+} from "@carbon/utils/accounting";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
@@ -97,15 +98,18 @@ function parsePurchaseUrlParams(
   return partial;
 }
 
-// measure / % of total / sort are applied client-side by buildPivotTree, so a
-// change to only those skips the pivot refetch; the component re-derives them
-// from the URL via applyPivotDisplayParams.
+/**
+ * measure / % of total / sort are applied client-side by buildPivotTree, so a
+ * change to only those skips the pivot refetch; the component re-derives them
+ * from the URL via applyPivotDisplayParams.
+ */
 export const shouldRevalidate = revalidateIgnoringPivotDisplay;
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, api } = await authorize(request, {
-    "accounting.reporting": "View"
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    Permissions.Accounting.Reporting.View
+  );
 
   const url = new URL(request.url);
 
@@ -278,7 +282,7 @@ export default function PurchasesReportRoute() {
     }
 
     setDrillTitle(titleParts.join(" · "));
-    linesFetcher.load(
+    void linesFetcher.load(
       `${path.to.api.purchasesReportLines}?${searchParams.toString()}`
     );
   };

@@ -5,7 +5,6 @@
 // R&D tax rules: the work country class (§174A domestic or foreign), the tax
 // year, funded research, wage QREs with the "substantially all" rule, and the
 // Form 6765 Section G rows. Pure, so the reports and their tests agree.
-// Spec: `.ai/specs/implemented/2026-10-09-government-contracting.md` (Phase 5d)
 
 import type { Database } from "@carbon/database";
 import { round } from "@carbon/database/precision";
@@ -15,7 +14,7 @@ export type RdActivityRole = Database["public"]["Enums"]["rdActivityRole"];
 
 /**
  * The United States, Puerto Rico and the US possessions. IRC §41(d)(4)(F)
- * defines foreign research as research outside these (decision D1).
+ * defines foreign research as research outside these.
  */
 export const DOMESTIC_COUNTRY_CODES = [
   "US",
@@ -61,7 +60,7 @@ export function workCountryClass(countryCode: string | null): WorkCountryClass {
 }
 
 /**
- * The tax year that starts in `startMonth` of `year` (decision D9): twelve
+ * The tax year that starts in `startMonth` of `year`: twelve
  * months, as `YYYY-MM-DD` dates.
  */
 export function taxYearBounds(
@@ -71,17 +70,6 @@ export function taxYearBounds(
   const from = new CalendarDate(year, startMonth, 1);
   const to = from.add({ years: 1 }).subtract({ days: 1 });
   return { from: from.toString(), to: to.toString() };
-}
-
-/**
- * A contract's stored flag when it is set, else true when the contract has a
- * Cost Plus or Time & Materials line (decision D10).
- */
-export function isFundedResearch(contract: {
-  researchFunded: boolean | null;
-  hasCostPlusOrTimeAndMaterialsLine: boolean;
-}): boolean {
-  return contract.researchFunded ?? contract.hasCostPlusOrTimeAndMaterialsLine;
 }
 
 export type QualifiedHours = {

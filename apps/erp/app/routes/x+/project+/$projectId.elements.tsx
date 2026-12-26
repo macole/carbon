@@ -5,9 +5,12 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { getLogger } from "@carbon/logger";
 import { useDisclosure } from "@carbon/react";
-import { datetime, redirect, type WbsNode } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
+import type { WbsNode } from "@carbon/utils/wbs";
 import { useLingui } from "@lingui/react/macro";
 import XYFlowStyle from "@xyflow/react/dist/style.css?url";
 import { useState } from "react";
@@ -109,9 +112,10 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({
 };
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api, client, companyId } = await authorize(request, {
-    "projects.projects": "View"
-  });
+  const { api, client, companyId } = await authorize(
+    request,
+    Permissions.Projects.Projects.View
+  );
 
   const { projectId } = params;
   if (!projectId) throw new Error("Could not find projectId");
@@ -444,13 +448,13 @@ export default function ProjectElementsRoute() {
     isProjectPlanLocked({ lockMilestone }) && changeRequest?.status !== "Draft";
 
   const canUpdate =
-    permissions.has({ "projects.projects": "Edit" }) && !isClosed;
+    permissions.has(Permissions.Projects.Projects.Edit) && !isClosed;
   const canCreate =
-    permissions.has({ "projects.projects": "Create" }) &&
+    permissions.has(Permissions.Projects.Projects.Create) &&
     !isClosed &&
     !planLocked;
   const canDelete =
-    permissions.has({ "projects.projects": "Full" }) &&
+    permissions.has(Permissions.Projects.Projects.Full) &&
     !isClosed &&
     !planLocked;
 
@@ -494,7 +498,7 @@ export default function ProjectElementsRoute() {
             projectId={projectId}
             canUpdate={canUpdate}
             canImport={
-              canUpdate && permissions.has({ "projects.projects": "Create" })
+              canUpdate && permissions.has(Permissions.Projects.Projects.Create)
             }
             repeatedCodes={repeatedCodes}
           />

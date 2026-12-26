@@ -11,7 +11,7 @@ import { flash } from "@carbon/auth/session.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
 
-// Data and writes for the Security pane of the account settings modal.
+/** Data and writes for the Security pane of the account settings modal. */
 export async function loader({ request }: LoaderFunctionArgs) {
   const { userId } = await authorize(request);
   const serviceRole = getCarbonServiceRole();
@@ -42,6 +42,7 @@ export async function action({ request }: ActionFunctionArgs) {
     }
 
     const serviceRole = getCarbonServiceRole();
+    // oxlint-disable-next-line carbon/route-action-shape -- a passkey belongs to a person, not to a company
     const { error: dbError } = await (serviceRole as any)
       .from("passkeyCredential")
       .delete()
@@ -71,6 +72,7 @@ export async function action({ request }: ActionFunctionArgs) {
     }
 
     const serviceRole = getCarbonServiceRole();
+    // oxlint-disable-next-line carbon/route-action-shape -- a passkey belongs to a person, not to a company
     const { error: dbError } = await (serviceRole as any)
       .from("passkeyCredential")
       .update({ credentialName })

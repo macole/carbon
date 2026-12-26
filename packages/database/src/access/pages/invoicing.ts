@@ -6,8 +6,10 @@ import type { Page } from "../registry";
 
 export const LABEL = "Invoicing";
 
-// A memo carries exactly one of customerId and supplierId: that, not its
-// direction (Credit or Debit, on both pages), picks its page.
+/**
+ * A memo carries exactly one of customerId and supplierId: that, not its
+ * direction (Credit or Debit, on both pages), picks its page.
+ */
 export const PAGES = [
   {
     id: "invoicing.payables",
@@ -27,7 +29,13 @@ export const PAGES = [
       "purchaseInvoicePriceChange",
       "purchaseInvoiceStatusHistory"
     ],
-    readers: ["purchaseOrder"],
+    readers: [
+      "purchaseOrder",
+      "supplier",
+      "supplierContact",
+      "supplierLocation",
+      "paymentTerm"
+    ],
     paths: [
       "/x/invoicing/purchasing",
       "/x/invoicing/purchasing.csv",
@@ -42,6 +50,7 @@ export const PAGES = [
     tables: ["memo"],
     where: { table: "memo", column: "supplierId" },
     children: [{ table: "purchaseReturnOrderCreditLine", via: "memoId" }],
+    readers: ["supplier"],
     paths: ["/x/invoicing/supplier-credits"]
   },
   {
@@ -79,7 +88,13 @@ export const PAGES = [
       "salesInvoiceShipment",
       "salesInvoiceFundingAllocation"
     ],
-    readers: ["salesOrder"],
+    readers: [
+      "salesOrder",
+      "customer",
+      "customerContact",
+      "customerLocation",
+      "paymentTerm"
+    ],
     paths: [
       "/x/invoicing/sales",
       "/x/invoicing/sales.csv",
@@ -94,13 +109,20 @@ export const PAGES = [
     tables: ["memo"],
     where: { table: "memo", column: "customerId" },
     children: [{ table: "salesReturnOrderCreditLine", via: "memoId" }],
+    readers: ["customer"],
     paths: ["/x/invoicing/credit-memos"]
   },
   {
     id: "invoicing.payments",
     label: "Payments",
     maxLevel: "Full",
-    tables: ["payment", "invoiceSettlement"],
-    paths: ["/x/invoicing/payments", "/x/payments/"]
+    tables: ["payment", "invoiceSettlement", "paymentRequest"],
+    readers: ["customer", "supplier"],
+    paths: [
+      "/x/invoicing/payments",
+      "/x/payments/",
+      "/x/invoicing/payment-requests",
+      "/x/payment-request"
+    ]
   }
 ] as const satisfies readonly Page[];

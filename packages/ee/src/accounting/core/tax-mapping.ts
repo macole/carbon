@@ -19,7 +19,6 @@ import { ProviderID } from "./models";
  * provider rate, so duplicate external ids are allowed. The provider rate's
  * name and percentage live in metadata, for display only: the syncers check
  * against the provider's live rates (core/provider-tax.ts).
- * See .ai/specs/2026-10-16-multi-jurisdiction-tax.md.
  */
 
 export const TAX_CODE_MAPPING_ENTITY_TYPE = "taxCode";
@@ -457,23 +456,29 @@ export type UnmappedTaxCode = {
  * The (code, direction) pairs that hold the sync switch off: a code used in
  * a direction with no mapping for it (retired codes too, since their open
  * documents still sync). A Reverse Charge code needs no purchase mapping.
- * The fallback row is never required (`unmappedNoTaxCodeDirections`). Pure.
+ * The fallback row is never required (`unmappedNoTaxCodeDirections`).
+ * `directions` are the ones the provider maps (default both): a US QuickBooks
+ * company has no purchase tax, so its purchase documents never read a
+ * mapping. Pure.
  */
 export function computeUnmappedTaxCodes(args: {
   usage: ReadonlyArray<TaxCodeUsage>;
   mappings: ReadonlyArray<Pick<TaxCodeMapping, "taxCodeId" | "direction">>;
+  directions?: ReadonlyArray<TaxDirection>;
 }): UnmappedTaxCode[] {
   const mapped = new Set(
     args.mappings.map((m) =>
       buildTaxCodeMappingEntityId(m.taxCodeId, m.direction)
     )
   );
+  const directions = args.directions ?? TAX_DIRECTIONS;
   return args.usage.flatMap((code) =>
-    TAX_DIRECTIONS.filter((direction) =>
-      direction === "sales"
-        ? code.usedForSales
-        : code.usedForPurchase && !code.reverseCharge
-    )
+    directions
+      .filter((direction) =>
+        direction === "sales"
+          ? code.usedForSales
+          : code.usedForPurchase && !code.reverseCharge
+      )
       .filter(
         (direction) =>
           !mapped.has(buildTaxCodeMappingEntityId(code.id, direction))
@@ -489,7 +494,11 @@ export function computeUnmappedTaxCodes(args: {
  */
 export async function getUnmappedTaxCodes(
   db: Db,
-  args: { companyId: string; integration: string }
+  args: {
+    companyId: string;
+    integration: string;
+    directions?: ReadonlyArray<TaxDirection>;
+  }
 ): Promise<{ data: UnmappedTaxCode[] | null; error: string | null }> {
   try {
     const [usage, mappings] = await Promise.all([
@@ -500,7 +509,8 @@ export async function getUnmappedTaxCodes(
     return {
       data: computeUnmappedTaxCodes({
         usage,
-        mappings: mappings.data ?? []
+        mappings: mappings.data ?? [],
+        directions: args.directions
       }),
       error: null
     };

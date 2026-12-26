@@ -2,6 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import { getSalesOrderLinePartNumber } from "@carbon/documents/utils";
 import {
   Button,
   Count,
@@ -26,7 +28,9 @@ import {
   useMount,
   VStack
 } from "@carbon/react";
-import { distinctItemText, formatDate, getItemReadableId } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { formatDate } from "@carbon/utils/date";
+import { distinctItemText, getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { Suspense, useState } from "react";
@@ -65,19 +69,19 @@ import {
   useUser
 } from "~/hooks";
 import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
+import { isSalesOrderLocked } from "~/modules/sales/sales.models";
+import type {
+  Customer,
+  SalesOrder,
+  SalesOrderLine,
+  SalesOrderRelatedItems
+} from "~/modules/sales/types";
 import { itemType } from "~/modules/shared/shared.models";
 import type { ItemType } from "~/modules/shared/types";
 import { EXPLORER_SHORTCUTS } from "~/shortcuts";
 import { useItems } from "~/stores/items";
 import { usePeople } from "~/stores/people";
 import { path } from "~/utils/path";
-import { isSalesOrderLocked } from "../../sales.models";
-import type {
-  Customer,
-  SalesOrder,
-  SalesOrderLine,
-  SalesOrderRelatedItems
-} from "../../types";
 import DeleteSalesOrderLine from "./DeleteSalesOrderLine";
 import SalesOrderLineForm from "./SalesOrderLineForm";
 
@@ -195,7 +199,7 @@ export default function SalesOrderExplorer() {
   const lines = salesOrderData?.lines ?? [];
   const canReorder =
     !isDisabled &&
-    permissions.has({ "sales.salesOrders": "Edit" }) &&
+    permissions.has(Permissions.Sales.SalesOrders.Edit) &&
     lines.length > 1;
 
   const editMode = useLineOrderEditMode<SalesOrderLine>({
@@ -236,7 +240,7 @@ export default function SalesOrderExplorer() {
             )
           ) : (
             <Empty>
-              {permissions.has({ "sales.salesOrders": "Edit" }) && (
+              {permissions.has(Permissions.Sales.SalesOrders.Edit) && (
                 <Button
                   isDisabled={isDisabled}
                   leftIcon={<LuCirclePlus />}
@@ -260,11 +264,12 @@ export default function SalesOrderExplorer() {
           ) : (
             <>
               <Button
+                data-testid={getTestId("action", "salesOrder.addLine")}
                 className="flex-1"
                 shortcut={EXPLORER_SHORTCUTS.addLine}
                 isDisabled={
                   isDisabled ||
-                  !permissions.has({ "sales.salesOrders": "Edit" })
+                  !permissions.has(Permissions.Sales.SalesOrders.Edit)
                 }
                 leftIcon={<LuCirclePlus />}
                 variant="secondary"
@@ -321,8 +326,10 @@ function SalesOrderLineBody({
     <ReorderableRow dragHandle={dragHandle} isOverlay={isOverlay}>
       <HStack spacing={2} className="flex-grow min-w-0 p-2 pr-10">
         <ItemThumbnail thumbnailPath={line.thumbnailPath} type="Part" />
-        <VStack spacing={0} className="min-w-0">
-          <span className="font-semibold line-clamp-1">{readableId}</span>
+        <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
+          <span className="font-semibold line-clamp-1">
+            {getSalesOrderLinePartNumber(line)}
+          </span>
           {description && (
             <span className="text-muted-foreground text-xs truncate line-clamp-1">
               {description}
@@ -450,12 +457,12 @@ function SalesOrderLineItem({
               type="Part" // TODO
             />
 
-            <VStack spacing={0} className="min-w-0">
+            <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
               <HStack spacing={1} className="min-w-0">
                 <span className="font-semibold line-clamp-1">
                   {line.salesOrderLineType === "Fixed Asset"
                     ? (line as any).assetReadableId || "Fixed Asset"
-                    : getItemReadableId(items, line.itemId)}
+                    : getSalesOrderLinePartNumber(line)}
                 </span>
                 <DeliveryDateFlag line={line} />
               </HStack>
@@ -505,7 +512,7 @@ function SalesOrderLineItem({
                   destructive
                   disabled={
                     isDisabled ||
-                    !permissions.has({ "sales.salesOrders": "Full" })
+                    !permissions.has(Permissions.Sales.SalesOrders.Full)
                   }
                   onClick={(e) => {
                     e.stopPropagation();

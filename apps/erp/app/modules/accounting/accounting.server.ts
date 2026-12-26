@@ -3,25 +3,41 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { rowRule } from "@carbon/api/permissions";
-import { CarbonError, defineServiceFn } from "@carbon/api/service-fn.server";
-import { paged, payload, unwrap } from "@carbon/api/service-tools.server";
+import { defineServiceFn } from "@carbon/api/service-fn.server";
+import { paged, payload, run, unwrap } from "@carbon/api/service-tools.server";
 import type { Database } from "@carbon/database";
 import {
   fetchAllFromTable,
   fetchAllRecords,
   getCompanyTimeZone
 } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
+import { setCutoverItemCost as saveCutoverItemCost } from "@carbon/database/accounting-cutover-reads";
+import { fixedAssetStatus, MoveRefusedError } from "@carbon/database/lifecycle";
+import { Result } from "@carbon/database/postgrest";
+import { round } from "@carbon/database/precision";
 import type { RunType } from "@carbon/database/run-type";
-import { EntitlementError } from "@carbon/ee/entitlements.server";
 import { burdenSettingsValidator } from "@carbon/ee/indirect-rates";
 import {
   runIndirectRatePeriod,
   updateBurdenSettings as updateBurdenSettingsEe
 } from "@carbon/ee/indirect-rates.server";
 import { closeEarnedValuePeriod } from "@carbon/ee/project-control.server";
+import {
+  ConflictError,
+  EntitlementError,
+  InternalError,
+  isServiceError,
+  NotFoundError,
+  RuleError,
+  refusal,
+  ValidationError,
+  withFailureMessage
+} from "@carbon/errors";
 import { trigger } from "@carbon/jobs";
 import { getLogger } from "@carbon/logger";
-import { datetime, round } from "@carbon/utils";
+import { postingYearRefusal } from "@carbon/utils/accounting";
+import { datetime } from "@carbon/utils/datetime";
 import { z } from "zod";
 import {
   insertPurchaseOrder,
@@ -31,16 +47,24 @@ import {
   insertSalesOrder,
   resolveSalesDocumentTaxes
 } from "~/modules/sales/sales.service";
+import { customFieldValues } from "~/modules/shared/shared.models";
 import { invokeCreate, invokePosting } from "~/modules/shared/shared.service";
 import { getUserDefaults } from "~/modules/users/users.service";
-import { fromServerFn } from "../shared/shared.service";
 import {
   accountClassMatchesIncomeBalance,
   accountingActivationGate,
+  distinctIntercompanyAccounts,
   fixedAssetClassValidator,
+  isRunJournalSource,
+  journalLinesReadGate,
+  RUN_JOURNAL_SOURCES,
+  reportingViewGate,
+  reportPeriodInput,
+  reportRowsInput,
   taxAuthorityFields,
   taxCodeFields,
   taxCodeReadersGate,
+  journalLineInput,
   taxRegistrationInput
 } from "./accounting.models";
 import * as service from "./accounting.service";
@@ -50,7 +74,18 @@ import {
   getNextPeriodEnd,
   getNextRevenueRecognitionPeriodEnd,
   importChartOfAccountsPermission,
-  monthEndOf
+  monthEndOf,
+  productionExceptionOptions,
+  productionItemOptions,
+  productionItemTotals,
+  productionJobOptions,
+  productionJobTotals,
+  productionLineOptions,
+  productionLineTotals,
+  reportPage,
+  salesDetailByCustomer,
+  salesDetailOptions,
+  salesDetailTotals
 } from "./accounting.utils";
 
 const runTypes = ["Revenue Recognition", "Lease"] as const satisfies RunType[];
@@ -75,7 +110,7 @@ const periodCloseLogger = getLogger("erp", "accounting-period-close");
  */
 export const createDepreciationRun = defineServiceFn({
   input: z.object({ periodEnd: z.string().optional() }),
-  permission: { "accounting.depreciation": "Create" },
+  permission: Permissions.Accounting.Depreciation.Create,
   async run(ctx, input) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -95,10 +130,9 @@ export const createDepreciationRun = defineServiceFn({
       ? monthEndOf(input.periodEnd)
       : getNextPeriodEnd(lastPeriodEnd);
     if (lastPeriodEnd && periodEnd <= lastPeriodEnd) {
-      return ctx.error(
-        "rule",
-        "The period must end after the last depreciation run"
-      );
+      return new RuleError({
+        message: "The period must end after the last depreciation run"
+      });
     }
 
     const futureError = await service.futureRunPeriodError(
@@ -106,7 +140,7 @@ export const createDepreciationRun = defineServiceFn({
       companyId,
       periodEnd
     );
-    if (futureError) return ctx.error("rule", futureError);
+    if (futureError) return new RuleError({ message: futureError });
 
     const existing = await client
       .from("depreciationRun")
@@ -114,10 +148,9 @@ export const createDepreciationRun = defineServiceFn({
       .eq("periodEnd", periodEnd)
       .eq("companyId", companyId);
     if (existing.data && existing.data.length > 0) {
-      return ctx.error(
-        "conflict",
-        "A depreciation run already exists for this period"
-      );
+      return new ConflictError({
+        message: "A depreciation run already exists for this period"
+      });
     }
 
     return service.createDepreciationRunAt(ctx, periodEnd);
@@ -141,7 +174,7 @@ export const createDepreciationRun = defineServiceFn({
  */
 export const postDepreciationRun = defineServiceFn({
   input: z.object({ depreciationRunId: z.string() }),
-  permission: { "accounting.depreciation": "Edit" },
+  permission: Permissions.Accounting.Depreciation.Edit,
   async run(ctx, { depreciationRunId }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -154,11 +187,15 @@ export const postDepreciationRun = defineServiceFn({
       .eq("companyId", companyId)
       .maybeSingle();
     if (run.error) {
-      return ctx.error("internal", "Failed to get depreciation run", run.error);
+      return new InternalError({
+        message: "Failed to get depreciation run",
+        cause: run.error
+      });
     }
-    if (!run.data) return ctx.error("notFound", "Depreciation run not found");
+    if (!run.data)
+      return new NotFoundError({ message: "Depreciation run not found" });
     if (run.data.status !== "Draft") {
-      return ctx.error("conflict", "Run is not in Draft status");
+      return new ConflictError({ message: "Run is not in Draft status" });
     }
     const { periodEnd, depreciationRunId: readableId } = run.data;
 
@@ -167,7 +204,7 @@ export const postDepreciationRun = defineServiceFn({
       companyId,
       periodEnd
     );
-    if (futureError) return ctx.error("rule", futureError);
+    if (futureError) return new RuleError({ message: futureError });
 
     const [settings, accountDefaults] = await Promise.all([
       client
@@ -223,7 +260,10 @@ export const postDepreciationRun = defineServiceFn({
         .eq("active", true)
     ]);
     if (lines.error || !lines.data) {
-      return ctx.error("internal", "Failed to fetch run lines", lines.error);
+      return new InternalError({
+        message: "Failed to fetch run lines",
+        cause: lines.error
+      });
     }
 
     // A line from before per-month lines has no periodEnd: it is the run's.
@@ -239,17 +279,15 @@ export const postDepreciationRun = defineServiceFn({
       runId: depreciationRunId
     });
     if (!proposal.data) {
-      return ctx.error(
-        "internal",
-        "Failed to calculate depreciation",
-        proposal.error
-      );
+      return new InternalError({
+        message: "Failed to calculate depreciation",
+        cause: proposal.error
+      });
     }
     if (proposal.data.laterPostedRunId) {
-      return ctx.error(
-        "rule",
-        `${proposal.data.laterPostedRunId} is already posted for a later period and includes these months; delete ${readableId}`
-      );
+      return new RuleError({
+        message: `${proposal.data.laterPostedRunId} is already posted for a later period and includes these months; delete ${readableId}`
+      });
     }
     if (
       !depreciationRunLinesMatch(
@@ -257,10 +295,9 @@ export const postDepreciationRun = defineServiceFn({
         proposal.data.lines
       )
     ) {
-      return ctx.error(
-        "conflict",
-        `Depreciation run ${readableId} is out of date with the fixed assets; recalculate it before posting`
-      );
+      return new ConflictError({
+        message: `Depreciation run ${readableId} is out of date with the fixed assets; recalculate it before posting`
+      });
     }
 
     // Each month posts in its own period (the run's when that month is Closed).
@@ -275,11 +312,10 @@ export const postDepreciationRun = defineServiceFn({
       }
     );
     if (!periods.data) {
-      return ctx.error(
-        "internal",
-        "Failed to get accounting period",
-        periods.error
-      );
+      return new InternalError({
+        message: "Failed to get accounting period",
+        cause: periods.error
+      });
     }
 
     for (const line of lines.data) {
@@ -288,35 +324,40 @@ export const postDepreciationRun = defineServiceFn({
         !assetClass?.depreciationExpenseAccountId ||
         !assetClass?.accumulatedDepreciationAccountId
       ) {
-        return ctx.error(
-          "rule",
-          `Asset ${line.fixedAsset?.fixedAssetId ?? line.fixedAssetId} is missing depreciation account configuration`
-        );
+        return new RuleError({
+          message: `Asset ${line.fixedAsset?.fixedAssetId ?? line.fixedAssetId} is missing depreciation account configuration`
+        });
       }
     }
 
     const dimensionId = (entityType: string) =>
       (dimensions.data ?? []).find((d) => d.entityType === entityType)?.id;
 
-    try {
-      await service.postDepreciationRun(ctx.asSystem.pg, {
-        depreciationRunId,
-        depreciationRunReadableId: readableId,
-        periods: periods.data,
-        lineIds: lines.data.map((line) => line.id),
-        locationDimensionId: dimensionId("Location"),
-        assetClassDimensionId: dimensionId("FixedAssetClass"),
-        taxEnabled,
-        taxRate,
-        dtlAccountId,
-        dtExpenseAccountId,
-        companyId,
-        userId: ctx.auditUserId
-      });
-    } catch (err) {
-      return err instanceof service.RunOutOfDateError
-        ? ctx.error("conflict", err.message, err)
-        : service.refusal(ctx, err, "Failed to post depreciation run");
+    const posted = await Result.tryPromise({
+      try: () =>
+        service.postDepreciationRun(ctx.asSystem.pg, {
+          depreciationRunId,
+          depreciationRunReadableId: readableId,
+          periods: periods.data,
+          lineIds: lines.data.map((line) => line.id),
+          locationDimensionId: dimensionId("Location"),
+          assetClassDimensionId: dimensionId("FixedAssetClass"),
+          taxEnabled,
+          taxRate,
+          dtlAccountId,
+          dtExpenseAccountId,
+          companyId,
+          userId: ctx.auditUserId
+        }),
+      catch: (error) => error
+    });
+    if (posted.isErr()) {
+      return posted.error instanceof service.RunOutOfDateError
+        ? new ConflictError({
+            message: posted.error.message,
+            cause: posted.error
+          })
+        : service.refusal(ctx, posted.error, "Failed to post depreciation run");
     }
 
     return { id: depreciationRunId, readableId };
@@ -337,7 +378,7 @@ export const postDepreciationRun = defineServiceFn({
  */
 export const recalculateDepreciationRun = defineServiceFn({
   input: z.object({ depreciationRunId: z.string() }),
-  permission: { "accounting.depreciation": "Edit" },
+  permission: Permissions.Accounting.Depreciation.Edit,
   async run(ctx, { depreciationRunId }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -349,11 +390,15 @@ export const recalculateDepreciationRun = defineServiceFn({
       .eq("companyId", companyId)
       .maybeSingle();
     if (run.error) {
-      return ctx.error("internal", "Failed to get depreciation run", run.error);
+      return new InternalError({
+        message: "Failed to get depreciation run",
+        cause: run.error
+      });
     }
-    if (!run.data) return ctx.error("notFound", "Depreciation run not found");
+    if (!run.data)
+      return new NotFoundError({ message: "Depreciation run not found" });
     if (run.data.status !== "Draft") {
-      return ctx.error("conflict", "Run is not in Draft status");
+      return new ConflictError({ message: "Run is not in Draft status" });
     }
     const readableId = run.data.depreciationRunId;
 
@@ -364,43 +409,40 @@ export const recalculateDepreciationRun = defineServiceFn({
       runId: depreciationRunId
     });
     if (!proposal.data) {
-      return ctx.error(
-        "internal",
-        "Failed to calculate depreciation",
-        proposal.error
-      );
+      return new InternalError({
+        message: "Failed to calculate depreciation",
+        cause: proposal.error
+      });
     }
     if (proposal.data.laterPostedRunId) {
-      return ctx.error(
-        "rule",
-        `${proposal.data.laterPostedRunId} is already posted for a later period and includes these months; delete ${readableId}`
-      );
+      return new RuleError({
+        message: `${proposal.data.laterPostedRunId} is already posted for a later period and includes these months; delete ${readableId}`
+      });
     }
 
-    try {
-      const result = await service.replaceDepreciationRunLines(
-        ctx.asSystem.pg,
-        {
+    const recalculated = await Result.tryPromise({
+      try: () =>
+        service.replaceDepreciationRunLines(ctx.asSystem.pg, {
           depreciationRunId,
           lines: proposal.data.lines,
           companyId,
           userId: ctx.auditUserId
-        }
-      );
-      return {
-        id: depreciationRunId,
-        readableId,
-        lineCount: proposal.data.lines.length,
-        changed: result.changed,
-        deleted: result.deleted
-      };
-    } catch (err) {
-      return ctx.error(
-        "internal",
-        "Failed to recalculate depreciation run",
-        err
-      );
-    }
+        }),
+      catch: (cause) =>
+        new InternalError({
+          message: "Failed to recalculate depreciation run",
+          cause
+        })
+    });
+    if (recalculated.isErr()) return recalculated.error;
+    const result = recalculated.value;
+    return {
+      id: depreciationRunId,
+      readableId,
+      lineCount: proposal.data.lines.length,
+      changed: result.changed,
+      deleted: result.deleted
+    };
   }
 });
 
@@ -417,7 +459,7 @@ export const recalculateDepreciationRun = defineServiceFn({
  */
 export const repeatDepreciationRun = defineServiceFn({
   input: z.object({ depreciationRunId: z.string() }),
-  permission: { "accounting.depreciation": "Create" },
+  permission: Permissions.Accounting.Depreciation.Create,
   async run(ctx, { depreciationRunId }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -429,17 +471,16 @@ export const repeatDepreciationRun = defineServiceFn({
       .eq("companyId", companyId)
       .maybeSingle();
     if (sourceRun.error) {
-      return ctx.error(
-        "internal",
-        "Failed to load source run",
-        sourceRun.error
-      );
+      return new InternalError({
+        message: "Failed to load source run",
+        cause: sourceRun.error
+      });
     }
     if (!sourceRun.data) {
-      return ctx.error("notFound", "Depreciation run not found");
+      return new NotFoundError({ message: "Depreciation run not found" });
     }
     if (sourceRun.data.status !== "Posted") {
-      return ctx.error("rule", "Only posted runs can be repeated");
+      return new RuleError({ message: "Only posted runs can be repeated" });
     }
     const { periodEnd } = sourceRun.data;
 
@@ -451,24 +492,22 @@ export const repeatDepreciationRun = defineServiceFn({
       periodEnd
     });
     if (!proposal.data) {
-      return ctx.error(
-        "internal",
-        "Failed to calculate depreciation",
-        proposal.error
-      );
+      return new InternalError({
+        message: "Failed to calculate depreciation",
+        cause: proposal.error
+      });
     }
     if (proposal.data.laterPostedRunId) {
-      return ctx.error(
-        "rule",
-        `${proposal.data.laterPostedRunId} is already posted for a later period and includes these months`
-      );
+      return new RuleError({
+        message: `${proposal.data.laterPostedRunId} is already posted for a later period and includes these months`
+      });
     }
     const { lines } = proposal.data;
     if (lines.length === 0) {
-      return ctx.error(
-        "rule",
-        "Every active asset is already covered for this period, or has nothing to depreciate"
-      );
+      return new RuleError({
+        message:
+          "Every active asset is already covered for this period, or has nothing to depreciate"
+      });
     }
 
     const created = await service.insertDepreciationRun(client, {
@@ -478,11 +517,10 @@ export const repeatDepreciationRun = defineServiceFn({
       createdBy: ctx.auditUserId
     });
     if (created.error || !created.data) {
-      return ctx.error(
-        "internal",
-        "Failed to create repeat depreciation run",
-        created.error
-      );
+      return new InternalError({
+        message: "Failed to create repeat depreciation run",
+        cause: created.error
+      });
     }
     return { id: created.data.id, readableId: created.data.depreciationRunId };
   }
@@ -501,7 +539,7 @@ export const repeatDepreciationRun = defineServiceFn({
  */
 export const reverseDepreciationRun = defineServiceFn({
   input: z.object({ depreciationRunId: z.string() }),
-  permission: { "accounting.depreciation": "Edit" },
+  permission: Permissions.Accounting.Depreciation.Edit,
   async run(ctx, { depreciationRunId }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -519,11 +557,10 @@ export const reverseDepreciationRun = defineServiceFn({
         .order("id")
     );
     if (lines.error || !lines.data) {
-      return ctx.error(
-        "internal",
-        "Failed to load depreciation run",
-        lines.error
-      );
+      return new InternalError({
+        message: "Failed to load depreciation run",
+        cause: lines.error
+      });
     }
 
     // Each journal reverses on its own date, or today when that period is
@@ -543,26 +580,38 @@ export const reverseDepreciationRun = defineServiceFn({
       }
     );
     if (!periods.data) {
-      return ctx.error(
-        "internal",
-        "Failed to get accounting period",
-        periods.error
-      );
+      return new InternalError({
+        message: "Failed to get accounting period",
+        cause: periods.error
+      });
     }
 
-    try {
-      const reversed = await service.reverseDepreciationRun(ctx.asSystem.pg, {
-        depreciationRunId,
-        periods: periods.data,
-        companyId,
-        userId: ctx.auditUserId
-      });
-      return { id: depreciationRunId, readableId: reversed.depreciationRunId };
-    } catch (err) {
-      return err instanceof service.RunReversalError
-        ? ctx.error("rule", err.message, err)
-        : ctx.error("internal", "Failed to reverse depreciation run", err);
+    const reversal = await Result.tryPromise({
+      try: () =>
+        service.reverseDepreciationRun(ctx.asSystem.pg, {
+          depreciationRunId,
+          periods: periods.data,
+          companyId,
+          userId: ctx.auditUserId
+        }),
+      catch: (error) => error
+    });
+    if (reversal.isErr()) {
+      return reversal.error instanceof service.RunReversalError ||
+        reversal.error instanceof MoveRefusedError
+        ? new RuleError({
+            message: reversal.error.message,
+            cause: reversal.error
+          })
+        : new InternalError({
+            message: "Failed to reverse depreciation run",
+            cause: reversal.error
+          });
     }
+    return {
+      id: depreciationRunId,
+      readableId: reversal.value.depreciationRunId
+    };
   }
 });
 
@@ -589,8 +638,8 @@ export const createRevenueRecognitionRun = defineServiceFn({
   permission: {
     by: "type",
     rules: {
-      "Revenue Recognition": { "accounting.revenueRecognition": "Create" },
-      Lease: { "accounting.leases": "Create" }
+      "Revenue Recognition": Permissions.Accounting.RevenueRecognition.Create,
+      Lease: Permissions.Accounting.Leases.Create
     }
   },
   async run(ctx, { type, periodEnd }) {
@@ -648,11 +697,14 @@ export const postRevenueRecognitionRun = defineServiceFn({
       .eq("companyId", companyId)
       .maybeSingle();
     if (run.error) {
-      return ctx.error("internal", "Failed to get the run", run.error);
+      return new InternalError({
+        message: "Failed to get the run",
+        cause: run.error
+      });
     }
-    if (!run.data) return ctx.error("notFound", "Run not found");
+    if (!run.data) return new NotFoundError({ message: "Run not found" });
     if (run.data.status !== "Draft") {
-      return ctx.error("conflict", "Run is not in Draft status");
+      return new ConflictError({ message: "Run is not in Draft status" });
     }
 
     const futureError = await service.futureRunPeriodError(
@@ -660,7 +712,7 @@ export const postRevenueRecognitionRun = defineServiceFn({
       companyId,
       run.data.periodEnd
     );
-    if (futureError) return ctx.error("rule", futureError);
+    if (futureError) return new RuleError({ message: futureError });
 
     // Each row posts in the period of the month it was scheduled for (the
     // run's own period when that month is Closed).
@@ -684,11 +736,10 @@ export const postRevenueRecognitionRun = defineServiceFn({
         .eq("active", true)
     ]);
     if (scheduledLines.error || !scheduledLines.data) {
-      return ctx.error(
-        "internal",
-        "Failed to load revenue recognition run",
-        scheduledLines.error
-      );
+      return new InternalError({
+        message: "Failed to load revenue recognition run",
+        cause: scheduledLines.error
+      });
     }
 
     // Accounting → Periods owns the periods this may create: resolved as
@@ -704,35 +755,44 @@ export const postRevenueRecognitionRun = defineServiceFn({
       }
     );
     if (!periods.data) {
-      return ctx.error(
-        "internal",
-        "Failed to get accounting period",
-        periods.error
-      );
+      return new InternalError({
+        message: "Failed to get accounting period",
+        cause: periods.error
+      });
     }
 
     const dimensionId = (entityType: string) =>
       (dimensions.data ?? []).find((d) => d.entityType === entityType)?.id;
 
-    try {
-      await service.postRevenueRecognitionRun(ctx.asSystem.pg, {
-        runId,
-        companyId,
-        userId: ctx.auditUserId,
-        periods: periods.data,
-        dimensionIds: {
-          customer: dimensionId("Customer"),
-          item: dimensionId("Item"),
-          location: dimensionId("Location"),
-          project: dimensionId("Project"),
-          projectElement: dimensionId("ProjectElement"),
-          supplier: dimensionId("Supplier")
-        }
-      });
-    } catch (err) {
-      return err instanceof service.RunOutOfDateError
-        ? ctx.error("conflict", err.message, err)
-        : service.refusal(ctx, err, "Failed to post revenue recognition run");
+    const posted = await Result.tryPromise({
+      try: () =>
+        service.postRevenueRecognitionRun(ctx.asSystem.pg, {
+          runId,
+          companyId,
+          userId: ctx.auditUserId,
+          periods: periods.data,
+          dimensionIds: {
+            customer: dimensionId("Customer"),
+            item: dimensionId("Item"),
+            location: dimensionId("Location"),
+            project: dimensionId("Project"),
+            projectElement: dimensionId("ProjectElement"),
+            supplier: dimensionId("Supplier")
+          }
+        }),
+      catch: (error) => error
+    });
+    if (posted.isErr()) {
+      return posted.error instanceof service.RunOutOfDateError
+        ? new ConflictError({
+            message: posted.error.message,
+            cause: posted.error
+          })
+        : service.refusal(
+            ctx,
+            posted.error,
+            "Failed to post revenue recognition run"
+          );
     }
 
     return { id: runId };
@@ -761,15 +821,14 @@ export const repeatRevenueRecognitionRun = defineServiceFn({
       .eq("companyId", ctx.company.id)
       .maybeSingle();
     if (sourceRun.error) {
-      return ctx.error(
-        "internal",
-        "Failed to load source run",
-        sourceRun.error
-      );
+      return new InternalError({
+        message: "Failed to load source run",
+        cause: sourceRun.error
+      });
     }
-    if (!sourceRun.data) return ctx.error("notFound", "Run not found");
+    if (!sourceRun.data) return new NotFoundError({ message: "Run not found" });
     if (sourceRun.data.status !== "Posted") {
-      return ctx.error("rule", "Only posted runs can be repeated");
+      return new RuleError({ message: "Only posted runs can be repeated" });
     }
     return service.proposeRunAt(
       ctx,
@@ -808,11 +867,10 @@ export const reverseRevenueRecognitionRun = defineServiceFn({
       .eq("runId", runId)
       .eq("companyId", companyId);
     if (lines.error) {
-      return ctx.error(
-        "internal",
-        "Failed to load revenue recognition run",
-        lines.error
-      );
+      return new InternalError({
+        message: "Failed to load revenue recognition run",
+        cause: lines.error
+      });
     }
 
     // Each journal reverses on its own date, or today when that period is
@@ -831,37 +889,40 @@ export const reverseRevenueRecognitionRun = defineServiceFn({
       }
     );
     if (!periods.data) {
-      return ctx.error(
-        "internal",
-        "Failed to get accounting period",
-        periods.error
-      );
+      return new InternalError({
+        message: "Failed to get accounting period",
+        cause: periods.error
+      });
     }
 
-    try {
-      const reversed = await service.reverseRevenueRecognitionRun(
-        ctx.asSystem.pg,
-        {
+    const reversal = await Result.tryPromise({
+      try: () =>
+        service.reverseRevenueRecognitionRun(ctx.asSystem.pg, {
           runId,
           periods: periods.data,
           companyId,
           userId: ctx.auditUserId
-        }
-      );
-      return {
-        id: runId,
-        readableId: reversed.runId,
-        deleted: reversed.deleted
-      };
-    } catch (err) {
-      return err instanceof service.RunReversalError
-        ? ctx.error("rule", err.message, err)
-        : ctx.error(
-            "internal",
-            "Failed to reverse revenue recognition run",
-            err
-          );
+        }),
+      catch: (error) => error
+    });
+    if (reversal.isErr()) {
+      return reversal.error instanceof service.RunReversalError ||
+        reversal.error instanceof MoveRefusedError
+        ? new RuleError({
+            message: reversal.error.message,
+            cause: reversal.error
+          })
+        : new InternalError({
+            message: "Failed to reverse revenue recognition run",
+            cause: reversal.error
+          });
     }
+    const reversed = reversal.value;
+    return {
+      id: runId,
+      readableId: reversed.runId,
+      deleted: reversed.deleted
+    };
   }
 });
 
@@ -897,8 +958,7 @@ export const recalculateRevenueRecognitionRun = defineServiceFn({
       service.recalculateRevenueRecognitionRun
     );
     if (result.error) {
-      return fromServerFn(
-        ctx,
+      return withFailureMessage(
         result.error,
         "Failed to recalculate revenue recognition run"
       );
@@ -934,18 +994,24 @@ export const deleteRevenueRecognitionRun = defineServiceFn({
       .eq("companyId", ctx.company.id)
       .maybeSingle();
     if (run.error) {
-      return ctx.error("internal", "Failed to get the run", run.error);
-    }
-    if (!run.data) return ctx.error("notFound", "Run not found");
-
-    try {
-      await service.deleteRevenueRecognitionRun(ctx.asSystem.pg, {
-        runId,
-        companyId: ctx.company.id,
-        userId: ctx.auditUserId
+      return new InternalError({
+        message: "Failed to get the run",
+        cause: run.error
       });
-    } catch (err) {
-      return service.refusal(ctx, err, "Failed to delete the run");
+    }
+    if (!run.data) return new NotFoundError({ message: "Run not found" });
+
+    const deleted = await Result.tryPromise({
+      try: () =>
+        service.deleteRevenueRecognitionRun(ctx.asSystem.pg, {
+          runId,
+          companyId: ctx.company.id,
+          userId: ctx.auditUserId
+        }),
+      catch: (error) => error
+    });
+    if (deleted.isErr()) {
+      return service.refusal(ctx, deleted.error, "Failed to delete the run");
     }
     return { id: runId, type: run.data.type };
   }
@@ -969,7 +1035,7 @@ export const deleteRevenueRecognitionRun = defineServiceFn({
  */
 export const lockPeriod = defineServiceFn({
   input: z.object({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, { periodId }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -982,26 +1048,30 @@ export const lockPeriod = defineServiceFn({
       return service.refusal(ctx, result.error, "Failed to lock period");
     // The lock is the monthly trigger of the indirect rate run
     // (Government Contracting 5b). A failed send never fails the lock.
-    try {
-      const pools = await client
-        .from("indirectPool")
-        .select("id", { count: "exact", head: true })
-        .eq("companyId", companyId)
-        .eq("active", true)
-        .eq("appliesToProjects", true);
-      if (pools.error) throw pools.error;
-      if ((pools.count ?? 0) > 0) {
-        await trigger("indirect-rates", {
-          companyId,
-          accountingPeriodId: periodId,
-          userId: ctx.auditUserId
-        });
-      }
-    } catch (e) {
+    const sent = await Result.tryPromise({
+      try: async () => {
+        const pools = await client
+          .from("indirectPool")
+          .select("id", { count: "exact", head: true })
+          .eq("companyId", companyId)
+          .eq("active", true)
+          .eq("appliesToProjects", true);
+        if (pools.error) throw pools.error;
+        if ((pools.count ?? 0) > 0) {
+          await trigger("indirect-rates", {
+            companyId,
+            accountingPeriodId: periodId,
+            userId: ctx.auditUserId
+          });
+        }
+      },
+      catch: (error) => error
+    });
+    if (sent.isErr()) {
       periodCloseLogger.warning("Failed to send the indirect rate run", {
         companyId,
         periodId,
-        error: e
+        error: sent.error
       });
     }
     return { periodId, closeStatus: "Locked" as const };
@@ -1018,29 +1088,34 @@ export const lockPeriod = defineServiceFn({
  */
 export const updateBurdenSettings = defineServiceFn({
   input: burdenSettingsValidator,
-  permission: { "settings.accounting": "Edit" },
+  permission: Permissions.Settings.Accounting.Edit,
   async run(ctx, input) {
     const companyId = ctx.company.id;
-    try {
-      const update = await updateBurdenSettingsEe(ctx.asCaller.supabase, {
-        ...input,
-        companyId,
-        userId: ctx.auditUserId
-      });
-      if (update.error) {
-        periodCloseLogger.error("Failed to update the burden settings", {
+    const saved = await Result.tryPromise({
+      try: () =>
+        updateBurdenSettingsEe(ctx.asCaller.supabase, {
+          ...input,
           companyId,
-          error: update.error
-        });
-        return ctx.error(
-          "internal",
-          "Failed to save the burden settings",
-          update.error
-        );
-      }
-    } catch (err) {
-      if (!(err instanceof EntitlementError)) throw err;
-      return ctx.error("entitlement", "Upgrade to use indirect rates");
+          userId: ctx.auditUserId
+        }),
+      catch: (error) => error
+    });
+    if (saved.isErr()) {
+      if (!(saved.error instanceof EntitlementError)) throw saved.error;
+      return new EntitlementError({
+        message: "Upgrade to use indirect rates"
+      });
+    }
+    const update = saved.value;
+    if (update.error) {
+      periodCloseLogger.error("Failed to update the burden settings", {
+        companyId,
+        error: update.error
+      });
+      return new InternalError({
+        message: "Failed to save the burden settings",
+        cause: update.error
+      });
     }
     return { success: true, message: "Burden settings saved" };
   }
@@ -1057,27 +1132,34 @@ export const updateBurdenSettings = defineServiceFn({
  */
 export const computePeriodBurden = defineServiceFn({
   input: z.object({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, { periodId }) {
     const companyId = ctx.company.id;
-    try {
-      const result = await runIndirectRatePeriod(
-        ctx.asSystem.pg,
-        ctx.asCaller.supabase,
-        { companyId, userId: ctx.auditUserId, accountingPeriodId: periodId }
-      );
-      if (result.error) return ctx.error("rule", result.error.message);
-    } catch (e) {
-      if (e instanceof EntitlementError) {
-        return ctx.error("entitlement", e.message);
+    const computed = await Result.tryPromise({
+      try: () =>
+        runIndirectRatePeriod(ctx.asSystem.pg, {
+          companyId,
+          userId: ctx.auditUserId,
+          accountingPeriodId: periodId
+        }),
+      catch: (error) => error
+    });
+    if (computed.isErr()) {
+      if (computed.error instanceof EntitlementError) {
+        return new EntitlementError({ message: computed.error.message });
       }
       periodCloseLogger.error("Failed to compute burden", {
         companyId,
         periodId,
-        error: e
+        error: computed.error
       });
-      return ctx.error("internal", "Failed to compute burden", e);
+      return new InternalError({
+        message: "Failed to compute burden",
+        cause: computed.error
+      });
     }
+    const result = computed.value;
+    if (result.error) return new RuleError({ message: result.error.message });
     return { periodId, burdenComputed: true as const };
   }
 });
@@ -1094,28 +1176,35 @@ export const computePeriodBurden = defineServiceFn({
  */
 export const closePeriodEarnedValue = defineServiceFn({
   input: z.object({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, { periodId }) {
     const companyId = ctx.company.id;
-    try {
-      const result = await closeEarnedValuePeriod(
-        ctx.asSystem.pg,
-        ctx.asCaller.supabase,
-        { companyId, userId: ctx.auditUserId, accountingPeriodId: periodId }
-      );
-      if (result.error) return ctx.error("rule", result.error.message);
-      return { periodId, ...result.data };
-    } catch (e) {
-      if (e instanceof EntitlementError) {
-        return ctx.error("entitlement", e.message);
+    const closed = await Result.tryPromise({
+      try: () =>
+        closeEarnedValuePeriod(ctx.asSystem.pg, {
+          companyId,
+          userId: ctx.auditUserId,
+          accountingPeriodId: periodId
+        }),
+      catch: (error) => error
+    });
+    if (closed.isErr()) {
+      if (closed.error instanceof EntitlementError) {
+        return new EntitlementError({ message: closed.error.message });
       }
       periodCloseLogger.error("Failed to close earned value", {
         companyId,
         periodId,
-        error: e
+        error: closed.error
       });
-      return ctx.error("internal", "Failed to close earned value", e);
+      return new InternalError({
+        message: "Failed to close earned value",
+        cause: closed.error
+      });
     }
+    const result = closed.value;
+    if (result.error) return new RuleError({ message: result.error.message });
+    return { periodId, ...result.data };
   }
 });
 
@@ -1129,7 +1218,7 @@ export const closePeriodEarnedValue = defineServiceFn({
  */
 export const unlockPeriod = defineServiceFn({
   input: z.object({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, { periodId }) {
     const result = await service.unlockAccountingPeriod(ctx.asCaller.supabase, {
       periodId,
@@ -1158,7 +1247,7 @@ export const unlockPeriod = defineServiceFn({
  */
 export const reopenPeriod = defineServiceFn({
   input: z.object({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Full" },
+  permission: Permissions.Accounting.AccountingPeriods.Full,
   async run(ctx, { periodId }) {
     const result = await service.reopenAccountingPeriod(ctx.asSystem.pg, {
       periodId,
@@ -1186,7 +1275,7 @@ export const reopenPeriod = defineServiceFn({
  */
 export const closePeriod = defineServiceFn({
   input: z.object({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, { periodId }) {
     const result = await service.closePeriodWithChecklist(
       ctx.asCaller.supabase,
@@ -1211,8 +1300,8 @@ export const closePeriod = defineServiceFn({
  * `run` names it: a revenue recognition, lease or depreciation run for the
  * period's end date. Refuses a period that ends in a month that has not
  * started, and a period that already has a Draft run of that kind
- * (recalculate it instead). Otherwise it creates the run as New Run does,
- * which refuses a period with nothing due.
+ * (recalculate it instead). Otherwise it creates the run, which
+ * refuses a period with nothing due.
  *
  * @mcp
  */
@@ -1224,9 +1313,9 @@ export const createRunForPeriod = defineServiceFn({
   permission: {
     by: "run",
     rules: {
-      "Revenue Recognition": { "accounting.revenueRecognition": "Edit" },
-      Lease: { "accounting.leases": "Edit" },
-      Depreciation: { "accounting.depreciation": "Edit" }
+      "Revenue Recognition": Permissions.Accounting.RevenueRecognition.Edit,
+      Lease: Permissions.Accounting.Leases.Edit,
+      Depreciation: Permissions.Accounting.Depreciation.Edit
     }
   },
   async run(ctx, { periodId, run }) {
@@ -1238,9 +1327,12 @@ export const createRunForPeriod = defineServiceFn({
       .eq("companyId", ctx.company.id)
       .maybeSingle();
     if (period.error) {
-      return ctx.error("internal", "Failed to load the period", period.error);
+      return new InternalError({
+        message: "Failed to load the period",
+        cause: period.error
+      });
     }
-    if (!period.data) return ctx.error("notFound", "Period not found");
+    if (!period.data) return new NotFoundError({ message: "Period not found" });
     const periodEnd = period.data.endDate;
 
     if (run !== "Depreciation") {
@@ -1253,7 +1345,7 @@ export const createRunForPeriod = defineServiceFn({
       ctx.company.id,
       periodEnd
     );
-    if (futureError) return ctx.error("rule", futureError);
+    if (futureError) return new RuleError({ message: futureError });
 
     // One Draft per period: recalculate it rather than make another.
     const existingDraft = await client
@@ -1265,11 +1357,10 @@ export const createRunForPeriod = defineServiceFn({
       .limit(1)
       .maybeSingle();
     if (existingDraft.data) {
-      return ctx.error(
-        "conflict",
-        `${existingDraft.data.depreciationRunId} is already a draft for this period. Recalculate it instead.`,
-        { draftRunId: existingDraft.data.id }
-      );
+      return new ConflictError({
+        message: `${existingDraft.data.depreciationRunId} is already a draft for this period. Recalculate it instead.`,
+        cause: { draftRunId: existingDraft.data.id }
+      });
     }
 
     const created = await service.createDepreciationRunAt(ctx, periodEnd);
@@ -1289,7 +1380,7 @@ export const createRunForPeriod = defineServiceFn({
  */
 export const closeTaskComplete = defineServiceFn({
   input: z.object({ taskId: z.string(), notes: z.string().optional() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, { taskId, notes }) {
     const result = await service.completeCloseTask(ctx.asCaller.supabase, {
       taskId,
@@ -1315,7 +1406,7 @@ export const closeTaskComplete = defineServiceFn({
  */
 export const closeTaskSkip = defineServiceFn({
   input: z.object({ taskId: z.string(), skippedReason: z.string() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, { taskId, skippedReason }) {
     const result = await service.skipCloseTask(ctx.asCaller.supabase, {
       taskId,
@@ -1342,32 +1433,52 @@ export const closeTaskSkip = defineServiceFn({
  */
 export const createJournalEntry = defineServiceFn({
   input: z.object({}),
-  permission: { "accounting.journalEntries": "Create" },
+  permission: Permissions.Accounting.JournalEntries.Create,
   async run(ctx) {
     const created = await invokeCreate(ctx, {
       type: "journalEntry"
     });
     if (created.error || !created.data) {
-      return ctx.error(
-        "internal",
-        "Failed to create journal entry",
-        created.error
-      );
+      return new InternalError({
+        message: "Failed to create journal entry",
+        cause: created.error
+      });
     }
     return { id: String(created.data.id) };
   }
 });
 
-const journalLineInput = z.object({
-  /** The stored line this one edits; a line without one is inserted. */
-  id: z.string().optional(),
-  accountId: z.string(),
-  description: z.string().optional(),
-  debit: z.number(),
-  credit: z.number(),
-  dimensions: z
-    .array(z.object({ dimensionId: z.string(), valueId: z.string() }))
-    .optional()
+/**
+ * Copy a journal entry into a new Draft.
+ *
+ * @remarks
+ * Creates a Draft manual journal entry with the next number, dated company
+ * today, with the original's description and its lines: account, description,
+ * debit or credit, and dimensions. Document keys are not copied. The original
+ * can have any status and is not changed. Edit the copy and post it with
+ * `saveJournalEntry`.
+ *
+ * @param id - The journal to copy (its `id`, not its journal entry number).
+ * @returns The new Draft's `id` and journal entry number.
+ * @mcp
+ */
+export const copyJournalEntry = defineServiceFn({
+  input: z.object({ id: z.string() }),
+  permission: Permissions.Accounting.JournalEntries.Edit,
+  async run(ctx, { id }) {
+    const db = ctx.asSystem.pg;
+    const postingDate = datetime
+      .today(await getCompanyTimeZone(db, ctx.company.id))
+      .toString();
+    const copy = await service.copyJournalEntry(db, {
+      id,
+      companyId: ctx.company.id,
+      userId: ctx.auditUserId,
+      postingDate
+    });
+    if (!copy) return new NotFoundError({ message: "Journal entry not found" });
+    return copy;
+  }
 });
 
 /**
@@ -1379,7 +1490,8 @@ const journalLineInput = z.object({
  * one is updated in place, any other is inserted, and stored lines not sent
  * are deleted. Only a Draft entry of the company can be saved. With `post`
  * the entry is then posted, which refuses an entry whose debits and credits
- * differ, and refuses before the company's accounting cutover.
+ * differ, and refuses before the company's accounting cutover. A posting date
+ * before 1900 is refused.
  *
  * @mcp destructive
  */
@@ -1391,23 +1503,24 @@ export const saveJournalEntry = defineServiceFn({
     lines: z.array(journalLineInput),
     post: z.boolean().optional()
   }),
-  permission: { "accounting.journalEntries": "Edit" },
+  permission: Permissions.Accounting.JournalEntries.Edit,
   async run(ctx, { journalEntryId, postingDate, description, lines, post }) {
     if (!postingDate) {
-      return ctx.error("validation", "Posting date is required");
+      return new ValidationError({ message: "Posting date is required" });
     }
     for (const line of lines) {
       if (!line.accountId) {
-        return ctx.error("validation", "Each line must have an account");
+        return new ValidationError({
+          message: "Each line must have an account"
+        });
       }
       if (
         (line.debit <= 0 && line.credit <= 0) ||
         (line.debit > 0 && line.credit > 0)
       ) {
-        return ctx.error(
-          "validation",
-          "Each line must have either a debit or credit amount"
-        );
+        return new ValidationError({
+          message: "Each line must have either a debit or credit amount"
+        });
       }
     }
 
@@ -1463,7 +1576,7 @@ export const takeFixedAssetOutOfService = defineServiceFn({
     fixedAssetId: z.string(),
     reason: z.string().trim().min(1, { message: "Reason is required" })
   }),
-  permission: { "accounting.assets": "Edit" },
+  permission: Permissions.Accounting.Assets.Edit,
   async run(ctx, { fixedAssetId, reason }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -1474,7 +1587,10 @@ export const takeFixedAssetOutOfService = defineServiceFn({
       companyId
     );
     if (refused) {
-      return ctx.error(refused.category, refused.message, refused.cause);
+      return refusal(refused.category, {
+        message: refused.message,
+        cause: refused.cause
+      });
     }
 
     const result = await service.setFixedAssetOutOfService(client, {
@@ -1485,13 +1601,38 @@ export const takeFixedAssetOutOfService = defineServiceFn({
       updatedBy: ctx.auditUserId
     });
     if (result.error) {
-      return ctx.error(
-        "internal",
-        "Failed to take the asset out of service",
-        result.error
-      );
+      return new InternalError({
+        message: "Failed to take the asset out of service",
+        cause: result.error
+      });
     }
     return { fixedAssetId };
+  }
+});
+
+/**
+ * Place a purchased fixed asset in service.
+ *
+ * @remarks
+ * A receipt or a purchase invoice puts a fixed asset on the books at cost
+ * and leaves it out of service: it does not depreciate. This sets the day it
+ * went into service, and depreciation starts in that month. Refuses a date
+ * after today or before the asset was acquired, an asset that is not Active
+ * (capitalize an asset Under Construction instead), an asset already in
+ * service on another date, and a date a Draft or Posted depreciation run
+ * covers. Sending the same date again succeeds and changes nothing.
+ *
+ * @param inServiceDate - The day the asset went into service, YYYY-MM-DD.
+ *
+ * @mcp
+ */
+export const placeFixedAssetInService = defineServiceFn({
+  input: service.placeFixedAssetInServiceInput,
+  permission: Permissions.Accounting.Assets.Edit,
+  async run(ctx, input) {
+    return run(ctx, "place-fixed-asset-in-service", () =>
+      service.placeFixedAssetInService(ctx, input)
+    );
   }
 });
 
@@ -1506,7 +1647,7 @@ export const takeFixedAssetOutOfService = defineServiceFn({
  */
 export const returnFixedAssetToService = defineServiceFn({
   input: z.object({ fixedAssetId: z.string() }),
-  permission: { "accounting.assets": "Edit" },
+  permission: Permissions.Accounting.Assets.Edit,
   async run(ctx, { fixedAssetId }) {
     const result = await service.returnFixedAssetToService(
       ctx.asCaller.supabase,
@@ -1517,11 +1658,10 @@ export const returnFixedAssetToService = defineServiceFn({
       }
     );
     if (result.error) {
-      return ctx.error(
-        "internal",
-        "Failed to return the asset to service",
-        result.error
-      );
+      return new InternalError({
+        message: "Failed to return the asset to service",
+        cause: result.error
+      });
     }
     return { fixedAssetId };
   }
@@ -1531,7 +1671,6 @@ export const returnFixedAssetToService = defineServiceFn({
 // cost, so it can still be purchased while Under Construction; receipt and
 // invoice posting add a CIP cost row and leave its status alone.
 const PURCHASABLE_ASSET_STATUSES: string[] = ["Draft", "Under Construction"];
-const SELLABLE_ASSET_STATUSES: string[] = ["Active", "Fully Depreciated"];
 
 /**
  * Buy a fixed asset: a Draft purchase order with one Fixed Asset line.
@@ -1546,7 +1685,7 @@ const SELLABLE_ASSET_STATUSES: string[] = ["Active", "Fully Depreciated"];
  */
 export const purchaseFixedAsset = defineServiceFn({
   input: z.object({ fixedAssetId: z.string(), supplierId: z.string() }),
-  permission: { "purchasing.purchaseOrders": "Create" },
+  permission: Permissions.Purchasing.PurchaseOrders.Create,
   async run(ctx, { fixedAssetId, supplierId }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -1556,19 +1695,22 @@ export const purchaseFixedAsset = defineServiceFn({
       getUserDefaults(client, ctx.auditUserId, companyId)
     ]);
     if (asset.error || !asset.data) {
-      return ctx.error("notFound", "Failed to get fixed asset", asset.error);
+      return new NotFoundError({
+        message: "Failed to get fixed asset",
+        cause: asset.error
+      });
     }
     if (!PURCHASABLE_ASSET_STATUSES.includes(asset.data.status)) {
-      return ctx.error(
-        "rule",
-        "Only a Draft or Under Construction asset can be purchased"
-      );
+      return new RuleError({
+        message: "Only a Draft or Under Construction asset can be purchased"
+      });
     }
 
     const locationId = asset.data.locationId ?? defaults.data?.locationId ?? "";
 
     const order = await insertPurchaseOrder(client, {
       supplierId,
+      defaultSupplierParty: true,
       locationId,
       status: "Draft",
       purchaseOrderType: "Purchase",
@@ -1577,11 +1719,10 @@ export const purchaseFixedAsset = defineServiceFn({
       createdBy: ctx.auditUserId
     });
     if (order.error || !order.data) {
-      return ctx.error(
-        "internal",
-        "Failed to create purchase order",
-        order.error
-      );
+      return new InternalError({
+        message: "Failed to create purchase order",
+        cause: order.error
+      });
     }
     const purchaseOrderId = order.data.id;
 
@@ -1622,11 +1763,10 @@ export const purchaseFixedAsset = defineServiceFn({
         .delete()
         .eq("id", purchaseOrderId)
         .eq("companyId", companyId);
-      return ctx.error(
-        "internal",
-        "Failed to add the asset to the purchase order",
-        { line: line.error, cleanup: removed.error }
-      );
+      return new InternalError({
+        message: "Failed to add the asset to the purchase order",
+        cause: { line: line.error, cleanup: removed.error }
+      });
     }
     return { purchaseOrderId };
   }
@@ -1646,7 +1786,7 @@ export const purchaseFixedAsset = defineServiceFn({
  */
 export const sellFixedAsset = defineServiceFn({
   input: z.object({ fixedAssetId: z.string(), customerId: z.string() }),
-  permission: { "sales.salesOrders": "Create" },
+  permission: Permissions.Sales.SalesOrders.Create,
   async run(ctx, { fixedAssetId, customerId }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -1656,10 +1796,13 @@ export const sellFixedAsset = defineServiceFn({
       getUserDefaults(client, ctx.auditUserId, companyId)
     ]);
     if (asset.error || !asset.data) {
-      return ctx.error("notFound", "Failed to get fixed asset", asset.error);
+      return new NotFoundError({
+        message: "Failed to get fixed asset",
+        cause: asset.error
+      });
     }
-    if (!SELLABLE_ASSET_STATUSES.includes(asset.data.status)) {
-      return ctx.error("rule", "Only active assets can be sold");
+    if (!fixedAssetStatus.is("sellable", asset.data.status)) {
+      return new RuleError({ message: "Only active assets can be sold" });
     }
 
     const order = await insertSalesOrder(client, {
@@ -1671,7 +1814,10 @@ export const sellFixedAsset = defineServiceFn({
       createdBy: ctx.auditUserId
     });
     if (order.error || !order.data) {
-      return ctx.error("internal", "Failed to create sales order", order.error);
+      return new InternalError({
+        message: "Failed to create sales order",
+        cause: order.error
+      });
     }
     const salesOrderId = order.data.id;
 
@@ -1705,11 +1851,10 @@ export const sellFixedAsset = defineServiceFn({
         .delete()
         .eq("id", salesOrderId)
         .eq("companyId", companyId);
-      return ctx.error(
-        "internal",
-        "Failed to add the asset to the sales order",
-        { line: line.error, cleanup: removed.error }
-      );
+      return new InternalError({
+        message: "Failed to add the asset to the sales order",
+        cause: { line: line.error, cleanup: removed.error }
+      });
     }
     return { salesOrderId };
   }
@@ -1734,7 +1879,7 @@ export const disposeFixedAsset = defineServiceFn({
     fixedAssetId: z.string(),
     disposalDate: z.string().min(1, { message: "Disposal date is required" })
   }),
-  permission: { "accounting.assets": "Edit" },
+  permission: Permissions.Accounting.Assets.Edit,
   async run(ctx, { fixedAssetId, disposalDate }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -1753,13 +1898,15 @@ export const disposeFixedAsset = defineServiceFn({
         .eq("active", true)
     ]);
     if (asset.error || !asset.data.fixedAssetClass) {
-      return ctx.error("notFound", "Failed to get asset", asset.error);
+      return new NotFoundError({
+        message: "Failed to get asset",
+        cause: asset.error
+      });
     }
-    if (!SELLABLE_ASSET_STATUSES.includes(asset.data.status)) {
-      return ctx.error(
-        "rule",
-        "Only Active or Fully Depreciated assets can be disposed"
-      );
+    if (!fixedAssetStatus.next(asset.data.status).includes("Disposed")) {
+      return new RuleError({
+        message: "Only Active or Fully Depreciated assets can be disposed"
+      });
     }
     const assetClass = asset.data.fixedAssetClass;
 
@@ -1772,38 +1919,45 @@ export const disposeFixedAsset = defineServiceFn({
       "accounting"
     );
     if (period.error || !period.data) {
-      return ctx.error(
-        "internal",
-        "Failed to get accounting period",
-        period.error
+      return withFailureMessage(
+        refusal(period.error),
+        "Failed to get accounting period"
       );
     }
 
     const dimensionId = (entityType: string) =>
       (dimensions.data ?? []).find((d) => d.entityType === entityType)?.id;
 
-    try {
-      await service.postDisposal(ctx.asSystem.pg, {
-        fixedAssetId,
-        fixedAssetReadableId: asset.data.fixedAssetId,
-        disposalDate,
-        disposalMethod: "Scrapping",
-        acquisitionCost: Number(asset.data.acquisitionCost),
-        accumulatedDepreciation: Number(asset.data.accumulatedDepreciation),
-        locationId: asset.data.locationId,
-        fixedAssetClassId: asset.data.fixedAssetClassId,
-        assetAccountId: assetClass.assetAccountId,
-        accumulatedDepreciationAccountId:
-          assetClass.accumulatedDepreciationAccountId,
-        lossOnDisposalAccountId: assetClass.lossOnDisposalAccountId,
-        accountingPeriodId: period.data,
-        locationDimensionId: dimensionId("Location"),
-        assetClassDimensionId: dimensionId("FixedAssetClass"),
-        companyId,
-        userId: ctx.auditUserId
-      });
-    } catch (err) {
-      return service.refusal(ctx, err, "Failed to post asset disposal");
+    const accountingPeriodId = period.data;
+    const posted = await Result.tryPromise({
+      try: () =>
+        service.postDisposal(ctx.asSystem.pg, {
+          fixedAssetId,
+          fixedAssetReadableId: asset.data.fixedAssetId,
+          disposalDate,
+          disposalMethod: "Scrapping",
+          acquisitionCost: Number(asset.data.acquisitionCost),
+          accumulatedDepreciation: Number(asset.data.accumulatedDepreciation),
+          locationId: asset.data.locationId,
+          fixedAssetClassId: asset.data.fixedAssetClassId,
+          assetAccountId: assetClass.assetAccountId,
+          accumulatedDepreciationAccountId:
+            assetClass.accumulatedDepreciationAccountId,
+          lossOnDisposalAccountId: assetClass.lossOnDisposalAccountId,
+          accountingPeriodId,
+          locationDimensionId: dimensionId("Location"),
+          assetClassDimensionId: dimensionId("FixedAssetClass"),
+          companyId,
+          userId: ctx.auditUserId
+        }),
+      catch: (error) => error
+    });
+    if (posted.isErr()) {
+      return service.refusal(
+        ctx,
+        posted.error,
+        "Failed to post asset disposal"
+      );
     }
     return { fixedAssetId };
   }
@@ -1839,7 +1993,7 @@ export const registerFixedAsset = defineServiceFn({
       .string()
       .min(1, { message: "Depreciation start date is required" })
   }),
-  permission: { "accounting.assets": "Edit" },
+  permission: Permissions.Accounting.Assets.Edit,
   async run(ctx, { fixedAssetId, ...registration }) {
     const client = ctx.asCaller.supabase;
     const companyId = ctx.company.id;
@@ -1861,71 +2015,75 @@ export const registerFixedAsset = defineServiceFn({
         .eq("active", true)
     ]);
     if (asset.error || !asset.data?.fixedAssetClass) {
-      return ctx.error("notFound", "Failed to get fixed asset", asset.error);
+      return new NotFoundError({
+        message: "Failed to get fixed asset",
+        cause: asset.error
+      });
     }
     if (defaults.error) {
-      return ctx.error(
-        "internal",
-        "Failed to get the default accounts",
-        defaults.error
-      );
+      return new InternalError({
+        message: "Failed to get the default accounts",
+        cause: defaults.error
+      });
     }
     if (dimensions.error) {
-      return ctx.error(
-        "internal",
-        "Failed to resolve dimensions",
-        dimensions.error
-      );
+      return new InternalError({
+        message: "Failed to resolve dimensions",
+        cause: dimensions.error
+      });
     }
 
     const assetClass = asset.data.fixedAssetClass;
     const dimensionId = (entityType: string) =>
       dimensions.data.find((d) => d.entityType === entityType)?.id;
 
-    try {
-      // A GL entry (Dr asset / Cr owner equity) rather than a bare status
-      // flip, so no capitalized asset exists without a journal. An asset in a
-      // construction-in-progress class is registered as Under Construction: it
-      // accumulates cost until it is capitalized into its in-service class,
-      // and is not depreciated before then.
-      await service.postAssetRegistration(ctx.asSystem.pg, {
-        fixedAssetId,
-        fixedAssetReadableId: asset.data.fixedAssetId,
-        registration,
-        posting: {
-          locationId: asset.data.locationId,
-          fixedAssetClassId: asset.data.fixedAssetClassId,
-          assetAccountId: assetClass.assetAccountId,
-          accumulatedDepreciationAccountId:
-            assetClass.accumulatedDepreciationAccountId,
-          offsetAccountId: defaults.data.retainedEarningsAccount,
-          locationDimensionId: dimensionId("Location"),
-          assetClassDimensionId: dimensionId("FixedAssetClass"),
-          resolveAccountingPeriodId: async (postingDate) => {
-            // Accounting → Periods owns the period: found or created as
-            // the system, for this company.
-            const period = await service.getOrCreateAccountingPeriod(
-              ctx.asSystem.supabase,
-              companyId,
-              postingDate,
-              "accounting"
-            );
-            if (period.error || !period.data) {
-              throw new Error(
-                period.error?.message ?? "Failed to get accounting period"
+    // A GL entry (Dr asset / Cr owner equity) rather than a bare status
+    // flip, so no capitalized asset exists without a journal. An asset in a
+    // construction-in-progress class is registered as Under Construction: it
+    // accumulates cost until it is capitalized into its in-service class,
+    // and is not depreciated before then.
+    const registered = await Result.tryPromise({
+      try: () =>
+        service.postAssetRegistration(ctx.asSystem.pg, {
+          fixedAssetId,
+          fixedAssetReadableId: asset.data.fixedAssetId,
+          registration,
+          posting: {
+            locationId: asset.data.locationId,
+            fixedAssetClassId: asset.data.fixedAssetClassId,
+            assetAccountId: assetClass.assetAccountId,
+            accumulatedDepreciationAccountId:
+              assetClass.accumulatedDepreciationAccountId,
+            offsetAccountId: defaults.data.retainedEarningsAccount,
+            locationDimensionId: dimensionId("Location"),
+            assetClassDimensionId: dimensionId("FixedAssetClass"),
+            resolveAccountingPeriodId: async (postingDate) => {
+              // Accounting → Periods owns the period: found or created as
+              // the system, for this company.
+              const period = await service.getOrCreateAccountingPeriod(
+                ctx.asSystem.supabase,
+                companyId,
+                postingDate,
+                "accounting"
               );
+              if (period.error || !period.data) {
+                throw new Error(
+                  period.error?.message ?? "Failed to get accounting period"
+                );
+              }
+              return period.data;
             }
-            return period.data;
-          }
-        },
-        status: assetClass.isConstructionInProgress
-          ? "Under Construction"
-          : "Active",
-        companyId,
-        userId: ctx.auditUserId
-      });
-    } catch (err) {
-      return service.refusal(ctx, err, "Failed to register asset");
+          },
+          status: assetClass.isConstructionInProgress
+            ? "Under Construction"
+            : "Active",
+          companyId,
+          userId: ctx.auditUserId
+        }),
+      catch: (error) => error
+    });
+    if (registered.isErr()) {
+      return service.refusal(ctx, registered.error, "Failed to register asset");
     }
     return { fixedAssetId };
   }
@@ -1948,7 +2106,7 @@ export const overrideExchangeRate = defineServiceFn({
     currencyCode: z.string().trim().min(1, { message: "Currency is required" }),
     rate: z.number().positive({ message: "Rate must be positive" })
   }),
-  permission: { "accounting.exchangeRates": "Edit" },
+  permission: Permissions.Accounting.ExchangeRates.Edit,
   async run(ctx, { currencyCode, rate }) {
     const client = ctx.asCaller.supabase;
     // The resolver checks base before overrides, so a pin on the base code
@@ -1959,7 +2117,9 @@ export const overrideExchangeRate = defineServiceFn({
       .eq("id", ctx.company.id)
       .single();
     if (company.data?.baseCurrencyCode === currencyCode) {
-      return ctx.error("rule", "The base currency's exchange rate is always 1");
+      return new RuleError({
+        message: "The base currency's exchange rate is always 1"
+      });
     }
 
     const result = await service.upsertExchangeRateOverride(client, {
@@ -1970,11 +2130,10 @@ export const overrideExchangeRate = defineServiceFn({
       updatedBy: ctx.auditUserId
     });
     if (result.error) {
-      return ctx.error(
-        "internal",
-        "Failed to update exchange rate",
-        result.error
-      );
+      return new InternalError({
+        message: "Failed to update exchange rate",
+        cause: result.error
+      });
     }
     return { currencyCode, rate };
   }
@@ -1993,7 +2152,7 @@ export const resetExchangeRate = defineServiceFn({
   input: z.object({
     currencyCode: z.string().min(1, { message: "Currency code is required" })
   }),
-  permission: { "accounting.exchangeRates": "Edit" },
+  permission: Permissions.Accounting.ExchangeRates.Edit,
   async run(ctx, { currencyCode }) {
     const result = await service.deleteExchangeRateOverride(
       ctx.asCaller.supabase,
@@ -2001,11 +2160,10 @@ export const resetExchangeRate = defineServiceFn({
       currencyCode
     );
     if (result.error) {
-      return ctx.error(
-        "internal",
-        "Failed to reset exchange rate",
-        result.error
-      );
+      return new InternalError({
+        message: "Failed to reset exchange rate",
+        cause: result.error
+      });
     }
     return { currencyCode };
   }
@@ -2036,7 +2194,7 @@ export const updateCurrency = defineServiceFn({
       .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
       .optional()
   }),
-  permission: { "accounting.exchangeRates": "Edit" },
+  permission: Permissions.Accounting.ExchangeRates.Edit,
   async run(ctx, input) {
     const companyId = ctx.company.id;
     const { rate, displayedRate } = input;
@@ -2051,11 +2209,10 @@ export const updateCurrency = defineServiceFn({
         companyId
       );
       if (current.error) {
-        return ctx.error(
-          "internal",
-          "Failed to read the current exchange rate",
-          current.error
-        );
+        return new InternalError({
+          message: "Failed to read the current exchange rate",
+          cause: current.error
+        });
       }
       const resolved = current.data.find((r) => r.currencyCode === input.code);
       if (
@@ -2066,10 +2223,9 @@ export const updateCurrency = defineServiceFn({
       }
     }
 
-    try {
-      const saved = await service.saveCurrencyWithRateOverride(
-        ctx.asSystem.pg,
-        {
+    const updated = await Result.tryPromise({
+      try: () =>
+        service.saveCurrencyWithRateOverride(ctx.asSystem.pg, {
           currencyId: input.currencyId,
           companyId,
           companyGroupId: ctx.company.groupId,
@@ -2080,12 +2236,13 @@ export const updateCurrency = defineServiceFn({
             customFields: input.customFields ?? {}
           },
           overrideRate
-        }
-      );
-      if (!saved) return ctx.error("notFound", "Currency not found");
-    } catch (err) {
-      return ctx.error("internal", "Failed to update currency", err);
-    }
+        }),
+      catch: (cause) =>
+        new InternalError({ message: "Failed to update currency", cause })
+    });
+    if (updated.isErr()) return updated.error;
+    if (!updated.value)
+      return new NotFoundError({ message: "Currency not found" });
     return { currencyId: input.currencyId };
   }
 });
@@ -2107,7 +2264,7 @@ export const updateCurrency = defineServiceFn({
  */
 export const moveAccount = defineServiceFn({
   input: z.object({ accountId: z.string(), parentId: z.string().optional() }),
-  permission: { "accounting.chartOfAccounts": "Edit" },
+  permission: Permissions.Accounting.ChartOfAccounts.Edit,
   async run(ctx, { accountId, parentId }) {
     const client = ctx.asCaller.supabase;
     let update: {
@@ -2124,14 +2281,13 @@ export const moveAccount = defineServiceFn({
         .select("id, parentId, isGroup, class, incomeBalance, accountType")
         .eq("companyGroupId", ctx.company.groupId);
       if (accounts.error) {
-        return ctx.error(
-          "internal",
-          "Failed to get parent account",
-          accounts.error
-        );
+        return new InternalError({
+          message: "Failed to get parent account",
+          cause: accounts.error
+        });
       }
       const refused = accountMoveRefusal(accounts.data, accountId, parentId);
-      if (refused) return ctx.error("rule", refused);
+      if (refused) return new RuleError({ message: refused });
       const parent = accounts.data.find((a) => a.id === parentId);
       const moved = accounts.data.find((a) => a.id === accountId);
       update = {
@@ -2154,7 +2310,10 @@ export const moveAccount = defineServiceFn({
       .select("id")
       .single();
     if (result.error) {
-      return ctx.error("internal", "Failed to move account", result.error);
+      return new InternalError({
+        message: "Failed to move account",
+        cause: result.error
+      });
     }
     return { accountId };
   }
@@ -2185,8 +2344,7 @@ export const importChartOfAccounts = defineServiceFn({
       service.applyAccountImport
     );
     if (result.error) {
-      return fromServerFn(
-        ctx,
+      return withFailureMessage(
         result.error,
         "Failed to import the chart of accounts"
       );
@@ -2219,13 +2377,49 @@ export const enableAccountingCutover = defineServiceFn({
       service.activateAccounting
     );
     if (result.error) {
-      return fromServerFn(ctx, result.error, "Failed to enable accounting");
+      return withFailureMessage(result.error, "Failed to enable accounting");
     }
     return { cutoverDate: input.cutoverDate };
   }
 });
+
 /**
- * Get account ledger
+ * Set the opening unit cost of a FIFO or LIFO item.
+ *
+ * @remarks
+ * Wizard state for the enable: the item opens at this cost instead of the
+ * value of its cost layers. A null unit cost clears it. Refused after the
+ * cutover, and for an item that is not FIFO or LIFO. Never changes the item's
+ * own unit cost. Not published: the activation wizard is its only caller.
+ */
+export const setCutoverItemCost = defineServiceFn({
+  input: z.object({
+    itemId: z.string(),
+    unitCost: z.number().min(0).nullable()
+  }),
+  permission: { anyOf: accountingActivationGate("Edit") },
+  async run(ctx, input) {
+    const refusal = await saveCutoverItemCost(ctx.asSystem.pg, {
+      companyId: ctx.company.id,
+      userId: ctx.auditUserId,
+      itemId: input.itemId,
+      unitCost: input.unitCost
+    });
+    if (refusal) return new RuleError({ message: refusal });
+    return { itemId: input.itemId };
+  }
+});
+
+/**
+ * List the journal lines of one account, newest first.
+ *
+ * @remarks
+ * Pages through the lines of `accountId` for the company between `startDate`
+ * and `endDate`.
+ *
+ * @param accountId - The account.
+ * @param startDate - First posting date, YYYY-MM-DD. Null: 50 years back.
+ * @param endDate - Last posting date, YYYY-MM-DD. Null: today.
  *
  * @mcp read
  */
@@ -2238,20 +2432,31 @@ export const getAccountLedger = defineServiceFn({
     limit: z.number(),
     offset: z.number()
   }),
-  permission: { "accounting.chartOfAccounts": "View" },
+  // The ledger lists journal lines: journalLinesReadGate, written out for the manifest.
+  permission: Permissions.all(
+    Permissions.Accounting.ChartOfAccounts.View,
+    Permissions.Accounting.JournalEntries.View
+  ),
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getAccountLedger(
         ctx.asCaller.supabase,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get account ledger summary
+ * Get an account's opening balance, net change and closing balance over a date range.
+ *
+ * @remarks
+ * The opening balance is the closing balance less the net change.
+ *
+ * @param accountId - The account.
+ * @param startDate - First posting date, YYYY-MM-DD. Null: 50 years back.
+ * @param endDate - Last posting date, YYYY-MM-DD. Null: today.
  *
  * @mcp read
  */
@@ -2261,7 +2466,7 @@ export const getAccountLedgerSummary = defineServiceFn({
     startDate: z.string().nullable(),
     endDate: z.string().nullable()
   }),
-  permission: { "accounting.chartOfAccounts": "View" },
+  permission: Permissions.Accounting.ChartOfAccounts.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -2269,14 +2474,23 @@ export const getAccountLedgerSummary = defineServiceFn({
         ctx.asCaller.supabase,
         ctx.company.groupId,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get financial statement balances
+ * List every account of the company group with its balance over a date range.
+ *
+ * @remarks
+ * Each row is an account with `netChange` (the movement in the range),
+ * `balance` and `balanceAtDate`. With `includeCurrentYearEarnings`, a
+ * computed Net Income line is added to equity so a balance sheet balances.
+ *
+ * @param startDate - First posting date, YYYY-MM-DD. Send null for 50 years back.
+ * @param endDate - Last posting date, YYYY-MM-DD. Send null for today.
+ * @param includeCurrentYearEarnings - Balance sheet only: add a Net Income equity line, the net result of the income statement accounts.
  *
  * @mcp read
  */
@@ -2286,7 +2500,7 @@ export const getFinancialStatementBalances = defineServiceFn({
     endDate: z.string().nullable(),
     includeCurrentYearEarnings: z.boolean().optional()
   }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -2294,14 +2508,24 @@ export const getFinancialStatementBalances = defineServiceFn({
         ctx.asCaller.supabase,
         ctx.company.groupId,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Multi-period financial statement balances: one column per bucket, powered by the accountTreeBalancePeriodSeries RPC (snapshot-based, single journal scan)
+ * List account balances with one column per period bucket.
+ *
+ * @remarks
+ * Gives each account a balance for every bucket, as
+ * `getFinancialStatementBalances` does for one range. With `translate`, the
+ * balances are converted to `targetCurrency`. No buckets gives an empty
+ * list.
+ *
+ * @param buckets - The columns. Each has a `key`, `start` and `end` (YYYY-MM-DD), a `fiscalYear`, an optional `quarter`, and `isPartial`.
+ * @param includeCurrentYearEarnings - Balance sheet only: add a Net Income equity line to each bucket.
+ * @param translate - Send `{ targetCurrency }`, an ISO currency code, to convert the balances to it.
  *
  * @mcp read
  */
@@ -2320,7 +2544,7 @@ export const getFinancialStatementPeriodSeries = defineServiceFn({
     includeCurrentYearEarnings: z.boolean().optional(),
     translate: z.looseObject({ targetCurrency: z.string() }).optional()
   }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -2328,20 +2552,25 @@ export const getFinancialStatementPeriodSeries = defineServiceFn({
         ctx.asCaller.supabase,
         ctx.company.groupId,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get report pins
+ * List the reports the caller has pinned or unpinned.
+ *
+ * @remarks
+ * Returns `reportKey` and `pinned` for each report the caller has set. A
+ * report with no row keeps its default: the core financial statements
+ * default to pinned.
  *
  * @mcp read
  */
 export const getReportPins = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -2355,26 +2584,38 @@ export const getReportPins = defineServiceFn({
 });
 
 /**
- * Upsert report pin
+ * Pin or unpin a report for the caller.
+ *
+ * @remarks
+ * Saves the caller's choice for `reportKey`; the choice is per user.
+ *
+ * @param reportKey - The report.
+ * @param pinned - True pins the report; false unpins it.
  *
  * @mcp
  */
 export const upsertReportPin = defineServiceFn({
   input: z.looseObject({ reportKey: z.string(), pinned: z.boolean() }),
-  permission: { "accounting.reporting": "Edit" },
+  permission: Permissions.Accounting.Reporting.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertReportPin(
         ctx.asCaller.supabase,
-        payload(ctx, input).withUser().forUpsert() as never
+        payload(ctx, input).withUser().forUpsert()
       )
     );
   }
 });
 
 /**
- * The leaf accounts inside a report's account scope — the universe the per-report account multi-select filters within
+ * List the active leaf accounts that fall inside a report's account scope.
+ *
+ * @remarks
+ * Group accounts are left out. The result is ordered by account number.
+ *
+ * @param scope - Which accounts: `{ classes }` for account classes, `{ types }` for account types, or `{ source: "scrapAccounts" }` for the accounts in `scrapAccountIds`.
+ * @param scrapAccountIds - The scrap account ids, read when the scope is `scrapAccounts`. See `getScrapAccountIds`.
  *
  * @mcp read
  */
@@ -2418,22 +2659,34 @@ export const getAccountsInScope = defineServiceFn({
     ]),
     scrapAccountIds: z.array(z.string()).optional()
   }),
-  permission: { "accounting.chartOfAccounts": "View" },
+  permission: Permissions.Accounting.ChartOfAccounts.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getAccountsInScope(
         ctx.asCaller.supabase,
         ctx.company.groupId,
-        payload(ctx, input.scope).build() as never,
-        payload(ctx, input.scrapAccountIds).build() as never
+        payload(ctx, input.scope).build(),
+        payload(ctx, input.scrapAccountIds).build()
       )
     );
   }
 });
 
 /**
- * Get dimension pivot
+ * Sum journal-line amounts by one or two dimensions, by period or by a third dimension.
+ *
+ * @remarks
+ * Reads the lines of the accounts in the report's scope between `startDate`
+ * and `endDate`. A line with no value for a dimension falls in an Unassigned
+ * bucket.
+ *
+ * @param report - The report to pivot: its `key` (revenue, expenses, assets, inventory-change or scrap), its `accountScope` (`classes`, `types` or `source: scrapAccounts`) and its `defaultRows`.
+ * @param scrapAccountIds - The scrap account ids. Needed when `accountScope` is `source: scrapAccounts`; with none, the result is empty. See `getScrapAccountIds`.
+ * @param startDate - First posting date, YYYY-MM-DD. Required.
+ * @param endDate - Last posting date, YYYY-MM-DD. Required.
+ * @param periodEnds - The period end dates (YYYY-MM-DD) for the columns, when the column axis is a period.
+ * @param state - The layout: `rows` (up to two dimension ids), `columnAxis` (a period `bucket` of month, quarter or year, or a `dimensionId`), `measure` (amount, quantity or count), `percentOfTotal`, `sort`, `filters` and `accountIds`.
  *
  * @mcp read
  */
@@ -2523,20 +2776,41 @@ export const getDimensionPivot = defineServiceFn({
       accountIds: z.array(z.string().min(1)).default([])
     })
   }),
-  permission: { "accounting.dimensions": "View" },
+  permission: Permissions.Accounting.Dimensions.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getDimensionPivot(
         ctx.asCaller.supabase,
-        payload(ctx, input).withGroup().build() as never
+        payload(ctx, input).withGroup().build()
       )
     );
   }
 });
 
 /**
- * Drill-through: the journal lines behind one pivot cell
+ * List the journal lines behind one cell of a dimension pivot.
+ *
+ * @remarks
+ * Send the same `report`, dates and `filters` as the pivot, then name the
+ * cell with the row, column or period fields. A dimension sent with no
+ * value, or with its `IsNull` flag true, matches lines with no value for it
+ * (Unassigned). Leave an axis out to leave it unconstrained.
+ *
+ * @param report - The report to pivot: its `key` (revenue, expenses, assets, inventory-change or scrap), its `accountScope` (`classes`, `types` or `source: scrapAccounts`) and its `defaultRows`.
+ * @param scrapAccountIds - The scrap account ids. Needed when `accountScope` is `source: scrapAccounts`; with none, the result is empty. See `getScrapAccountIds`.
+ * @param startDate - First posting date, YYYY-MM-DD. Required.
+ * @param endDate - Last posting date, YYYY-MM-DD. Required.
+ * @param filters - The pivot's dimension filters, each a `dimensionId` and its `valueIds`.
+ * @param rowDimension1 - The first row dimension of the cell.
+ * @param rowValue1 - The cell's value of the first row dimension.
+ * @param rowDimension2 - The second row dimension of the cell.
+ * @param rowValue2 - The cell's value of the second row dimension.
+ * @param columnDimension - The column dimension of the cell.
+ * @param columnValue - The cell's value of the column dimension.
+ * @param columnPeriodStart - First date of the cell's period column, YYYY-MM-DD.
+ * @param columnPeriodEnd - Last date of the cell's period column, YYYY-MM-DD.
+ * @param accountIds - Only lines on these accounts.
  *
  * @mcp read
  */
@@ -2607,20 +2881,34 @@ export const getDimensionPivotLines = defineServiceFn({
     columnPeriodEnd: z.string().optional(),
     accountIds: z.array(z.string()).optional()
   }),
-  permission: { "accounting.dimensions": "View" },
+  // The pivot lists journal lines: journalLinesReadGate, written out for the manifest.
+  permission: Permissions.all(
+    Permissions.Accounting.Dimensions.View,
+    Permissions.Accounting.JournalEntries.View
+  ),
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getDimensionPivotLines(
         ctx.asCaller.supabase,
-        payload(ctx, input).withGroup().build() as never
+        payload(ctx, input).withGroup().build()
       )
     );
   }
 });
 
 /**
- * Get purchase line pivot
+ * Sum purchase-line amounts by one or two fields, by period or by a third field.
+ *
+ * @remarks
+ * Reads the company's purchase lines between `startDate` and `endDate`.
+ * Fields include supplier, supplierType, item, itemPostingGroup and
+ * costCenter.
+ *
+ * @param startDate - First date, YYYY-MM-DD. Required.
+ * @param endDate - Last date, YYYY-MM-DD. Required.
+ * @param periodEnds - The period end dates (YYYY-MM-DD) for the columns, when the column axis is a period.
+ * @param state - The layout: `rows` (up to two fields), `columnAxis` (a period `bucket` of month, quarter or year, or a `dimensionId`), `measure` (amount, quantity or count), `percentOfTotal`, `sort`, `filters` and `accountIds`.
  *
  * @mcp read
  */
@@ -2663,20 +2951,36 @@ export const getPurchaseLinePivot = defineServiceFn({
       accountIds: z.array(z.string().min(1)).default([])
     })
   }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getPurchaseLinePivot(
         ctx.asCaller.supabase,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get purchase line pivot lines
+ * List the purchase lines behind one cell of a purchase-line pivot.
+ *
+ * @remarks
+ * Send the same dates as the pivot, then name the cell with the row, column
+ * or period fields. A field sent with no value matches lines with no value
+ * for it. Leave an axis out to leave it unconstrained.
+ *
+ * @param startDate - First date, YYYY-MM-DD. Required.
+ * @param endDate - Last date, YYYY-MM-DD. Required.
+ * @param rowField1 - The first row field of the cell.
+ * @param rowValue1 - The cell's value of the first row field.
+ * @param rowField2 - The second row field of the cell.
+ * @param rowValue2 - The cell's value of the second row field.
+ * @param columnField - The column field of the cell.
+ * @param columnValue - The cell's value of the column field.
+ * @param columnPeriodStart - First date of the cell's period column, YYYY-MM-DD.
+ * @param columnPeriodEnd - Last date of the cell's period column, YYYY-MM-DD.
  *
  * @mcp read
  */
@@ -2693,42 +2997,51 @@ export const getPurchaseLinePivotLines = defineServiceFn({
     columnPeriodStart: z.string().optional(),
     columnPeriodEnd: z.string().optional()
   }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getPurchaseLinePivotLines(
         ctx.asCaller.supabase,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get report views
+ * List the saved views of the reports, by name.
+ *
+ * @remarks
+ * Private views are visible to their creator only; Company views to every
+ * employee.
+ *
+ * @param reportKey - Only the views of this report.
  *
  * @mcp read
  */
 export const getReportViews = defineServiceFn({
   input: z.looseObject({ reportKey: z.string().optional() }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getReportViews(
         ctx.asCaller.supabase,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Create a report view
+ * Save a named view of a report.
  *
  * @remarks
- * Upsert report view
+ * `visibility` is Private (only the creator sees it) or Company (every
+ * employee reads it). `config` holds the settings of the report: the pivot of
+ * an analytics report, or the tab, filters, sorts and columns of Sales Detail
+ * and Production. Returns the new view.
  *
  * @mcp
  */
@@ -2737,25 +3050,28 @@ export const createReportView = defineServiceFn({
     reportKey: z.string(),
     name: z.string(),
     visibility: z.enum(["Private", "Company"]),
-    config: z.unknown()
+    config: z.record(z.string(), z.json())
   }),
-  permission: { "accounting.reporting": "Create" },
+  permission: Permissions.Accounting.Reporting.Create,
   async run(ctx, input) {
+    // A create only creates: an `id` would make the upsert below change
+    // an existing record instead.
+    const { id: _id, ...fields } = input;
     return unwrap(
       ctx,
       await service.upsertReportView(
         ctx.asCaller.supabase,
-        payload(ctx, input).forCreate() as never
+        payload(ctx, fields).forCreate()
       )
     );
   }
 });
 
 /**
- * Update a report view
+ * Change the name, visibility and settings of a saved view.
  *
  * @remarks
- * Upsert report view
+ * Changes the view with `id`. Only its owner can write it.
  *
  * @mcp
  */
@@ -2765,34 +3081,37 @@ export const updateReportView = defineServiceFn({
     reportKey: z.string(),
     name: z.string(),
     visibility: z.enum(["Private", "Company"]),
-    config: z.unknown()
+    config: z.record(z.string(), z.json()).optional()
   }),
-  permission: { "accounting.reporting": "Edit" },
+  permission: Permissions.Accounting.Reporting.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertReportView(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpdate() as never
+        payload(ctx, input).forUpdate()
       )
     );
   }
 });
 
 /**
- * Delete report view
+ * Delete a saved view.
+ *
+ * @remarks
+ * Removes the view with `id`. Refused when the company has no such view.
  *
  * @mcp destructive
  */
 export const deleteReportView = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.reporting": "Full" },
+  permission: Permissions.Accounting.Reporting.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.deleteReportView(
         ctx.asCaller.supabase,
-        input.id as never,
+        input.id,
         ctx.company.id
       )
     );
@@ -2800,7 +3119,11 @@ export const deleteReportView = defineServiceFn({
 });
 
 /**
- * Get companies in group
+ * List the active companies of the caller's company group, by name.
+ *
+ * @remarks
+ * Returns id, name, base currency, time zone and parent company. Elimination
+ * entities are left out.
  *
  * @mcp read
  */
@@ -2819,61 +3142,74 @@ export const getCompaniesInGroup = defineServiceFn({
 });
 
 /**
- * Delete account
+ * Delete a ledger account.
+ *
+ * @remarks
+ * Removes the account row with `accountId`; it is not deactivated. Refused
+ * when no such account exists.
  *
  * @mcp destructive
  */
 export const deleteAccount = defineServiceFn({
   input: z.looseObject({ accountId: z.string() }),
-  permission: { "accounting.chartOfAccounts": "Full" },
+  permission: Permissions.Accounting.ChartOfAccounts.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.deleteAccount(
-        ctx.asCaller.supabase,
-        input.accountId as never
-      )
+      await service.deleteAccount(ctx.asCaller.supabase, input.accountId)
     );
   }
 });
 
 /**
- * Delete payment term
+ * Deactivate a payment term.
+ *
+ * @remarks
+ * Marks the payment term with `paymentTermId` inactive. The row stays.
+ * Refused when no such term exists.
  *
  * @mcp destructive
  */
 export const deletePaymentTerm = defineServiceFn({
   input: z.looseObject({ paymentTermId: z.string() }),
-  permission: { "accounting.paymentTerms": "Full" },
+  permission: Permissions.Accounting.PaymentTerms.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.deletePaymentTerm(
         ctx.asCaller.supabase,
-        input.paymentTermId as never
+        input.paymentTermId
       )
     );
   }
 });
 
 /**
- * Get account
+ * Get one account by id, with all its fields.
  *
  * @mcp read
  */
 export const getAccount = defineServiceFn({
   input: z.looseObject({ accountId: z.string() }),
-  permission: { "accounting.chartOfAccounts": "View" },
+  permission: Permissions.Accounting.ChartOfAccounts.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getAccount(ctx.asCaller.supabase, input.accountId as never)
+      await service.getAccount(ctx.asCaller.supabase, input.accountId)
     );
   }
 });
 
 /**
- * Get accounts list
+ * List the group's active accounts as id, number, name, class and type.
+ *
+ * @remarks
+ * Ordered by number. Group accounts are included unless `isGroup` says
+ * otherwise.
+ *
+ * @param isGroup - True lists group accounts only; false lists ledger accounts only.
+ * @param incomeBalance - Only Balance Sheet or only Income Statement accounts.
+ * @param classes - Only accounts of these classes.
  *
  * @mcp read
  */
@@ -2895,14 +3231,14 @@ export const getAccountsList = defineServiceFn({
       await service.getAccountsList(
         ctx.asCaller.supabase,
         ctx.company.groupId,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get group accounts
+ * List the group's active group (parent) accounts, by name.
  *
  * @mcp read
  */
@@ -2918,7 +3254,11 @@ export const getGroupAccounts = defineServiceFn({
 });
 
 /**
- * Get base currency
+ * Get the company's base currency.
+ *
+ * @remarks
+ * Returns the currency row of the company group that matches the company's
+ * base currency code.
  *
  * @mcp read
  */
@@ -2934,7 +3274,14 @@ export const getBaseCurrency = defineServiceFn({
 });
 
 /**
- * Get chart of accounts
+ * List the group's active accounts with their balances over a date range.
+ *
+ * @remarks
+ * Ordered by account number.
+ *
+ * @param incomeBalance - Only Balance Sheet or only Income Statement accounts. Send null for both.
+ * @param startDate - First posting date, YYYY-MM-DD. Send null for 50 years back.
+ * @param endDate - Last posting date, YYYY-MM-DD. Send null for today.
  *
  * @mcp read
  */
@@ -2944,86 +3291,98 @@ export const getChartOfAccounts = defineServiceFn({
     startDate: z.string().nullable(),
     endDate: z.string().nullable()
   }),
-  permission: { "accounting.chartOfAccounts": "View" },
+  permission: Permissions.Accounting.ChartOfAccounts.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getChartOfAccounts(
         ctx.asCaller.supabase,
         ctx.company.groupId,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get currency
+ * Get one currency of the company group by id.
+ *
+ * @param currencyId - The currency row id, not its code.
  *
  * @mcp read
  */
 export const getCurrency = defineServiceFn({
   input: z.looseObject({ currencyId: z.string() }),
-  permission: { "accounting.exchangeRates": "View" },
+  permission: Permissions.Accounting.ExchangeRates.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getCurrency(
-        ctx.asCaller.supabase,
-        input.currencyId as never
-      )
+      await service.getCurrency(ctx.asCaller.supabase, input.currencyId)
     );
   }
 });
 
 /**
- * Get currency by code
+ * Get one currency of the company group by its code.
+ *
+ * @param currencyCode - The ISO code, for example EUR.
  *
  * @mcp read
  */
 export const getCurrencyByCode = defineServiceFn({
   input: z.looseObject({ currencyCode: z.string() }),
-  permission: { "accounting.exchangeRates": "View" },
+  permission: Permissions.Accounting.ExchangeRates.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getCurrencyByCode(
         ctx.asCaller.supabase,
         ctx.company.groupId,
-        input.currencyCode as never
+        input.currencyCode
       )
     );
   }
 });
 
 /**
- * The one sanctioned answer to "how many units of `currencyCode` per 1 unit of THIS company's base currency, right now"
+ * Get how many units of a currency equal one unit of the company's base currency.
+ *
+ * @remarks
+ * The base currency is 1. Next a rate pinned for the company wins; otherwise
+ * the rate is the ratio of the two market rates. A currency with no rate is
+ * an error, never 1.
+ *
+ * @param currencyCode - The ISO code, for example EUR.
  *
  * @mcp read
  */
 export const getExchangeRate = defineServiceFn({
   input: z.looseObject({ currencyCode: z.string() }),
-  permission: { "accounting.exchangeRates": "View" },
+  permission: Permissions.Accounting.ExchangeRates.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getExchangeRate(
         ctx.asCaller.supabase,
         ctx.company.id,
-        input.currencyCode as never
+        input.currencyCode
       )
     );
   }
 });
 
 /**
- * Every active currency of the company's group, resolved for THIS company, with provenance: 'base' | 'override' | 'market' | 'missing'
+ * List every active currency of the group with its rate for this company.
+ *
+ * @remarks
+ * Each row says where the rate comes from: `base`, `override` (pinned for
+ * the company), `market` or `missing`.
  *
  * @mcp read
  */
 export const getExchangeRates = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.exchangeRates": "View" },
+  permission: Permissions.Accounting.ExchangeRates.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3033,7 +3392,10 @@ export const getExchangeRates = defineServiceFn({
 });
 
 /**
- * Get currencies
+ * List the active currencies of the company group, with paging and search.
+ *
+ * @remarks
+ * `search` matches the currency name.
  *
  * @mcp read
  */
@@ -3047,27 +3409,30 @@ export const getCurrencies = defineServiceFn({
     offset: z.number().int().default(0),
     search: z.string().nullable().optional()
   }),
-  permission: { "accounting.exchangeRates": "View" },
+  permission: Permissions.Accounting.ExchangeRates.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getCurrencies(
         ctx.asCaller.supabase,
         ctx.company.groupId,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * The full ISO currency list for pickers, carrying the company group's configured `decimalPlaces` where the currency has been set up
+ * List every ISO currency with the group's decimal places.
+ *
+ * @remarks
+ * `decimalPlaces` is null for a currency the group has not set up.
  *
  * @mcp read
  */
 export const getCurrenciesList = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.exchangeRates": "View" },
+  permission: Permissions.Accounting.ExchangeRates.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3080,13 +3445,17 @@ export const getCurrenciesList = defineServiceFn({
 });
 
 /**
- * Get accounting periods
+ * List the company's accounting periods, newest first.
+ *
+ * @remarks
+ * Each row has the dates, `status`, `closeStatus`, fiscal year, period
+ * number and the lock and close stamps.
  *
  * @mcp read
  */
 export const getAccountingPeriods = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.accountingPeriods": "View" },
+  permission: Permissions.Accounting.AccountingPeriods.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3096,19 +3465,26 @@ export const getAccountingPeriods = defineServiceFn({
 });
 
 /**
- * Get accounting period deletability
+ * Tell whether an accounting period can be deleted, and why not.
+ *
+ * @remarks
+ * Returns `canDelete`, the `reason` when it is false, `closeStatus` and
+ * `journalCount`. Only an Open period with no journal posted to it can be
+ * deleted.
+ *
+ * @param periodId - The accounting period.
  *
  * @mcp read
  */
 export const getAccountingPeriodDeletability = defineServiceFn({
   input: z.looseObject({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "View" },
+  permission: Permissions.Accounting.AccountingPeriods.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getAccountingPeriodDeletability(
         ctx.asCaller.supabase,
-        input.periodId as never,
+        input.periodId,
         ctx.company.id
       )
     );
@@ -3116,29 +3492,39 @@ export const getAccountingPeriodDeletability = defineServiceFn({
 });
 
 /**
- * Delete accounting period
+ * Delete an accounting period.
+ *
+ * @remarks
+ * Refused unless the period is Open and no journal is posted to it. Its
+ * close checklist tasks go with it.
+ *
+ * @param periodId - The accounting period.
  *
  * @mcp destructive
  */
 export const deleteAccountingPeriod = defineServiceFn({
   input: z.looseObject({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Full" },
+  permission: Permissions.Accounting.AccountingPeriods.Full,
   async run(ctx, input) {
     return await service.deleteAccountingPeriod(
       ctx.asCaller.supabase,
-      payload(ctx, input).build() as never
+      payload(ctx, input).build()
     );
   }
 });
 
 /**
- * Get fiscal calendar committed
+ * Tell whether the fiscal calendar is committed.
+ *
+ * @remarks
+ * Returns `committed`: true once any period is Locked or Closed, or any
+ * journal has posted. After that the fiscal year start month is fixed.
  *
  * @mcp read
  */
 export const getFiscalCalendarCommitted = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.fiscalYear": "View" },
+  permission: Permissions.Accounting.FiscalYear.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3151,14 +3537,13 @@ export const getFiscalCalendarCommitted = defineServiceFn({
 });
 
 /**
- * Create fiscal year periods
+ * Create the missing monthly accounting periods of a fiscal year.
  *
  * @remarks
  * Creates the fiscal year's monthly accounting periods that do not exist yet,
- * from the fiscal year settings' start month, as Generate Fiscal Year does.
- * Returns the new periods' ids; none when the year is already complete. With
- * `startMonth`, a call is refused when the settings now start the year in
- * another month: the dialog sends the month it showed the range from.
+ * from the fiscal year settings' start month. Returns the new periods' ids;
+ * none when the year is already complete. With `startMonth`, the call is
+ * refused when the settings start the year in another month.
  *
  * @param fiscalYear - The fiscal year, named by the calendar year it ends in (2000 to 2200).
  * @param startMonth - The month (1 to 12) the year is expected to start in. Left out, the settings' month is used.
@@ -3170,49 +3555,59 @@ export const createFiscalYearPeriods = defineServiceFn({
     fiscalYear: z.number().int().min(2000).max(2200),
     startMonth: z.number().int().min(1).max(12).optional()
   }),
-  permission: { "accounting.accountingPeriods": "Create" },
+  permission: Permissions.Accounting.AccountingPeriods.Create,
   async run(ctx, input) {
     const created = unwrap(
       ctx,
       await service.createFiscalYearPeriods(
         ctx.asCaller.supabase,
-        payload(ctx, input).withUser().forUpsert() as never,
+        payload(ctx, input).withUser().forUpsert(),
         ctx.asSystem.supabase
       )
     );
-    if (created instanceof CarbonError) return created;
+    if (isServiceError(created)) return created;
     return { ids: created.map((period) => period.id) };
   }
 });
 
 /**
- * Idempotently instantiate the checklist for a period from active definitions, then overlay live readiness
+ * Get a period's close checklist, creating it on first call.
+ *
+ * @remarks
+ * Creates the period's task rows from the active task definitions when they
+ * are missing, then returns the tasks with their live readiness, `canClose`,
+ * `blockingReason` and `autoTaskStates`.
+ *
+ * @param periodId - The accounting period.
  *
  * @mcp
  */
 export const getPeriodCloseChecklist = defineServiceFn({
   input: z.looseObject({ periodId: z.string() }),
-  permission: { "accounting.accountingPeriods": "Edit" },
+  permission: Permissions.Accounting.AccountingPeriods.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getPeriodCloseChecklist(
         ctx.asCaller.supabase,
         ctx.asSystem.pg,
-        payload(ctx, input).withGroup().withUser().build() as never
+        payload(ctx, input).withGroup().withUser().build()
       )
     );
   }
 });
 
 /**
- * Get default accounts
+ * Get the company's default posting accounts.
+ *
+ * @remarks
+ * Returns one row with an account id for each default.
  *
  * @mcp read
  */
 export const getDefaultAccounts = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.defaultAccounts": "View" },
+  permission: Permissions.Accounting.DefaultAccounts.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3222,13 +3617,16 @@ export const getDefaultAccounts = defineServiceFn({
 });
 
 /**
- * The GL account ids scrap postings offset to, for the scrap analytics report's account scope (accountScope.source === "scrapAccounts")
+ * List the account ids that scrap postings offset to.
+ *
+ * @remarks
+ * Empty when no scrap account is set.
  *
  * @mcp read
  */
 export const getScrapAccountIds = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3238,13 +3636,16 @@ export const getScrapAccountIds = defineServiceFn({
 });
 
 /**
- * Get fiscal year settings
+ * Get the company's fiscal year settings.
+ *
+ * @remarks
+ * Returns the fiscal year start month and the tax year start month.
  *
  * @mcp read
  */
 export const getFiscalYearSettings = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.fiscalYear": "View" },
+  permission: Permissions.Accounting.FiscalYear.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3254,26 +3655,23 @@ export const getFiscalYearSettings = defineServiceFn({
 });
 
 /**
- * Get payment term
+ * Get one payment term by id.
  *
  * @mcp read
  */
 export const getPaymentTerm = defineServiceFn({
   input: z.looseObject({ paymentTermId: z.string() }),
-  permission: { "accounting.paymentTerms": "View" },
+  permission: Permissions.Accounting.PaymentTerms.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getPaymentTerm(
-        ctx.asCaller.supabase,
-        input.paymentTermId as never
-      )
+      await service.getPaymentTerm(ctx.asCaller.supabase, input.paymentTermId)
     );
   }
 });
 
 /**
- * Get payment terms
+ * List the company's payment terms, with paging and search.
  *
  * @mcp read
  */
@@ -3287,27 +3685,27 @@ export const getPaymentTerms = defineServiceFn({
     offset: z.number().int().default(0),
     search: z.string().nullable().optional()
   }),
-  permission: { "accounting.paymentTerms": "View" },
+  permission: Permissions.Accounting.PaymentTerms.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getPaymentTerms(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get payment terms list
+ * List the company's active payment terms as id and name.
  *
  * @mcp read
  */
 export const getPaymentTermsList = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.paymentTerms": "View" },
+  permission: Permissions.Accounting.PaymentTerms.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3317,7 +3715,12 @@ export const getPaymentTermsList = defineServiceFn({
 });
 
 /**
- * Save both defaults sections atomically after validating the effective mapping
+ * Update the company's default posting accounts.
+ *
+ * @remarks
+ * Saves the accounts sent. An optional account sent as an empty string is
+ * cleared. Refused when the shipping revenue account is not an active
+ * Revenue leaf account of the company group.
  *
  * @mcp
  */
@@ -3389,20 +3792,23 @@ export const updateDefaultAccounts = defineServiceFn({
     rightOfUseAmortizationExpenseAccount: z.string().optional(),
     leaseInterestExpenseAccount: z.string().optional()
   }),
-  permission: { "accounting.defaultAccounts": "Edit" },
+  permission: Permissions.Accounting.DefaultAccounts.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.updateDefaultAccounts(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpdate() as never
+        payload(ctx, input).forUpdate()
       )
     );
   }
 });
 
 /**
- * Update fiscal year settings
+ * Set the fiscal year start month and the tax year start month.
+ *
+ * @remarks
+ * Saves `startMonth` and `taxStartMonth` for the company.
  *
  * @mcp
  */
@@ -3437,23 +3843,26 @@ export const updateFiscalYearSettings = defineServiceFn({
       "December"
     ])
   }),
-  permission: { "accounting.fiscalYear": "Edit" },
+  permission: Permissions.Accounting.FiscalYear.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.updateFiscalYearSettings(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpdate() as never
+        payload(ctx, input).forUpdate()
       )
     );
   }
 });
 
 /**
- * Create a account
+ * Create a ledger account or a group account in the chart of accounts.
  *
  * @remarks
- * Upsert account
+ * Set `isGroup` for a group account. `parentId` places it under a group. The
+ * class and `incomeBalance` must agree: Asset, Liability and Equity are
+ * Balance Sheet; Revenue and Expense are Income Statement. Returns the new
+ * account.
  *
  * @mcp
  */
@@ -3493,34 +3902,32 @@ export const createAccount = defineServiceFn({
       incomeBalance: z.enum(["Balance Sheet", "Income Statement"]),
       class: z.enum(["Asset", "Liability", "Equity", "Revenue", "Expense"]),
       consolidatedRate: z.enum(["Average", "Current", "Historical"]),
-      customFields: z.unknown().optional(),
-      id: z
-        .string()
-        .describe("Send to update that record; omit to create a new one.")
-        .optional()
+      customFields: customFieldValues.optional(),
+      id: z.string().describe("Leave out. The id is generated.").optional()
     })
     .refine(accountClassMatchesIncomeBalance, {
       message:
         "Asset, Liability and Equity are Balance Sheet accounts; Revenue and Expense are Income Statement accounts",
       path: ["class"]
     }),
-  permission: { "accounting.chartOfAccounts": "Create" },
+  permission: Permissions.Accounting.ChartOfAccounts.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertAccount(
         ctx.asCaller.supabase,
-        payload(ctx, input).withoutCompany().withGroup().forCreate() as never
+        payload(ctx, input).withoutCompany().withGroup().forCreate()
       )
     );
   }
 });
 
 /**
- * Update a account
+ * Change the details of an account.
  *
  * @remarks
- * Upsert account
+ * Changes the account with `id`. The class and `incomeBalance` must agree,
+ * as for `createAccount`.
  *
  * @mcp
  */
@@ -3560,11 +3967,8 @@ export const updateAccount = defineServiceFn({
       incomeBalance: z.enum(["Balance Sheet", "Income Statement"]),
       class: z.enum(["Asset", "Liability", "Equity", "Revenue", "Expense"]),
       consolidatedRate: z.enum(["Average", "Current", "Historical"]),
-      customFields: z.unknown().optional(),
-      id: z
-        .string()
-        .describe("Send to update that record; omit to create a new one.")
-        .optional()
+      customFields: customFieldValues.optional(),
+      id: z.string().describe("The account to change.").optional()
     })
     .required({ id: true })
     .refine(accountClassMatchesIncomeBalance, {
@@ -3572,23 +3976,25 @@ export const updateAccount = defineServiceFn({
         "Asset, Liability and Equity are Balance Sheet accounts; Revenue and Expense are Income Statement accounts",
       path: ["class"]
     }),
-  permission: { "accounting.chartOfAccounts": "Edit" },
+  permission: Permissions.Accounting.ChartOfAccounts.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertAccount(
         ctx.asCaller.supabase,
-        payload(ctx, input).withoutCompany().withGroup().forUpdate() as never
+        payload(ctx, input).withoutCompany().withGroup().forUpdate()
       )
     );
   }
 });
 
 /**
- * Create a payment term
+ * Create a payment term.
  *
  * @remarks
- * Upsert payment term
+ * `daysDue` is when payment is due. `daysDiscount` and `discountPercentage`
+ * set an early-payment discount. `calculationMethod` is Net, End of Month or
+ * Day of Month. Returns the new term's id.
  *
  * @mcp
  */
@@ -3599,29 +4005,26 @@ export const createPaymentTerm = defineServiceFn({
     daysDiscount: z.number().min(0),
     discountPercentage: z.number().min(0).max(100),
     calculationMethod: z.enum(["Net", "End of Month", "Day of Month"]),
-    customFields: z.unknown().optional(),
-    id: z
-      .string()
-      .describe("Send to update that record; omit to create a new one.")
-      .optional()
+    customFields: customFieldValues.optional(),
+    id: z.string().describe("Leave out. The id is generated.").optional()
   }),
-  permission: { "accounting.paymentTerms": "Create" },
+  permission: Permissions.Accounting.PaymentTerms.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertPaymentTerm(
         ctx.asCaller.supabase,
-        payload(ctx, input).forCreate() as never
+        payload(ctx, input).forCreate()
       )
     );
   }
 });
 
 /**
- * Update a payment term
+ * Change a payment term.
  *
  * @remarks
- * Upsert payment term
+ * Changes the payment term with `id`.
  *
  * @mcp
  */
@@ -3633,65 +4036,60 @@ export const updatePaymentTerm = defineServiceFn({
       daysDiscount: z.number().min(0),
       discountPercentage: z.number().min(0).max(100),
       calculationMethod: z.enum(["Net", "End of Month", "Day of Month"]),
-      customFields: z.unknown().optional(),
-      id: z
-        .string()
-        .describe("Send to update that record; omit to create a new one.")
-        .optional()
+      customFields: customFieldValues.optional(),
+      id: z.string().describe("The payment term to change.").optional()
     })
     .required({ id: true }),
-  permission: { "accounting.paymentTerms": "Edit" },
+  permission: Permissions.Accounting.PaymentTerms.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertPaymentTerm(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpdate() as never
+        payload(ctx, input).forUpdate()
       )
     );
   }
 });
 
 /**
- * Delete cost center
+ * Delete a cost center.
+ *
+ * @remarks
+ * Removes the cost center with `costCenterId`. Refused when no such cost
+ * center exists.
  *
  * @mcp destructive
  */
 export const deleteCostCenter = defineServiceFn({
   input: z.looseObject({ costCenterId: z.string() }),
-  permission: { "accounting.costCenters": "Full" },
+  permission: Permissions.Accounting.CostCenters.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.deleteCostCenter(
-        ctx.asCaller.supabase,
-        input.costCenterId as never
-      )
+      await service.deleteCostCenter(ctx.asCaller.supabase, input.costCenterId)
     );
   }
 });
 
 /**
- * Get cost center
+ * Get one cost center by id.
  *
  * @mcp read
  */
 export const getCostCenter = defineServiceFn({
   input: z.looseObject({ costCenterId: z.string() }),
-  permission: { "accounting.costCenters": "View" },
+  permission: Permissions.Accounting.CostCenters.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getCostCenter(
-        ctx.asCaller.supabase,
-        input.costCenterId as never
-      )
+      await service.getCostCenter(ctx.asCaller.supabase, input.costCenterId)
     );
   }
 });
 
 /**
- * Get cost centers list
+ * List the company's cost centers as id and name.
  *
  * @mcp read
  */
@@ -3707,13 +4105,16 @@ export const getCostCentersList = defineServiceFn({
 });
 
 /**
- * Get cost centers tree
+ * List the company's cost centers with their parent and owner.
+ *
+ * @remarks
+ * Each row has `parentCostCenterId` for the tree, and the owner's name.
  *
  * @mcp read
  */
 export const getCostCentersTree = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.costCenters": "View" },
+  permission: Permissions.Accounting.CostCenters.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -3723,10 +4124,11 @@ export const getCostCentersTree = defineServiceFn({
 });
 
 /**
- * Create a cost center
+ * Create a cost center.
  *
  * @remarks
- * Upsert cost center
+ * `parentCostCenterId` places it in the cost center tree. Returns the new
+ * cost center's id.
  *
  * @mcp
  */
@@ -3735,29 +4137,26 @@ export const createCostCenter = defineServiceFn({
     name: z.string().min(1),
     parentCostCenterId: z.string().optional(),
     ownerId: z.string().min(1),
-    customFields: z.unknown().optional(),
-    id: z
-      .string()
-      .describe("Send to update that record; omit to create a new one.")
-      .optional()
+    customFields: customFieldValues.optional(),
+    id: z.string().describe("Leave out. The id is generated.").optional()
   }),
-  permission: { "accounting.costCenters": "Create" },
+  permission: Permissions.Accounting.CostCenters.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertCostCenter(
         ctx.asCaller.supabase,
-        payload(ctx, input).forCreate() as never
+        payload(ctx, input).forCreate()
       )
     );
   }
 });
 
 /**
- * Update a cost center
+ * Change a cost center.
  *
  * @remarks
- * Upsert cost center
+ * Changes the cost center with `id`.
  *
  * @mcp
  */
@@ -3767,27 +4166,24 @@ export const updateCostCenter = defineServiceFn({
       name: z.string().min(1),
       parentCostCenterId: z.string().optional(),
       ownerId: z.string().min(1),
-      customFields: z.unknown().optional(),
-      id: z
-        .string()
-        .describe("Send to update that record; omit to create a new one.")
-        .optional()
+      customFields: customFieldValues.optional(),
+      id: z.string().describe("The cost center to change.").optional()
     })
     .required({ id: true }),
-  permission: { "accounting.costCenters": "Edit" },
+  permission: Permissions.Accounting.CostCenters.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertCostCenter(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpdate() as never
+        payload(ctx, input).forUpdate()
       )
     );
   }
 });
 
 /**
- * Get dimensions
+ * List the company group's dimensions with their values, with paging and search.
  *
  * @mcp read
  */
@@ -3801,43 +4197,42 @@ export const getDimensions = defineServiceFn({
     offset: z.number().int().default(0),
     search: z.string().nullable().optional()
   }),
-  permission: { "accounting.dimensions": "View" },
+  permission: Permissions.Accounting.Dimensions.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getDimensions(
         ctx.asCaller.supabase,
         ctx.company.groupId,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get dimension
+ * Get one dimension with its values.
  *
  * @mcp read
  */
 export const getDimension = defineServiceFn({
   input: z.looseObject({ dimensionId: z.string() }),
-  permission: { "accounting.dimensions": "View" },
+  permission: Permissions.Accounting.Dimensions.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getDimension(
-        ctx.asCaller.supabase,
-        input.dimensionId as never
-      )
+      await service.getDimension(ctx.asCaller.supabase, input.dimensionId)
     );
   }
 });
 
 /**
- * Create a dimension
+ * Create an accounting dimension.
  *
  * @remarks
- * Upsert dimension
+ * Inserts the dimension. For a Custom dimension, `dimensionValues` become
+ * its values. Other entity types take their values from the company's
+ * records, so `dimensionValues` is ignored.
  *
  * @mcp destructive
  */
@@ -3866,31 +4261,27 @@ export const createDimension = defineServiceFn({
     required: z.boolean().optional(),
     dimensionValues: z.array(z.string()).optional()
   }),
-  permission: { "accounting.dimensions": "Create" },
+  permission: Permissions.Accounting.Dimensions.Create,
   async run(ctx, input) {
     const { dimensionValues, ...dimension } = input;
     return unwrap(
       ctx,
       await service.upsertDimension(
         ctx.asCaller.supabase,
-        payload(ctx, dimension)
-          .withoutCompany()
-          .withGroup()
-          .forCreate() as never,
-        payload(ctx, dimensionValues)
-          .withoutCompany()
-          .withGroup()
-          .forCreate() as never
+        payload(ctx, dimension).withoutCompany().withGroup().forCreate(),
+        dimensionValues
       )
     );
   }
 });
 
 /**
- * Update a dimension
+ * Change a dimension, and replace a Custom dimension's values.
  *
  * @remarks
- * Upsert dimension
+ * Changes the dimension with `id`. For a Custom dimension, `dimensionValues`
+ * replaces its values by name: values not sent are deleted and new names are
+ * added. Left out, the values stay. Other entity types ignore it.
  *
  * @mcp destructive
  */
@@ -3920,47 +4311,47 @@ export const updateDimension = defineServiceFn({
     id: z.string(),
     dimensionValues: z.array(z.string()).optional()
   }),
-  permission: { "accounting.dimensions": "Edit" },
+  permission: Permissions.Accounting.Dimensions.Edit,
   async run(ctx, input) {
     const { dimensionValues, ...dimension } = input;
     return unwrap(
       ctx,
       await service.upsertDimension(
         ctx.asCaller.supabase,
-        payload(ctx, dimension)
-          .withoutCompany()
-          .withGroup()
-          .forUpdate() as never,
-        payload(ctx, dimensionValues)
-          .withoutCompany()
-          .withGroup()
-          .forUpdate() as never
+        payload(ctx, dimension).withoutCompany().withGroup().forUpdate(),
+        dimensionValues
       )
     );
   }
 });
 
 /**
- * Delete dimension
+ * Deactivate a dimension.
+ *
+ * @remarks
+ * Marks the dimension inactive. The row and its values stay. Refused when no
+ * such dimension exists.
  *
  * @mcp destructive
  */
 export const deleteDimension = defineServiceFn({
   input: z.looseObject({ dimensionId: z.string() }),
-  permission: { "accounting.dimensions": "Full" },
+  permission: Permissions.Accounting.Dimensions.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.deleteDimension(
-        ctx.asCaller.supabase,
-        input.dimensionId as never
-      )
+      await service.deleteDimension(ctx.asCaller.supabase, input.dimensionId)
     );
   }
 });
 
 /**
- * Get active dimensions with values
+ * List the active dimensions with the values each one offers.
+ *
+ * @remarks
+ * A Custom dimension lists its stored values. Other dimensions list the
+ * company's records of their entity type; Customer, Supplier and Item return
+ * none.
  *
  * @mcp read
  */
@@ -3980,26 +4371,39 @@ export const getActiveDimensionsWithValues = defineServiceFn({
 });
 
 /**
- * Get journal line dimensions
+ * List the dimension values set on journal lines.
+ *
+ * @remarks
+ * The result is keyed by journal line id. Each entry has `dimensionId`,
+ * `dimensionName`, `valueId` and `valueName`.
+ *
+ * @param journalLineIds - The journal lines to read.
  *
  * @mcp read
  */
 export const getJournalLineDimensions = defineServiceFn({
   input: z.looseObject({ journalLineIds: z.array(z.string()) }),
-  permission: { "accounting.journalEntries": "View" },
+  permission: Permissions.Accounting.JournalEntries.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getJournalLineDimensions(
         ctx.asCaller.supabase,
-        payload(ctx, input.journalLineIds).build() as never
+        payload(ctx, input.journalLineIds).build()
       )
     );
   }
 });
 
 /**
- * Save journal line dimensions
+ * Replace the dimension values of a journal line.
+ *
+ * @remarks
+ * Replaces the line's dimensions with `dimensions`; ones not sent are
+ * removed. An empty list clears them all.
+ *
+ * @param journalLineId - The journal line.
+ * @param dimensions - The new set, each a `dimensionId` and a `valueId`.
  *
  * @mcp destructive
  */
@@ -4010,22 +4414,33 @@ export const saveJournalLineDimensions = defineServiceFn({
       z.looseObject({ dimensionId: z.string(), valueId: z.string() })
     )
   }),
-  permission: { "accounting.journalEntries": "Edit" },
+  permission: Permissions.Accounting.JournalEntries.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.saveJournalLineDimensions(
         ctx.asCaller.supabase,
-        input.journalLineId as never,
+        input.journalLineId,
         ctx.company.id,
-        payload(ctx, input.dimensions).build() as never
+        payload(ctx, input.dimensions).build()
       )
     );
   }
 });
 
 /**
- * Translate company balances
+ * Compute account balances in another currency at consolidation rates.
+ *
+ * @remarks
+ * Computes each leaf account's balance in `targetCurrency` at the
+ * consolidation rates for the period, plus the currency translation
+ * adjustment (CTA) that closes them. Saves nothing. Refused when the company
+ * has no consolidation rates.
+ *
+ * @param targetCurrency - The ISO currency code to translate to.
+ * @param periodStart - First date of the period, YYYY-MM-DD.
+ * @param periodEnd - Last date of the period, YYYY-MM-DD.
+ * @param balances - The balances to translate, as `getFinancialStatementBalances` returns them for the same dates: `id`, `balanceAtDate`, `consolidatedRate`, `isGroup` and `class`.
  *
  * @mcp
  */
@@ -4044,7 +4459,7 @@ export const translateCompanyBalances = defineServiceFn({
       })
     )
   }),
-  permission: { "accounting.intercompany": "Edit" },
+  permission: Permissions.Accounting.Intercompany.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -4052,17 +4467,22 @@ export const translateCompanyBalances = defineServiceFn({
         ctx.asCaller.supabase,
         ctx.company.groupId,
         ctx.company.id,
-        input.targetCurrency as never,
-        input.periodEnd as never,
-        input.periodStart as never,
-        payload(ctx, input.balances).build() as never
+        input.targetCurrency,
+        input.periodEnd,
+        input.periodStart,
+        payload(ctx, input.balances).build()
       )
     );
   }
 });
 
 /**
- * Get intercompany transactions
+ * List the company group's intercompany transactions.
+ *
+ * @remarks
+ * Each transaction is Unmatched, Matched or Eliminated.
+ *
+ * @param status - Only transactions with this status.
  *
  * @mcp read
  */
@@ -4076,55 +4496,101 @@ export const getIntercompanyTransactions = defineServiceFn({
     offset: z.number().int().default(0),
     status: z.string().nullable().optional()
   }),
-  permission: { "accounting.intercompany": "View" },
+  permission: Permissions.Accounting.Intercompany.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getIntercompanyTransactions(
         ctx.asCaller.supabase,
         ctx.company.groupId,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Create intercompany transaction
+ * Record an intercompany transaction between two companies of the group.
+ *
+ * @remarks
+ * Creates a journal on the source company with a debit line on
+ * `debitAccountId` and a credit line on `creditAccountId` for `amount`. Both
+ * lines name the target company as the intercompany partner. The transaction
+ * starts Unmatched. Returns the new transaction's id.
+ *
+ * Books the journal on the current company (the source) as the system, so
+ * Intercompany Create is enough. The target company and both accounts must be
+ * of the group.
+ *
+ * @param targetCompanyId - The partner company, another company of the group.
+ * @param postingDate - The journal date, YYYY-MM-DD, from 1900 on. Left out, today in the source company's time zone.
  *
  * @mcp
  */
 export const createIntercompanyTransaction = defineServiceFn({
-  input: z.looseObject({
-    sourceCompanyId: z.string().min(1),
-    targetCompanyId: z.string().min(1),
-    amount: z.number().gt(0),
-    currencyCode: z.string().min(1),
-    description: z.string().min(1),
-    debitAccountId: z.string().min(1),
-    creditAccountId: z.string().min(1),
-    postingDate: z.string().optional()
-  }),
-  permission: { "accounting.intercompany": "Create" },
+  input: z
+    .looseObject({
+      targetCompanyId: z.string().min(1),
+      amount: z.number().gt(0),
+      currencyCode: z.string().min(1),
+      description: z.string().min(1),
+      debitAccountId: z.string().min(1),
+      creditAccountId: z.string().min(1),
+      postingDate: z.string().optional()
+    })
+    .refine(
+      distinctIntercompanyAccounts.check,
+      distinctIntercompanyAccounts.params
+    ),
+  permission: Permissions.Accounting.Intercompany.Create,
   async run(ctx, input) {
-    return unwrap(
-      ctx,
-      await service.createIntercompanyTransaction(
-        ctx.asCaller.supabase,
-        payload(ctx, input).withGroup().withUser().forUpsert() as never
-      )
+    // The date is checked before any record is read: a bad year is the
+    // caller's to fix whatever the companies and accounts are.
+    const yearRefusal = input.postingDate
+      ? postingYearRefusal(input.postingDate)
+      : null;
+    if (yearRefusal) return new RuleError({ message: yearRefusal });
+    if (input.targetCompanyId === ctx.company.id) {
+      return new ValidationError({
+        message: "The target company must be another company of the group"
+      });
+    }
+    // Accounts belong to the company group, so `refuseUnlessOwned` (a
+    // company-scoped check) cannot read them.
+    const records = await service.intercompanyAccountClasses(
+      ctx.asSystem.pg,
+      ctx.company.groupId,
+      input
     );
+    if (records.missing) {
+      return new NotFoundError({
+        message: `The ${records.missing} could not be found. It may have been deleted, or it belongs to another company group.`
+      });
+    }
+    return await service.createIntercompanyTransaction(ctx.asSystem.pg, {
+      ...input,
+      accountClasses: records.accountClasses,
+      companyId: ctx.company.id,
+      companyGroupId: ctx.company.groupId,
+      userId: ctx.auditUserId
+    });
   }
 });
 
 /**
- * Run intercompany matching
+ * Match the group's reciprocal Unmatched intercompany transactions.
+ *
+ * @remarks
+ * Pairs Unmatched transactions one to one when each company is the other's
+ * partner and the amount and currency are equal, and sets both Matched. A
+ * transaction with no counterpart stays Unmatched. Returns every transaction
+ * of the group, newest first. Refused before the group's accounting cutover.
  *
  * @mcp
  */
 export const runIntercompanyMatching = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.intercompany": "Edit" },
+  permission: Permissions.Accounting.Intercompany.Edit,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -4137,13 +4603,21 @@ export const runIntercompanyMatching = defineServiceFn({
 });
 
 /**
- * Generate eliminations
+ * Post elimination journals for the group's Matched intercompany pairs.
+ *
+ * @remarks
+ * Posts eliminations on the group's elimination entity, sets the pairs
+ * Eliminated and returns the number of journals created. Refused before the
+ * group's accounting cutover, and when the elimination entity's period is
+ * Locked or Closed.
+ *
+ * @param regenerate - True first reverses the existing elimination journals that sit in an Open period, sets Eliminated transactions back to Matched, then generates them again.
  *
  * @mcp
  */
 export const generateEliminations = defineServiceFn({
   input: z.looseObject({ regenerate: z.boolean().optional() }),
-  permission: { "accounting.intercompany": "Create" },
+  permission: Permissions.Accounting.Intercompany.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -4151,33 +4625,42 @@ export const generateEliminations = defineServiceFn({
         ctx.asCaller.supabase,
         ctx.company.groupId,
         ctx.auditUserId,
-        input.regenerate as never
+        input.regenerate
       )
     );
   }
 });
 
 /**
- * Market-rate history for the chart on the exchange-rates page
+ * List a currency's daily market rates for about the last six months.
+ *
+ * @remarks
+ * Returns up to 180 daily rows, oldest first. Rates are anchored to USD, not
+ * to the company's base currency.
+ *
+ * @param currencyCode - The ISO code, for example EUR.
  *
  * @mcp read
  */
 export const getExchangeRateHistory = defineServiceFn({
   input: z.looseObject({ currencyCode: z.string() }),
-  permission: { "accounting.exchangeRates": "View" },
+  permission: Permissions.Accounting.ExchangeRates.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getExchangeRateHistory(
         ctx.asCaller.supabase,
-        input.currencyCode as never
+        input.currencyCode
       )
     );
   }
 });
 
 /**
- * Get journal entries
+ * List the company's journal entries, newest first.
+ *
+ * @param search - Matches the journal entry number or description.
+ * @param status - Only entries with this status.
  *
  * @mcp read
  */
@@ -4192,65 +4675,83 @@ export const getJournalEntries = defineServiceFn({
     search: z.string().nullable().optional(),
     status: z.string().nullable().optional()
   }),
-  permission: { "accounting.journalEntries": "View" },
+  permission: Permissions.Accounting.JournalEntries.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getJournalEntries(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get journal entry
+ * Get one journal entry with its lines.
+ *
+ * @param id - The journal's `id`, not its journal entry number.
  *
  * @mcp read
  */
 export const getJournalEntry = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.journalEntries": "View" },
+  permission: Permissions.Accounting.JournalEntries.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getJournalEntry(ctx.asCaller.supabase, input.id as never)
+      await service.getJournalEntry(ctx.asCaller.supabase, input.id)
     );
   }
 });
 
 /**
- * Delete journal entry
+ * Delete a Draft journal entry.
+ *
+ * @remarks
+ * Deletes the entry with `id` only when it is Draft. An entry in any other
+ * status is refused and kept: reverse a Posted entry with
+ * `reverseJournalEntry`.
+ *
+ * @param id - The journal's `id`, not its journal entry number.
  *
  * @mcp destructive
  */
 export const deleteJournalEntry = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.journalEntries": "Full" },
+  permission: Permissions.Accounting.JournalEntries.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.deleteJournalEntry(ctx.asCaller.supabase, input.id as never)
+      await service.deleteJournalEntry(ctx.asCaller.supabase, input.id)
     );
   }
 });
 
 /**
- * Post journal entry
+ * Post a Draft journal entry; only a reversal undoes it.
+ *
+ * @remarks
+ * Sets the entry Posted in the period of its posting date (today in the
+ * company's time zone when it has none). Refused before the accounting
+ * cutover, for an entry that is not Draft, one with no lines, one whose
+ * debits differ from its credits, a posting date before 1900, and a Closed
+ * period.
+ *
+ * @param id - The journal's `id`, not its journal entry number.
  *
  * @mcp
  */
 export const postJournalEntry = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.journalEntries": "Edit" },
+  permission: Permissions.Accounting.JournalEntries.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.postJournalEntry(
         ctx.asCaller.supabase,
-        input.id as never,
+        input.id,
         ctx.auditUserId
       )
     );
@@ -4258,30 +4759,43 @@ export const postJournalEntry = defineServiceFn({
 });
 
 /**
- * Reverse journal entry
+ * Reverse a posted journal entry with a new, negated entry.
+ *
+ * @remarks
+ * Posts a new entry with every line negated (dimensions and document keys
+ * kept) and marks the original Reversed. `data.postingDate` dates the
+ * reversal (YYYY-MM-DD; default company today); it cannot be before the
+ * original's posting date, and a Closed period refuses it.
  *
  * @mcp
  */
 export const reverseJournalEntry = defineServiceFn({
   input: z.looseObject({
     id: z.string(),
-    data: z.looseObject({ journalEntryId: z.string().optional() })
+    data: z.looseObject({
+      journalEntryId: z.string().optional(),
+      postingDate: z.iso.date("Use a real date in YYYY-MM-DD form").optional()
+    })
   }),
-  permission: { "accounting.journalEntries": "Edit" },
+  // The reversal writes as the system, so this gate stands in for the RLS it
+  // skips: inserting the journal and its lines (create) and marking the
+  // original Reversed (update). Edit is the lowest level that holds both.
+  permission: Permissions.Accounting.JournalEntries.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.reverseJournalEntry(
         ctx.asCaller.supabase,
-        input.id as never,
-        payload(ctx, input.data).withUser().build() as never
+        ctx.asSystem.pg,
+        input.id,
+        payload(ctx, input.data).withUser().build()
       )
     );
   }
 });
 
 /**
- * Get fixed asset classes
+ * List the company's fixed asset classes, with paging and search.
  *
  * @mcp read
  */
@@ -4295,43 +4809,43 @@ export const getFixedAssetClasses = defineServiceFn({
     offset: z.number().int().default(0),
     search: z.string().nullable().optional()
   }),
-  permission: { "accounting.assetClasses": "View" },
+  permission: Permissions.Accounting.AssetClasses.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getFixedAssetClasses(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get fixed asset class
+ * Get one fixed asset class by id.
  *
  * @mcp read
  */
 export const getFixedAssetClass = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.assetClasses": "View" },
+  permission: Permissions.Accounting.AssetClasses.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getFixedAssetClass(ctx.asCaller.supabase, input.id as never)
+      await service.getFixedAssetClass(ctx.asCaller.supabase, input.id)
     );
   }
 });
 
 /**
- * Get fixed asset classes list
+ * List the fixed asset classes with their depreciation defaults, by name.
  *
  * @mcp read
  */
 export const getFixedAssetClassesList = defineServiceFn({
   input: z.record(z.string(), z.unknown()),
-  permission: { "accounting.assetClasses": "View" },
+  permission: Permissions.Accounting.AssetClasses.View,
   async run(ctx) {
     return unwrap(
       ctx,
@@ -4344,70 +4858,73 @@ export const getFixedAssetClassesList = defineServiceFn({
 });
 
 /**
- * Create a fixed asset class
+ * Create a fixed asset class.
  *
  * @remarks
- * Upsert fixed asset class
+ * A class holds the depreciation defaults and accounts that its assets use.
+ * Returns the new class's id.
  *
  * @mcp
  */
 export const createFixedAssetClass = defineServiceFn({
   input: fixedAssetClassValidator.omit({ id: true }),
-  permission: { "accounting.assetClasses": "Create" },
+  permission: Permissions.Accounting.AssetClasses.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertFixedAssetClass(
         ctx.asCaller.supabase,
-        payload(ctx, input).forCreate() as never
+        payload(ctx, input).forCreate()
       )
     );
   }
 });
 
 /**
- * Update a fixed asset class
+ * Change a fixed asset class.
  *
  * @remarks
- * Upsert fixed asset class
+ * Changes the class with `id`. A field left out keeps its value.
  *
  * @mcp
  */
 export const updateFixedAssetClass = defineServiceFn({
   input: fixedAssetClassValidator.partial().extend({ id: z.string() }),
-  permission: { "accounting.assetClasses": "Edit" },
+  permission: Permissions.Accounting.AssetClasses.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.upsertFixedAssetClass(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpdate() as never
+        payload(ctx, input).forUpdate()
       )
     );
   }
 });
 
 /**
- * Delete fixed asset class
+ * Delete a fixed asset class.
+ *
+ * @remarks
+ * Removes the class with `id`. Refused when no such class exists.
  *
  * @mcp destructive
  */
 export const deleteFixedAssetClass = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.assetClasses": "Full" },
+  permission: Permissions.Accounting.AssetClasses.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.deleteFixedAssetClass(
-        ctx.asCaller.supabase,
-        input.id as never
-      )
+      await service.deleteFixedAssetClass(ctx.asCaller.supabase, input.id)
     );
   }
 });
 
 /**
- * Get fixed assets
+ * List the company's fixed assets, with paging, search and a status filter.
+ *
+ * @param status - Only assets in this status.
  *
  * @mcp read
  */
@@ -4431,33 +4948,33 @@ export const getFixedAssets = defineServiceFn({
       .nullable()
       .optional()
   }),
-  permission: { "accounting.assets": "View" },
+  permission: Permissions.Accounting.Assets.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getFixedAssets(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get fixed asset
+ * Get one fixed asset by id.
  *
  * @mcp read
  */
 export const getFixedAsset = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.assets": "View" },
+  permission: Permissions.Accounting.Assets.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getFixedAsset(
         ctx.asCaller.supabase,
-        input.id as never,
+        input.id,
         ctx.company.id
       )
     );
@@ -4465,7 +4982,15 @@ export const getFixedAsset = defineServiceFn({
 });
 
 /**
- * Insert fixed asset
+ * Create a fixed asset, Draft unless a status is sent.
+ *
+ * @remarks
+ * Takes the next asset number from the sequence unless `fixedAssetId` is
+ * sent. Put a Draft asset on the books with `registerFixedAsset`. Returns
+ * `id` and `fixedAssetId`.
+ *
+ * @param fixedAssetId - The asset number. Left out, the next number in the sequence.
+ * @param fixedAssetClassId - The class that supplies the accounts and defaults.
  *
  * @mcp
  */
@@ -4490,20 +5015,24 @@ export const insertFixedAsset = defineServiceFn({
     macrsConvention: z.string().nullable().optional(),
     bonusDepreciationPercent: z.number().nullable().optional()
   }),
-  permission: { "accounting.assets": "Create" },
+  permission: Permissions.Accounting.Assets.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.insertFixedAsset(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpsert() as never
+        payload(ctx, input).forUpsert()
       )
     );
   }
 });
 
 /**
- * Update fixed asset
+ * Change the details of a fixed asset.
+ *
+ * @remarks
+ * Changes the asset with `id`. A field left out keeps its value. A nullable
+ * field sent as null is cleared.
  *
  * @mcp
  */
@@ -4535,55 +5064,63 @@ export const updateFixedAsset = defineServiceFn({
     macrsConvention: z.enum(["Half-Year", "Mid-Quarter"]).nullable().optional(),
     bonusDepreciationPercent: z.number().nullable().optional()
   }),
-  permission: { "accounting.assets": "Edit" },
+  permission: Permissions.Accounting.Assets.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.updateFixedAsset(
         ctx.asCaller.supabase,
-        payload(ctx, input).forUpdate() as never
+        payload(ctx, input).forUpdate()
       )
     );
   }
 });
 
 /**
- * Delete fixed asset
+ * Delete a Draft fixed asset.
+ *
+ * @remarks
+ * Deletes the asset with `id` only when it is Draft. An asset in any other
+ * status is refused and kept.
  *
  * @mcp destructive
  */
 export const deleteFixedAsset = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.assets": "Full" },
+  permission: Permissions.Accounting.Assets.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.deleteFixedAsset(ctx.asCaller.supabase, input.id as never)
+      await service.deleteFixedAsset(ctx.asCaller.supabase, input.id)
     );
   }
 });
 
 /**
- * Delete depreciation run
+ * Delete a Draft depreciation run.
+ *
+ * @remarks
+ * Deletes the run with `id` and its lines only when it is Draft. A Posted
+ * run is refused and kept: reverse it first.
  *
  * @mcp destructive
  */
 export const deleteDepreciationRun = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.depreciation": "Full" },
+  permission: Permissions.Accounting.Depreciation.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.deleteDepreciationRun(
-        ctx.asCaller.supabase,
-        input.id as never
-      )
+      await service.deleteDepreciationRun(ctx.asCaller.supabase, input.id)
     );
   }
 });
 
 /**
- * Get depreciation runs
+ * List the company's depreciation runs, newest first.
+ *
+ * @remarks
+ * `search` matches the run number.
  *
  * @mcp read
  */
@@ -4597,56 +5134,61 @@ export const getDepreciationRuns = defineServiceFn({
     offset: z.number().int().default(0),
     search: z.string().nullable().optional()
   }),
-  permission: { "accounting.depreciation": "View" },
+  permission: Permissions.Accounting.Depreciation.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getDepreciationRuns(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get depreciation run
+ * Get one depreciation run by id.
  *
  * @mcp read
  */
 export const getDepreciationRun = defineServiceFn({
   input: z.looseObject({ id: z.string() }),
-  permission: { "accounting.depreciation": "View" },
+  permission: Permissions.Accounting.Depreciation.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
-      await service.getDepreciationRun(ctx.asCaller.supabase, input.id as never)
+      await service.getDepreciationRun(ctx.asCaller.supabase, input.id)
     );
   }
 });
 
 /**
- * Get depreciation run lines
+ * List the lines of a depreciation run.
+ *
+ * @remarks
+ * A run holds one line per asset per month.
+ *
+ * @param depreciationRunId - The depreciation run.
  *
  * @mcp read
  */
 export const getDepreciationRunLines = defineServiceFn({
   input: z.looseObject({ depreciationRunId: z.string() }),
-  permission: { "accounting.depreciation": "View" },
+  permission: Permissions.Accounting.Depreciation.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getDepreciationRunLines(
         ctx.asCaller.supabase,
-        input.depreciationRunId as never
+        input.depreciationRunId
       )
     );
   }
 });
 
 /**
- * Get revenue recognition run
+ * Get one revenue recognition or lease run by id.
  *
  * @mcp read
  */
@@ -4658,7 +5200,7 @@ export const getRevenueRecognitionRun = defineServiceFn({
       ctx,
       await service.getRevenueRecognitionRun(
         ctx.asCaller.supabase,
-        input.id as never,
+        input.id,
         ctx.company.id
       )
     );
@@ -4666,7 +5208,9 @@ export const getRevenueRecognitionRun = defineServiceFn({
 });
 
 /**
- * Get revenue recognition run lines
+ * List the schedule rows of a revenue recognition or lease run.
+ *
+ * @param runId - The run.
  *
  * @mcp read
  */
@@ -4678,7 +5222,7 @@ export const getRevenueRecognitionRunLines = defineServiceFn({
       ctx,
       await service.getRevenueRecognitionRunLines(
         ctx.asCaller.supabase,
-        input.runId as never,
+        input.runId,
         ctx.company.id
       )
     );
@@ -4686,9 +5230,14 @@ export const getRevenueRecognitionRunLines = defineServiceFn({
 });
 
 /**
- * The documents around a depreciation or revenue recognition run that its own
- * row does not name: the accounting period its `periodEnd` falls in, and the
- * journal entries it posted.
+ * Get the period and journal entries around a depreciation or revenue recognition run.
+ *
+ * @remarks
+ * Returns the accounting period its `periodEnd` falls in, and the journal
+ * entries it posted.
+ *
+ * @param periodEnd - The run's period end, YYYY-MM-DD.
+ * @param journalIds - The journals the run posted.
  *
  * @mcp read
  */
@@ -4697,39 +5246,67 @@ export const getPeriodRunRelatedItems = defineServiceFn({
     periodEnd: z.string(),
     journalIds: z.array(z.string())
   }),
-  permission: { "accounting.journalEntries": "View" },
+  permission: Permissions.some(
+    Permissions.Accounting.Depreciation.View,
+    Permissions.Accounting.RevenueRecognition.View,
+    Permissions.Accounting.Leases.View
+  ),
   async run(ctx, input) {
+    // The ids come from the caller: name only run journals of a run page it holds.
+    const sourceTypes = Object.keys(RUN_JOURNAL_SOURCES)
+      .filter(isRunJournalSource)
+      .filter((source) =>
+        ctx.can({ [RUN_JOURNAL_SOURCES[source].page]: "View" })
+      );
     return await service.getPeriodRunRelatedItems(
       ctx.asCaller.supabase,
       ctx.company.id,
-      input.periodEnd as never,
-      payload(ctx, input.journalIds).build() as never
+      input.periodEnd,
+      input.journalIds,
+      sourceTypes
     );
   }
 });
 
 /**
- * Get deferred revenue waterfall
+ * Total the planned revenue still to be recognized, by month and type.
+ *
+ * @remarks
+ * Adds up the Planned revenue schedule rows dated on or after `asOf`. Rows
+ * of lessee leases are left out. Each result row has a `bucket` (YYYY-MM), a
+ * `type` and an `amount`.
+ *
+ * @param asOf - The first scheduled date to include, YYYY-MM-DD. Required.
  *
  * @mcp read
  */
 export const getDeferredRevenueWaterfall = defineServiceFn({
   input: z.looseObject({ asOf: z.string() }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getDeferredRevenueWaterfall(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Time and dollar utilization of the rental fleet over `[from, to]` (inclusive `YYYY-MM-DD`)
+ * Get time and dollar utilization of the rental fleet over a date range.
+ *
+ * @remarks
+ * Per fleet asset: days in the fleet, days on rent, recognized income and
+ * dollar utilization, which is the income scaled to a year and divided by
+ * cost. Totals per class are included. Both dates are inclusive. A `to`
+ * before `from` returns no assets.
+ *
+ * @param from - First date, YYYY-MM-DD.
+ * @param to - Last date, YYYY-MM-DD.
+ * @param fixedAssetClassId - Only assets of this class.
  *
  * @mcp read
  */
@@ -4739,34 +5316,41 @@ export const getRentalUtilization = defineServiceFn({
     to: z.string(),
     fixedAssetClassId: z.string().nullable().optional()
   }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getRentalUtilization(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * The lessor's net investment in sales-type leases as of `asOf` (spec §4)
+ * Get the lessor's net investment in sales-type leases as of a date.
+ *
+ * @remarks
+ * Per sale line that is still live on `asOf`: the net investment at start
+ * less the principal posted so far, the next interest, and the payments
+ * still to come by fiscal year. A line already sold is left out.
+ *
+ * @param asOf - The date, YYYY-MM-DD. Required.
  *
  * @mcp read
  */
 export const getLeaseNetInvestment = defineServiceFn({
   input: z.looseObject({ asOf: z.string() }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getLeaseNetInvestment(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
@@ -4791,59 +5375,71 @@ export const getLeaseLiabilities = defineServiceFn({
     from: z.string().optional(),
     to: z.string().optional()
   }),
-  permission: { "accounting.reporting": "View" },
+  permission: Permissions.Accounting.Reporting.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getLeaseLiabilities(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get asset depreciation history
+ * List the depreciation run lines of one asset, newest month first.
+ *
+ * @param fixedAssetId - The fixed asset.
  *
  * @mcp read
  */
 export const getAssetDepreciationHistory = defineServiceFn({
   input: z.looseObject({ fixedAssetId: z.string() }),
-  permission: { "accounting.assets": "View" },
+  permission: Permissions.Accounting.Assets.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getAssetDepreciationHistory(
         ctx.asCaller.supabase,
-        input.fixedAssetId as never
+        input.fixedAssetId
       )
     );
   }
 });
 
 /**
- * Get fixed asset disposal
+ * Get the disposal record of a fixed asset.
+ *
+ * @remarks
+ * Null when the asset was not disposed.
+ *
+ * @param fixedAssetId - The fixed asset.
  *
  * @mcp read
  */
 export const getFixedAssetDisposal = defineServiceFn({
   input: z.looseObject({ fixedAssetId: z.string() }),
-  permission: { "accounting.assets": "View" },
+  permission: Permissions.Accounting.Assets.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getFixedAssetDisposal(
         ctx.asCaller.supabase,
-        input.fixedAssetId as never
+        input.fixedAssetId
       )
     );
   }
 });
 
 /**
- * Get fleet assets
+ * List the rental fleet's assets, with paging and search.
+ *
+ * @remarks
+ * `search` matches the name, asset number, serial number or item.
+ *
+ * @param fleetStatus - Only assets with this fleet status.
  *
  * @mcp read
  */
@@ -4858,33 +5454,35 @@ export const getFleetAssets = defineServiceFn({
     search: z.string().nullable().optional(),
     fleetStatus: z.string().nullable().optional()
   }),
-  permission: { "accounting.fleet": "View" },
+  permission: Permissions.Accounting.Fleet.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getFleetAssets(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get fixed asset transfers
+ * List the transfers recorded for one fixed asset, newest first.
+ *
+ * @param fixedAssetId - The fixed asset.
  *
  * @mcp read
  */
 export const getFixedAssetTransfers = defineServiceFn({
   input: z.looseObject({ fixedAssetId: z.string() }),
-  permission: { "accounting.assets": "View" },
+  permission: Permissions.Accounting.Assets.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getFixedAssetTransfers(
         ctx.asCaller.supabase,
-        input.fixedAssetId as never,
+        input.fixedAssetId,
         ctx.company.id
       )
     );
@@ -4892,19 +5490,21 @@ export const getFixedAssetTransfers = defineServiceFn({
 });
 
 /**
- * Get fixed asset cip costs
+ * List the costs capitalized into an asset under construction, by date.
+ *
+ * @param fixedAssetId - The fixed asset.
  *
  * @mcp read
  */
 export const getFixedAssetCipCosts = defineServiceFn({
   input: z.looseObject({ fixedAssetId: z.string() }),
-  permission: { "accounting.assets": "View" },
+  permission: Permissions.Accounting.Assets.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getFixedAssetCipCosts(
         ctx.asCaller.supabase,
-        input.fixedAssetId as never,
+        input.fixedAssetId,
         ctx.company.id
       )
     );
@@ -4912,21 +5512,26 @@ export const getFixedAssetCipCosts = defineServiceFn({
 });
 
 /**
- * The capital tied up in a work center: every non-disposed asset assigned to
- * it, with its net book value and, for a straight-line asset, the depreciation
- * it carries each month.
+ * Get the capital tied up in a work center.
+ *
+ * @remarks
+ * Lists every non-disposed asset assigned to the work center, with its net
+ * book value and, for a straight-line asset, the depreciation it carries
+ * each month.
+ *
+ * @param workCenterId - The work center.
  *
  * @mcp read
  */
 export const getWorkCenterCapitalCost = defineServiceFn({
   input: z.looseObject({ workCenterId: z.string() }),
-  permission: { "accounting.assets": "View" },
+  permission: Permissions.Accounting.Assets.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getWorkCenterCapitalCost(
         ctx.asCaller.supabase,
-        input.workCenterId as never,
+        input.workCenterId,
         ctx.company.id
       )
     );
@@ -4934,8 +5539,7 @@ export const getWorkCenterCapitalCost = defineServiceFn({
 });
 
 /**
- * Capitalize a unit, return an asset to inventory, attach a job to a CIP
- * asset, or capitalize a CIP asset.
+ * Capitalize a unit, return an asset to inventory, attach a job to a CIP asset, or capitalize a CIP asset.
  *
  * @remarks
  * Runs as the caller: the caller needs the transfer's permission, and
@@ -4945,21 +5549,28 @@ export const getWorkCenterCapitalCost = defineServiceFn({
  */
 export const invokeAssetTransfer = defineServiceFn({
   input: service.postAssetTransferInput,
-  permission: { "accounting.assets": "Edit" },
+  permission: Permissions.Accounting.Assets.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.invokeAssetTransfer(
         ctx.asCaller.supabase,
         ctx.asSystem.pg,
-        payload(ctx, input).withUser().build() as never
+        payload(ctx, input).withUser().build()
       )
     );
   }
 });
 
 /**
- * The tie-out grid: every persisted cell for the company, joined with account and period identity, newest period first
+ * List the sync tie-out cells of the company, newest period first.
+ *
+ * @remarks
+ * Each cell is joined with its account and period.
+ *
+ * @param integration - Only cells of this integration, or of any in the list.
+ * @param accountingPeriodId - Only cells of this period.
+ * @param accountId - Only cells of this account, or of any in the list.
  *
  * @mcp read
  */
@@ -4975,41 +5586,47 @@ export const getAccountingSyncTieOut = defineServiceFn({
       .nullable()
       .optional()
   }),
-  permission: { "accounting.syncTieOut": "View" },
+  permission: Permissions.Accounting.SyncTieOut.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getAccountingSyncTieOut(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * One tie-out cell and its drill-down: the posted journals dated in the cell's
- * period with a line on the cell's account, each with its latest sync
- * disposition for the cell's integration.
+ * Get one tie-out cell with the journals behind it.
  *
  * @remarks
- * A reversal journal's disposition is read under the original journal's
- * `<id>:reversal` entity id. Returns the newest journals only, up to a fixed
- * limit.
+ * Lists the posted journals dated in the cell's period with a line on the
+ * cell's account, each with its latest sync disposition for the cell's
+ * integration. A reversal journal's disposition is read under the original
+ * journal's `<id>:reversal` entity id. Returns the newest journals only, up
+ * to a fixed limit.
+ *
+ * @param cellId - The tie-out cell.
  *
  * @mcp read
  */
 export const getAccountingSyncTieOutCell = defineServiceFn({
   input: z.looseObject({ cellId: z.string() }),
-  permission: { "accounting.syncTieOut": "View" },
+  // The cell lists journal lines: journalLinesReadGate, written out for the manifest.
+  permission: Permissions.all(
+    Permissions.Accounting.SyncTieOut.View,
+    Permissions.Accounting.JournalEntries.View
+  ),
   async run(ctx, input) {
     return unwrap(
       ctx,
       await service.getAccountingSyncTieOutCell(
         ctx.asCaller.supabase,
         ctx.company.id,
-        input.cellId as never
+        input.cellId
       )
     );
   }
@@ -5047,27 +5664,35 @@ const taxRegistrationWithFields = taxRegistrationInput.safeExtend({
 });
 
 /**
- * Get tax codes
+ * List the company's tax codes with their components, with paging and search.
+ *
+ * @remarks
+ * `search` matches the code name.
  *
  * @mcp read
  */
 export const getTaxCodes = defineServiceFn({
   input: taxPagedInput,
-  permission: { "accounting.taxCodes": "View" },
+  permission: Permissions.Accounting.TaxCodes.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getTaxCodes(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get the active tax codes, with their components
+ * List the active tax codes with their components, by name.
+ *
+ * @remarks
+ * With `includeRetired`, retired codes are listed too, flagged by `active`.
+ *
+ * @param includeRetired - True also lists retired codes.
  *
  * @mcp read
  */
@@ -5085,13 +5710,13 @@ export const getTaxCodesList = defineServiceFn({
 });
 
 /**
- * Get tax code
+ * Get one tax code with its components.
  *
  * @mcp read
  */
 export const getTaxCode = defineServiceFn({
   input: z.object({ taxCodeId: z.string() }),
-  permission: { "accounting.taxCodes": "View" },
+  permission: Permissions.Accounting.TaxCodes.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5111,7 +5736,7 @@ export const getTaxCode = defineServiceFn({
  */
 export const createTaxCode = defineServiceFn({
   input: taxCodeInput,
-  permission: { "accounting.taxCodes": "Create" },
+  permission: Permissions.Accounting.TaxCodes.Create,
   async run(ctx, { components, customFields, ...taxCode }) {
     const result = await service.upsertTaxCode(ctx.asSystem.pg, {
       companyId: ctx.company.id,
@@ -5122,7 +5747,10 @@ export const createTaxCode = defineServiceFn({
       customFields
     });
     if (result.error || !result.data) {
-      return ctx.error("internal", "Failed to create tax code", result.error);
+      return new InternalError({
+        message: "Failed to create tax code",
+        cause: result.error
+      });
     }
     return result.data;
   }
@@ -5141,7 +5769,7 @@ export const createTaxCode = defineServiceFn({
  */
 export const updateTaxCode = defineServiceFn({
   input: taxCodeInput.safeExtend({ id: z.string() }),
-  permission: { "accounting.taxCodes": "Edit" },
+  permission: Permissions.Accounting.TaxCodes.Edit,
   async run(ctx, { components, customFields, ...taxCode }) {
     const result = await service.upsertTaxCode(ctx.asSystem.pg, {
       companyId: ctx.company.id,
@@ -5152,7 +5780,10 @@ export const updateTaxCode = defineServiceFn({
       customFields
     });
     if (result.error || !result.data) {
-      return ctx.error("internal", "Failed to update tax code", result.error);
+      return new InternalError({
+        message: "Failed to update tax code",
+        cause: result.error
+      });
     }
     return result.data;
   }
@@ -5171,7 +5802,7 @@ export const updateTaxCode = defineServiceFn({
  */
 export const deleteTaxCode = defineServiceFn({
   input: z.object({ taxCodeId: z.string() }),
-  permission: { "accounting.taxCodes": "Full" },
+  permission: Permissions.Accounting.TaxCodes.Full,
   async run(ctx, input) {
     const result = await service.deleteTaxCode(
       ctx.asCaller.supabase,
@@ -5182,7 +5813,7 @@ export const deleteTaxCode = defineServiceFn({
         userId: ctx.auditUserId
       }
     );
-    if (result.error !== null) return ctx.error("rule", result.error);
+    if (result.error !== null) return new RuleError({ message: result.error });
     return result.data;
   }
 });
@@ -5242,8 +5873,11 @@ export const resolveLineTaxes = defineServiceFn({
       input
     );
     if (result.error) {
-      return ctx.error("internal", "Failed to resolve the line's tax", {
-        message: result.error
+      return new InternalError({
+        message: "Failed to resolve the line's tax",
+        cause: {
+          message: result.error
+        }
       });
     }
     return result.data;
@@ -5251,27 +5885,27 @@ export const resolveLineTaxes = defineServiceFn({
 });
 
 /**
- * Get tax authorities
+ * List the company's tax authorities, with paging and search.
  *
  * @mcp read
  */
 export const getTaxAuthorities = defineServiceFn({
   input: taxPagedInput,
-  permission: { "accounting.taxAuthorities": "View" },
+  permission: Permissions.Accounting.TaxAuthorities.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getTaxAuthorities(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get tax authorities list
+ * List the company's tax authorities as id and name, by name.
  *
  * @mcp read
  */
@@ -5287,13 +5921,13 @@ export const getTaxAuthoritiesList = defineServiceFn({
 });
 
 /**
- * Get tax authority
+ * Get one tax authority by id.
  *
  * @mcp read
  */
 export const getTaxAuthority = defineServiceFn({
   input: z.object({ taxAuthorityId: z.string() }),
-  permission: { "accounting.taxAuthorities": "View" },
+  permission: Permissions.Accounting.TaxAuthorities.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5303,13 +5937,16 @@ export const getTaxAuthority = defineServiceFn({
 });
 
 /**
- * Create a tax authority
+ * Create a tax authority.
+ *
+ * @remarks
+ * Returns the new authority's id.
  *
  * @mcp
  */
 export const createTaxAuthority = defineServiceFn({
   input: taxAuthorityInput,
-  permission: { "accounting.taxAuthorities": "Create" },
+  permission: Permissions.Accounting.TaxAuthorities.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5323,13 +5960,16 @@ export const createTaxAuthority = defineServiceFn({
 });
 
 /**
- * Update a tax authority
+ * Change a tax authority.
+ *
+ * @remarks
+ * Changes the authority with `id`.
  *
  * @mcp
  */
 export const updateTaxAuthority = defineServiceFn({
   input: taxAuthorityInput.safeExtend({ id: z.string() }),
-  permission: { "accounting.taxAuthorities": "Edit" },
+  permission: Permissions.Accounting.TaxAuthorities.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5342,13 +5982,17 @@ export const updateTaxAuthority = defineServiceFn({
 });
 
 /**
- * Delete tax authority
+ * Delete a tax authority.
+ *
+ * @remarks
+ * Refused while a tax code component or a posted tax ledger row uses the
+ * authority; the message gives the counts.
  *
  * @mcp destructive
  */
 export const deleteTaxAuthority = defineServiceFn({
   input: z.object({ taxAuthorityId: z.string() }),
-  permission: { "accounting.taxAuthorities": "Full" },
+  permission: Permissions.Accounting.TaxAuthorities.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5362,33 +6006,36 @@ export const deleteTaxAuthority = defineServiceFn({
 });
 
 /**
- * Get tax registrations
+ * List the company's tax registrations, with paging and search.
+ *
+ * @remarks
+ * `search` matches the registration number. Ordered by country.
  *
  * @mcp read
  */
 export const getTaxRegistrations = defineServiceFn({
   input: taxPagedInput,
-  permission: { "accounting.taxRegistrations": "View" },
+  permission: Permissions.Accounting.TaxRegistrations.View,
   async run(ctx, input) {
     return paged(
       ctx,
       await service.getTaxRegistrations(
         ctx.asCaller.supabase,
         ctx.company.id,
-        payload(ctx, input).build() as never
+        payload(ctx, input).build()
       )
     );
   }
 });
 
 /**
- * Get tax registration
+ * Get one tax registration by id.
  *
  * @mcp read
  */
 export const getTaxRegistration = defineServiceFn({
   input: z.object({ taxRegistrationId: z.string() }),
-  permission: { "accounting.taxRegistrations": "View" },
+  permission: Permissions.Accounting.TaxRegistrations.View,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5401,13 +6048,13 @@ export const getTaxRegistration = defineServiceFn({
 });
 
 /**
- * Create a tax registration
+ * Create a tax registration for the company.
  *
  * @mcp
  */
 export const createTaxRegistration = defineServiceFn({
   input: taxRegistrationWithFields,
-  permission: { "accounting.taxRegistrations": "Create" },
+  permission: Permissions.Accounting.TaxRegistrations.Create,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5421,13 +6068,16 @@ export const createTaxRegistration = defineServiceFn({
 });
 
 /**
- * Update a tax registration
+ * Change a tax registration.
+ *
+ * @remarks
+ * Changes the registration with `id`.
  *
  * @mcp
  */
 export const updateTaxRegistration = defineServiceFn({
   input: taxRegistrationWithFields.safeExtend({ id: z.string() }),
-  permission: { "accounting.taxRegistrations": "Edit" },
+  permission: Permissions.Accounting.TaxRegistrations.Edit,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5440,13 +6090,16 @@ export const updateTaxRegistration = defineServiceFn({
 });
 
 /**
- * Delete tax registration
+ * Delete a tax registration.
+ *
+ * @remarks
+ * Removes the registration with `taxRegistrationId`.
  *
  * @mcp destructive
  */
 export const deleteTaxRegistration = defineServiceFn({
   input: z.object({ taxRegistrationId: z.string() }),
-  permission: { "accounting.taxRegistrations": "Full" },
+  permission: Permissions.Accounting.TaxRegistrations.Full,
   async run(ctx, input) {
     return unwrap(
       ctx,
@@ -5477,8 +6130,356 @@ export const getTaxLiability = defineServiceFn({
     endDate: z.string(),
     taxAuthorityId: z.string().nullish()
   }),
-  permission: { "accounting.taxLiability": "View" },
+  permission: Permissions.Accounting.TaxLiability.View,
   async run(ctx, input) {
     return service.getTaxLiability(ctx.asSystem.pg, ctx.company.id, input);
+  }
+});
+
+/**
+ * List the sales detail of a period, one row per posted invoice line and memo
+ *
+ * @remarks
+ * Dates are posting dates, both inclusive. Amounts are in base currency, as the
+ * posting booked them; `documentTotal` is in the document's own. A credit memo
+ * is negative. A void is its own row with the opposite sign, on the day it
+ * posted. `shipDate` is the latest shipment behind the line and `shipmentCount`
+ * how many there are. `count` is every row that matches, not only the page.
+ * Needs View on Reporting.
+ *
+ * @param startDate - The first posting date (YYYY-MM-DD).
+ * @param endDate - The last posting date (YYYY-MM-DD).
+ * @param search - Matches the document, customer, reference, order, shipment or item.
+ *
+ * @mcp read
+ */
+export const getSalesDetail = defineServiceFn({
+  input: reportRowsInput,
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { startDate, endDate, limit, offset, ...query }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    const { rows } = await service.loadSalesDetail(
+      ctx.asSystem.pg,
+      { companyId: ctx.company.id, startDate, endDate },
+      query
+    );
+    return reportPage(rows, { limit, offset });
+  }
+});
+
+/**
+ * Get the sales detail totals of a period, by customer, and their tie-out
+ *
+ * @remarks
+ * The totals follow the filters. The tie-out is always the whole period's:
+ * sales, tax and the receivable against what the documents' journals posted,
+ * and each revenue, returns, discount, shipping and deferred revenue account
+ * against the Trial Balance, with what other sources posted to it. It is null
+ * before accounting is set up and "unavailable" when it could not be read.
+ * Needs View on Reporting.
+ *
+ * @param startDate - The first posting date (YYYY-MM-DD).
+ * @param endDate - The last posting date (YYYY-MM-DD).
+ *
+ * @mcp read
+ */
+export const getSalesDetailSummary = defineServiceFn({
+  input: reportPeriodInput,
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { startDate, endDate, ...query }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    const { rows, tieOut } = await service.loadSalesDetail(
+      ctx.asSystem.pg,
+      { companyId: ctx.company.id, startDate, endDate },
+      query,
+      true
+    );
+    return {
+      totals: salesDetailTotals(rows),
+      customers: salesDetailByCustomer(rows),
+      tieOut
+    };
+  }
+});
+
+/**
+ * The Sales Detail page's first load: one read of the period for the rows on
+ * screen, the totals, the customers, the filter lists and the tie-out. Later
+ * pages and the downloads call `getSalesDetail` and `getSalesDetailSummary`.
+ */
+export const getSalesDetailReport = defineServiceFn({
+  input: reportRowsInput,
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { startDate, endDate, limit, offset, ...query }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    const { all, rows, tieOut } = await service.loadSalesDetail(
+      ctx.asSystem.pg,
+      { companyId: ctx.company.id, startDate, endDate },
+      query,
+      true
+    );
+    return {
+      ...reportPage(rows, { limit, offset }),
+      totals: salesDetailTotals(rows),
+      customers: salesDetailByCustomer(rows),
+      options: await service.nameFilteredValues(
+        ctx.asSystem.pg,
+        ctx.company.id,
+        salesDetailOptions(all),
+        query.filters
+      ),
+      tieOut
+    };
+  }
+});
+
+/**
+ * Get a period's opening to closing work in progress by movement
+ *
+ * @remarks
+ * From posted journals, by posting date. The movements add up from `opening`
+ * to `closing`. The tie-out compares both with the Trial Balance, time absorbed
+ * with the absorption accounts, and material issued and received with the stock
+ * accounts. It is null before accounting is set up and "unavailable" when it
+ * could not be read. `cutoverDate` is the day the ledger starts. Needs View on
+ * Reporting.
+ *
+ * @param startDate - The first posting date (YYYY-MM-DD).
+ * @param endDate - The last posting date (YYYY-MM-DD).
+ *
+ * @mcp read
+ */
+export const getProductionReport = defineServiceFn({
+  input: z.object({ startDate: z.iso.date(), endDate: z.iso.date() }),
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { startDate, endDate }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    return service.loadProductionReport(ctx.asSystem.pg, {
+      companyId: ctx.company.id,
+      startDate,
+      endDate
+    });
+  }
+});
+
+/**
+ * List the work in progress of each job in a period, by movement
+ *
+ * @remarks
+ * Jobs with a balance at either end of the period or a movement in it, newest
+ * first. `daysSinceLastActivity` counts from the job's last posting to
+ * `endDate`. Needs View on Reporting.
+ *
+ * @param startDate - The first posting date (YYYY-MM-DD).
+ * @param endDate - The last posting date (YYYY-MM-DD).
+ * @param search - Matches the job, item, customer or sales order.
+ *
+ * @mcp read
+ */
+export const getProductionReportJobs = defineServiceFn({
+  input: reportRowsInput,
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { startDate, endDate, limit, offset, ...query }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    const { rows } = await service.loadProductionReportJobs(
+      ctx.asSystem.pg,
+      { companyId: ctx.company.id, startDate, endDate },
+      query
+    );
+    return reportPage(rows, { limit, offset });
+  }
+});
+
+/**
+ * List what jobs consumed and produced in a period, by item
+ *
+ * @remarks
+ * Quantity and cost on each side, with the account across from work in
+ * progress. Quantities include issues and receipts that carried no cost.
+ * Needs View on Reporting.
+ *
+ * @param startDate - The first posting date (YYYY-MM-DD).
+ * @param endDate - The last posting date (YYYY-MM-DD).
+ * @param search - Matches the item or the account.
+ *
+ * @mcp read
+ */
+export const getProductionReportItems = defineServiceFn({
+  input: reportRowsInput,
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { startDate, endDate, limit, offset, ...query }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    const { rows } = await service.loadProductionReportItems(
+      ctx.asSystem.pg,
+      { companyId: ctx.company.id, startDate, endDate },
+      query
+    );
+    return reportPage(rows, { limit, offset });
+  }
+});
+
+/**
+ * List the ledger lines behind a period's work in progress movements
+ *
+ * @remarks
+ * In posting order, with the day the work was done beside the day it posted.
+ * The reversal of an edited time entry is one line in the ledger and one row
+ * per movement here. People are named only to a caller who can view employees.
+ * Needs View on Reporting and Journal Entries.
+ *
+ * @param startDate - The first posting date (YYYY-MM-DD).
+ * @param endDate - The last posting date (YYYY-MM-DD).
+ * @param search - Matches the job, journal entry, item, operation or customer.
+ *
+ * @mcp read
+ */
+export const getProductionReportLines = defineServiceFn({
+  input: reportRowsInput,
+  // The rows are journal lines: journalLinesReadGate, written out for the manifest.
+  permission: Permissions.all(
+    Permissions.Accounting.Reporting.View,
+    Permissions.Accounting.JournalEntries.View
+  ),
+  async run(ctx, { startDate, endDate, limit, offset, ...query }) {
+    const { rows } = await service.loadProductionReportLines(
+      ctx.asSystem.pg,
+      { companyId: ctx.company.id, startDate, endDate },
+      query,
+      ctx.can(Permissions.People.Employees.View)
+    );
+    return reportPage(rows, { limit, offset });
+  }
+});
+
+/**
+ * List the production of a period that left no cost in the ledger, and closed jobs that hold WIP
+ *
+ * @remarks
+ * Material issued or goods received at no cost, finished time with no cost or
+ * never posted, and scrap with no posting. Time is in hours. A closed job that
+ * held WIP at the end of the period and still does is listed with that WIP as
+ * its `amount`, dated its last posting in the period or before it. Newest first.
+ * Needs View on Reporting.
+ *
+ * @param startDate - The first date (YYYY-MM-DD).
+ * @param endDate - The last date (YYYY-MM-DD).
+ * @param search - Matches the job, item, operation or work center.
+ *
+ * @mcp read
+ */
+export const getProductionReportExceptions = defineServiceFn({
+  input: reportRowsInput,
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { startDate, endDate, limit, offset, ...query }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    const { rows } = await service.loadProductionReportExceptions(
+      ctx.asSystem.pg,
+      { companyId: ctx.company.id, startDate, endDate },
+      query
+    );
+    return reportPage(rows, { limit, offset });
+  }
+});
+
+/**
+ * The first load of a Production list: one read of the period for the rows on
+ * screen, their totals and the filter lists. Later pages and the downloads
+ * call the list's own operation. The Lines tab also needs View on Journal
+ * Entries, as `getProductionReportLines` does.
+ */
+export const getProductionReportTab = defineServiceFn({
+  input: reportRowsInput.extend({
+    tab: z.enum(["jobs", "items", "lines", "exceptions"])
+  }),
+  permission: Permissions.Accounting.Reporting.View,
+  async run(ctx, { tab, startDate, endDate, limit, offset, ...query }) {
+    const refused = ctx.lacks(reportingViewGate);
+    if (refused) return refused;
+    const db = ctx.asSystem.pg;
+    const args = { companyId: ctx.company.id, startDate, endDate };
+    const page = { limit, offset };
+    switch (tab) {
+      case "jobs": {
+        const { all, rows } = await service.loadProductionReportJobs(
+          db,
+          args,
+          query
+        );
+        return {
+          tab,
+          ...reportPage(rows, page),
+          totals: productionJobTotals(rows),
+          options: await service.nameFilteredValues(
+            db,
+            ctx.company.id,
+            productionJobOptions(all),
+            query.filters
+          )
+        };
+      }
+      case "items": {
+        const { all, rows } = await service.loadProductionReportItems(
+          db,
+          args,
+          query
+        );
+        return {
+          tab,
+          ...reportPage(rows, page),
+          totals: productionItemTotals(rows),
+          options: await service.nameFilteredValues(
+            db,
+            ctx.company.id,
+            productionItemOptions(all),
+            query.filters
+          )
+        };
+      }
+      case "lines": {
+        const lacking = ctx.lacks(journalLinesReadGate);
+        if (lacking) return lacking;
+        const { all, rows } = await service.loadProductionReportLines(
+          db,
+          args,
+          query,
+          ctx.can(Permissions.People.Employees.View)
+        );
+        return {
+          tab,
+          ...reportPage(rows, page),
+          totals: productionLineTotals(rows),
+          options: await service.nameFilteredValues(
+            db,
+            ctx.company.id,
+            productionLineOptions(all),
+            query.filters
+          )
+        };
+      }
+      case "exceptions": {
+        const { all, rows } = await service.loadProductionReportExceptions(
+          db,
+          args,
+          query
+        );
+        return {
+          tab,
+          ...reportPage(rows, page),
+          options: await service.nameFilteredValues(
+            db,
+            ctx.company.id,
+            productionExceptionOptions(all),
+            query.filters
+          )
+        };
+      }
+    }
   }
 });

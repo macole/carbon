@@ -5,8 +5,9 @@
 import { error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
@@ -14,9 +15,10 @@ import { ConfirmDelete } from "~/components/Modals";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "projects.planningGroups": "Full"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Projects.PlanningGroups.Full
+  );
 
   const { id } = params;
   if (!id) throw notFound("Planning group ID was not found");
@@ -35,7 +37,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   return { group: group.data };
 }
 
-// Deleting is not plan-gated: a company whose plan lapsed can still clean up.
+/**
+ * Deleting is not plan-gated: a company whose plan lapsed can still clean up.
+ */
 export async function action({ request, params }: ActionFunctionArgs) {
   const { id } = params;
   if (!id) throw notFound("Planning group ID was not found");

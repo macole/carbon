@@ -5,9 +5,10 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { getLogger } from "@carbon/logger";
 import { Tabs, TabsList, TabsTrigger, VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import {
@@ -52,8 +53,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const { api, companyId } = await authorize(
     request,
     tab === "billing"
-      ? withContractRead({ "projects.approvals": "Edit" })
-      : { "projects.approvals": "Edit" }
+      ? withContractRead(Permissions.Projects.Approvals.Edit)
+      : Permissions.Projects.Approvals.Edit
   );
 
   if (tab === "billing") {

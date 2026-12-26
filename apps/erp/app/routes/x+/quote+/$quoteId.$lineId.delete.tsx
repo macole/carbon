@@ -5,7 +5,8 @@
 import { assertIsPost, error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { isQuoteLocked } from "~/modules/sales/sales.models";
@@ -15,15 +16,16 @@ import { path } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client } = await authorize(request, { "sales.quotes": "Full" });
+  const { client } = await authorize(request, Permissions.Sales.Quotes.Full);
 
   const { quoteId, lineId: quoteLineId } = params;
   if (!quoteId) throw new Error("Could not find quoteId");
   if (!quoteLineId) throw new Error("Could not find quoteLineId");
 
-  const { client: viewClient } = await authorize(request, {
-    "sales.quotes": "View"
-  });
+  const { client: viewClient } = await authorize(
+    request,
+    Permissions.Sales.Quotes.View
+  );
   const quote = await getQuote(viewClient, quoteId);
   await requireUnlocked({
     request,

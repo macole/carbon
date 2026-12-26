@@ -2,9 +2,9 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Button,
-  DatePicker,
   Tooltip,
   TooltipContent,
   TooltipProvider,
@@ -12,8 +12,8 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
-import { endOfMonth, parseDate } from "@internationalized/date";
+import { formatDate } from "@carbon/utils/date";
+import { parseDate } from "@internationalized/date";
 import { msg } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import { useState } from "react";
@@ -24,6 +24,7 @@ import { Confirm } from "~/components/Modals";
 import { usePermissions } from "~/hooks";
 import { getNextPeriodEnd } from "~/modules/accounting/accounting.utils";
 import { DepreciationRunTable } from "~/modules/accounting/ui/FixedAssets";
+import { PeriodEndPicker } from "~/modules/accounting/ui/PeriodEndPicker";
 import type { Handle } from "~/utils/handle";
 import { depreciationRunsList } from "~/utils/list-registry/accounting.server";
 import { loadListPage } from "~/utils/list-registry/load.server";
@@ -80,7 +81,7 @@ export default function DepreciationRunsRoute() {
   const periodEnd = pickedPeriodEnd ?? nextPeriodEnd;
 
   const canCreate =
-    permissions.has({ "accounting.depreciation": "Create" }) &&
+    permissions.has(Permissions.Accounting.Depreciation.Create) &&
     !hasDraftBlocking;
 
   return (
@@ -90,7 +91,7 @@ export default function DepreciationRunsRoute() {
         count={count}
         infinite={infinite}
         primaryAction={
-          permissions.has({ "accounting.depreciation": "Create" }) && (
+          permissions.has(Permissions.Accounting.Depreciation.Create) && (
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -120,7 +121,7 @@ export default function DepreciationRunsRoute() {
         action={path.to.newDepreciationRun}
         isOpen={confirmModal.isOpen}
         title={t`New Run`}
-        text={t`This will create a draft depreciation run for the period ending ${formatDate(periodEnd)}. All active assets will be calculated automatically.`}
+        text={t`This will create a draft depreciation run for the period ending ${formatDate(periodEnd)}. Every active asset placed in service is calculated automatically.`}
         confirmText={t`Create Run`}
         onCancel={confirmModal.onClose}
         onSubmit={() => {
@@ -128,21 +129,15 @@ export default function DepreciationRunsRoute() {
           navigate(path.to.depreciationRuns);
         }}
         details={
-          <div className="flex flex-col gap-2 pt-4">
-            <span className="text-sm font-medium">{t`Period end`}</span>
-            <DatePicker
-              aria-label={t`Period end`}
-              value={parseDate(periodEnd)}
-              minValue={
-                lastPeriodEnd
-                  ? parseDate(lastPeriodEnd).add({ days: 1 })
-                  : undefined
-              }
-              onChange={(value) => {
-                if (value) setPeriodEnd(endOfMonth(value).toString());
-              }}
-            />
-          </div>
+          <PeriodEndPicker
+            value={periodEnd}
+            onChange={setPeriodEnd}
+            minValue={
+              lastPeriodEnd
+                ? parseDate(lastPeriodEnd).add({ days: 1 })
+                : undefined
+            }
+          />
         }
       >
         <input type="hidden" name="periodEnd" value={periodEnd} />

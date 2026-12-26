@@ -3,7 +3,7 @@
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
 import type { Database } from "@carbon/database";
-import { sanitize } from "@carbon/utils";
+import { sanitize } from "@carbon/utils/supabase";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireEntitlement } from "./entitlements.server";
 
@@ -23,7 +23,7 @@ export async function updateRequireMfaSetting(
   requireMfa: boolean
 ) {
   if (requireMfa) {
-    await requireEntitlement(client, companyId, "TWO_FACTOR");
+    await requireEntitlement(companyId, "TWO_FACTOR");
   }
   return client
     .from("companySettings")

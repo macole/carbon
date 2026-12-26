@@ -162,8 +162,7 @@ export function mappedReimbursementNeedsPayout(
  * Draft, so a later sweep that refreshed the header and replaced the lines (as
  * the charge stager still does, and as this function's purchase-invoice
  * ancestor did) would silently destroy a reviewer's coding with no error and no
- * way to tell it happened. The accepted cost, stated in
- * `.ai/specs/2026-09-23-editable-imported-spend-documents.md`: a provider-side
+ * way to tell it happened. The accepted cost: a provider-side
  * correction made AFTER import does not flow through — the reviewer sees what
  * originally arrived and can re-edit it.
  *
@@ -395,7 +394,7 @@ export function buildRampReimbursementPayout(args: {
  *
  * A live reimbursement's top-level `amount` is a bare number in MAJOR units —
  * the same deprecated field the card path already learned not to read
- * (`.claude/rules/ramp-integration.md`, live-verified 2026-08-28). Handing it
+ * (`packages/ee/src/ramp/AGENTS.md`, live-verified 2026-08-28). Handing it
  * to `normalizeVerifiedMinorAmount` rejected EVERY reimbursement with
  * "ambiguous bare-number amount", so nothing could ever import.
  *

@@ -18,7 +18,7 @@ import {
   toast,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
 import { useCallback, useEffect } from "react";
@@ -43,11 +43,12 @@ import { copyToClipboard } from "~/utils/string";
 // notes, the owner and the notice date. Every ASC 842 term changes only
 // through Modify, Terminate and Purchase, and the database refuses the rest
 // (`lease_api_write_guard`).
+import { Permissions } from "@carbon/database/access";
 import {
   type LeaseDetailField,
   leasePaymentFrequencies,
   leasePaymentTimings
-} from "../../purchasing.models";
+} from "~/modules/purchasing/purchasing.models";
 import type { LeaseRouteData } from "./types";
 import { useLeaseFrequencyLabel } from "./useLeaseLabels";
 
@@ -133,7 +134,7 @@ const LeaseProperties = () => {
 
   if (!lease) return null;
 
-  const canEdit = permissions.has({ "purchasing.leases": "Edit" });
+  const canEdit = permissions.has(Permissions.Purchasing.Leases.Edit);
   const timingLabel = (value: string) =>
     value === "Advance" ? t`Advance` : t`Arrears`;
 
@@ -298,7 +299,7 @@ const LeaseProperties = () => {
             <Trans>Payment</Trans>
           </span>
           <span>
-            <Money value={lease.paymentAmount} currencyCode={currencyCode} />
+            <Money value={lease.paymentAmount} currency={currencyCode} />
             {Number(lease.assetCount ?? 0) > 1 && (
               <span className="text-muted-foreground">
                 {" "}

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   CardDescription,
@@ -22,13 +23,11 @@ import {
 } from "@carbon/react";
 import type { ChartConfig } from "@carbon/react/Chart";
 import { ChartContainer, ChartTooltip } from "@carbon/react/Chart";
-import { formatDate, TEXT_SIZES } from "@carbon/utils";
-import {
-  getLocalTimeZone,
-  parseDate,
-  startOfWeek,
-  today
-} from "@internationalized/date";
+import { getTestId } from "@carbon/testing";
+import { formatDate } from "@carbon/utils/date";
+import { startOfPlanningWeek } from "@carbon/utils/datetime";
+import { TEXT_SIZES } from "@carbon/utils/ui-scale";
+import { getLocalTimeZone, parseDate, today } from "@internationalized/date";
 import { useLingui } from "@lingui/react/macro";
 import { useNumberFormatter } from "@react-aria/i18n";
 import { memo, useDeferredValue, useEffect, useMemo, useState } from "react";
@@ -48,9 +47,9 @@ import {
   usePermissions,
   useQuantityFormatter
 } from "~/hooks";
+import { demandProjectionValidator } from "~/modules/production/production.models";
 import { planningWeekNumber } from "~/modules/production/ui/Planning/planning-week-number";
 import { path } from "~/utils/path";
-import { demandProjectionValidator } from "../../production.models";
 
 type LoaderData = {
   periods?: Array<{ id: string; name?: string; startDate: string }>;
@@ -149,13 +148,17 @@ const DemandProjectionsForm = ({
     };
 
   const isDisabled = isEditing
-    ? !permissions.has({ "production.demandForecasts": "Edit" })
-    : !permissions.has({ "production.demandForecasts": "Create" });
+    ? !permissions.has(Permissions.Production.DemandForecasts.Edit)
+    : !permissions.has(Permissions.Production.DemandForecasts.Create);
 
-  const useCalendarWeeks = useCompanySettings()?.useCalendarWeeks ?? false;
+  const companySettings = useCompanySettings();
+  const useCalendarWeeks = companySettings?.useCalendarWeeks ?? false;
   // Each column is the week its hidden `weekStarts[i]` posts: the loader's
   // period, else the browser's week (the form posts no week without one).
-  const firstWeek = startOfWeek(today(getLocalTimeZone()), "en-US").toString();
+  const firstWeek = startOfPlanningWeek(
+    today(getLocalTimeZone()),
+    companySettings?.planningWeekStartDay ?? "Sunday"
+  ).toString();
   const weekStarts = Array.from(
     { length: WEEK_COUNT },
     (_, i) =>
@@ -193,7 +196,7 @@ const DemandProjectionsForm = ({
       )
     );
     // oxlint-disable-next-line react/exhaustive-deps -- the new form builds initialValues every render, so depending on it resets the chart on any parent render
-  }, [initialValues.itemId, initialValues.locationId]);
+  }, [initialValues.itemId, initialValues.locationId, weekStarts[0]]);
 
   const handleWeekChange = (index: number, value: number) => {
     setWeekValues((prev) => {
@@ -246,6 +249,9 @@ const DemandProjectionsForm = ({
     >
       <DrawerContent>
         <ValidatedForm
+          // A new week grid (the planning week start changed) remounts the
+          // form, so typed values never post under other weeks' dates.
+          key={weekStarts[0]}
           validator={demandProjectionValidator}
           method="post"
           action={
@@ -259,6 +265,7 @@ const DemandProjectionsForm = ({
           defaultValues={initialValues}
           fetcher={fetcher}
           className="flex flex-col h-full"
+          data-testid={getTestId("form", "demandForecast")}
         >
           <DrawerHeader>
             <DrawerTitle asChild>

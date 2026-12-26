@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { TermId } from "@carbon/content/glossary";
+import { Permissions } from "@carbon/database/access";
 import { toastServiceError, useAction } from "@carbon/query";
 import {
   Button,
@@ -17,7 +18,8 @@ import {
   PopoverFooter,
   PopoverTrigger
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { formatDate } from "@carbon/utils/date";
 import { parseDate, toCalendarDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
@@ -28,9 +30,9 @@ import {
   type PurchaseOrderLineDateField,
   purchaseOrderLineDateRefusal
 } from "~/modules/purchasing/purchasing.models";
+import type { PurchaseOrder } from "~/modules/purchasing/types";
 import type { action } from "~/routes/x+/purchase-order+/$orderId.$lineId.date";
 import { path } from "~/utils/path";
-import type { PurchaseOrder } from "../../types";
 
 type LineDates = {
   id: string;
@@ -83,7 +85,7 @@ export function PurchaseOrderLineSummaryDates({
 }) {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const canUpdate = permissions.has({ "purchasing.purchaseOrders": "Edit" });
+  const canUpdate = permissions.has(Permissions.Purchasing.PurchaseOrders.Edit);
   const fields: {
     field: PurchaseOrderLineDateField;
     label: string;
@@ -236,7 +238,7 @@ export function PurchaseOrderLineDateFields({
 }) {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const canUpdate = permissions.has({ "purchasing.purchaseOrders": "Edit" });
+  const canUpdate = permissions.has(Permissions.Purchasing.PurchaseOrders.Edit);
   const fields: {
     field: PurchaseOrderLineDateField;
     label: string;
@@ -292,6 +294,7 @@ function SavedLineDateField({
   return (
     <LineDateField
       key={`${value ?? ""}:${failures}`}
+      name={field}
       label={label}
       termId={termId}
       value={value}
@@ -307,12 +310,14 @@ function SavedLineDateField({
  * a complete date while the year is still being typed.
  */
 function LineDateField({
+  name,
   label,
   termId,
   value,
   isDisabled,
   onChange
 }: {
+  name: PurchaseOrderLineDateField;
   label: string;
   termId?: TermId;
   value: string | null;
@@ -329,7 +334,7 @@ function LineDateField({
   };
 
   return (
-    <FormControl>
+    <FormControl data-testid={getTestId("field", name)}>
       <FormLabel isOptional>
         <LabelWithHelp termId={termId}>{label}</LabelWithHelp>
       </FormLabel>

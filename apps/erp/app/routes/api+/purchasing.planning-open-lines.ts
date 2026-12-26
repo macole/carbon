@@ -4,6 +4,7 @@
 
 import { authorize } from "@carbon/auth/auth.server";
 import { fetchAllByIds, fetchAllRecords } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
 import { getLogger } from "@carbon/logger";
 import { cachedClientLoader } from "@carbon/query/cache";
 import type { LoaderFunctionArgs } from "react-router";
@@ -17,11 +18,13 @@ const planningOpenLinesQueryValidator = z.object({
   locationId: z.string().min(1)
 });
 
-// The purchasing planning drawer's Open Orders: one item's open PO lines at
-// one location, with each line's purchase quantity and conversion factor —
-// the view reports quantities in INVENTORY units, and the drawer edits the
-// line's own purchase quantity. Read as the caller, so RLS applies. The
-// drawer maps the rows to its weeks.
+/**
+ * The purchasing planning drawer's Open Orders: one item's open PO lines at
+ * one location, with each line's purchase quantity and conversion factor —
+ * the view reports quantities in INVENTORY units, and the drawer edits the
+ * line's own purchase quantity. Read as the caller, so RLS applies. The
+ * drawer maps the rows to its weeks.
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
   const search = new URL(request.url).searchParams;
   const parsed = planningOpenLinesQueryValidator.safeParse({
@@ -39,9 +42,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
   const { itemId, locationId } = parsed.data;
 
-  const { client, companyId } = await authorize(request, {
-    "purchasing.materialPlanning": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Purchasing.MaterialPlanning.View
+  );
 
   // The view keeps only the statuses MRP counts as supply (Planned, To
   // Receive, To Receive and Invoice), so no status filter here. Paged: a bare

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   HStack,
   MENU_ITEM_SHORTCUTS,
@@ -39,8 +40,9 @@ import {
 import { Enumerable } from "~/components/Enumerable";
 import { useLineItemRows } from "~/components/LineItemRows";
 import { ConfirmDelete } from "~/components/Modals";
+import Money from "~/components/Money";
 import type { InfiniteOptions } from "~/components/Table";
-import { useCurrencyFormatter, usePermissions } from "~/hooks";
+import { useCurrencyFormatter, usePermissions, useBaseCurrency } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import { purchaseInvoiceStatusType } from "~/modules/invoicing/invoicing.models";
 import type { PurchaseInvoiceListItem } from "~/modules/invoicing/types";
@@ -67,6 +69,7 @@ const PurchaseInvoicesTable = memo(
     const permissions = usePermissions();
     const navigate = useNavigate();
     const currencyFormatter = useCurrencyFormatter();
+    const baseCurrency = useBaseCurrency();
 
     const [selectedPurchaseInvoice, setSelectedPurchaseInvoice] =
       useState<PurchaseInvoiceListItem | null>(null);
@@ -215,10 +218,16 @@ const PurchaseInvoicesTable = memo(
         {
           accessorKey: "orderTotal",
           header: t`Invoice Total`,
-          cell: (item) => currencyFormatter.format(item.getValue<number>()),
+          cell: (item) => (
+            <Money
+              value={item.getValue<number | null>() ?? 0}
+              currency={baseCurrency}
+            />
+          ),
           meta: {
             mobile: "P2",
             icon: <LuDollarSign />,
+            totalCurrency: baseCurrency,
             formatter: currencyFormatter.format,
             renderTotal: true
           }
@@ -226,9 +235,15 @@ const PurchaseInvoicesTable = memo(
         {
           accessorKey: "balance",
           header: t`Balance`,
-          cell: (item) => currencyFormatter.format(item.getValue<number>()),
+          cell: (item) => (
+            <Money
+              value={item.getValue<number | null>() ?? 0}
+              currency={baseCurrency}
+            />
+          ),
           meta: {
             icon: <LuDollarSign />,
+            totalCurrency: baseCurrency,
             formatter: currencyFormatter.format,
             renderTotal: true
           }
@@ -374,7 +389,8 @@ const PurchaseInvoicesTable = memo(
       people,
       supplierNames,
       suppliers,
-      t
+      t,
+      baseCurrency
     ]);
 
     const renderContextMenu = useMemo(() => {
@@ -383,7 +399,7 @@ const PurchaseInvoicesTable = memo(
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.edit}
             disabled={
-              !permissions.has({ "invoicing.purchaseInvoices": "View" })
+              !permissions.has(Permissions.Invoicing.PurchaseInvoices.View)
             }
             onClick={() => navigate(path.to.purchaseInvoice(row.id!))}
           >
@@ -394,7 +410,7 @@ const PurchaseInvoicesTable = memo(
             shortcut={MENU_ITEM_SHORTCUTS.delete}
             disabled={
               row.status !== "Draft" ||
-              !permissions.has({ "invoicing.purchaseInvoices": "Full" })
+              !permissions.has(Permissions.Invoicing.PurchaseInvoices.Full)
             }
             destructive
             onClick={() => {
@@ -443,7 +459,7 @@ const PurchaseInvoicesTable = memo(
             updatedBy: false
           }}
           primaryAction={
-            permissions.has({ "invoicing.purchaseInvoices": "Create" }) && (
+            permissions.has(Permissions.Invoicing.PurchaseInvoices.Create) && (
               <New
                 label={t`Purchase Invoice`}
                 to={path.to.newPurchaseInvoice}

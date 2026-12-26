@@ -9,9 +9,10 @@ import {
   type ModuleEnum,
   moduleId,
   moduleOf,
-  type PageGate,
-  pageById
+  pageById,
+  Permissions
 } from "@carbon/database/access";
+import { consolePinSchema } from "@carbon/ee/console-pin";
 import { supportedLanguages } from "@carbon/locale";
 import { NotificationTopic } from "@carbon/notifications";
 import { z } from "zod";
@@ -80,6 +81,40 @@ export const permissionsValidator = z.object({
   grants: grantsSchema
 });
 
+/** One employee type: whose members with overrides are listed or reset to it. */
+export const employeeTypeIdInput = z.object({
+  employeeTypeId: z.string().min(1)
+});
+
+/** "Edit permissions" on the Employees table: the levels set on each selected person. */
+export const editPermissionsParams = z.object({
+  grants: permissionsValidator.shape.grants,
+  addOnly: z.boolean(),
+  ip: z.string().optional()
+});
+
+/** "Reset to role" on the Employees table: the role whose people lose their own settings. */
+export const resetToRoleParams = employeeTypeIdInput.extend({
+  ip: z.string().optional()
+});
+
+/**
+ * The `accessVersion` `getAccessGrants` returned, sent back as
+ * `expectedVersion`. It covers the grants and a person's employee type or a
+ * role's name; a save over a newer change is refused as `conflict`.
+ */
+export const accessVersionField = z.string().min(1).optional();
+
+/**
+ * Edit on Accounts and Create on Employees: what the RLS inserts of a new
+ * employee need, so a write of one outside RLS (an invite, a re-add of a
+ * deactivated person, a console operator) holds the caller to it.
+ */
+export const employeeAccountCreateGate = Permissions.all(
+  Permissions.Users.Accounts.Edit,
+  Permissions.People.Employees.Create
+);
+
 export const modulePreferencesValidator = z.object({
   preferences: z.array(
     z.object({
@@ -91,6 +126,15 @@ export const modulePreferencesValidator = z.object({
     })
   )
 });
+
+/** Who runs the Employees bulk permission edits ("Edit permissions", "Reset to role"). */
+export const bulkPermissionsGate = Permissions.Users.Accounts.Edit;
+
+/** Who resends invites (`resendInvites`, the Employees "Send invites" bulk action). */
+export const resendInvitesGate = Permissions.Users.Accounts.Create;
+
+/** Who deactivates users (`deactivateUsers`, the Employees "Deactivate users" bulk action). */
+export const deactivateUsersGate = Permissions.Users.Accounts.Full;
 
 /** `add` only grants; `update` also takes away what the form leaves unticked. */
 export const bulkPermissionEditTypes = ["add", "update"] as const;
@@ -130,9 +174,11 @@ export const createEmployeeValidator = z.object({
 export const US_PERSON_ATTESTATION_REQUIRED =
   "You must confirm a reasonable basis that this individual is a U.S. person";
 
-// ITAR certification — Screen 1 (entity Rider acceptance). The two checkboxes
-// must be checked; z.literal(true) rejects an unchecked/absent box server-side
-// even though the browser also enforces `required`.
+/**
+ * ITAR certification — Screen 1 (entity Rider acceptance). The two checkboxes
+ * must be checked; z.literal(true) rejects an unchecked/absent box server-side
+ * even though the browser also enforces `required`.
+ */
 export const itarEntityCertificationValidator = z.object({
   authorityToBind: z.literal(true, {
     error: "You must confirm your authority to bind"
@@ -151,7 +197,7 @@ export const itarEntityCertificationValidator = z.object({
     .min(1, { message: "Export compliance contact is required" })
 });
 
-// ITAR certification — Screen 2 (user U.S.-Person attestation).
+/** ITAR certification — Screen 2 (user U.S.-Person attestation). */
 export const itarUserCertificationValidator = z.object({
   certifyUsPerson: z.literal(true, {
     error: "You must certify that you are a U.S. Person"
@@ -168,11 +214,18 @@ export const itarUserCertificationValidator = z.object({
     .min(1, { message: "Full legal name is required" })
 });
 
+/** A console PIN the admin may choose; left empty, Carbon generates one. */
+const chosenConsolePin = zfd.text(consolePinSchema.optional());
+
 export const createOperatorValidator = z.object({
   firstName: z.string().min(1, { message: "First name is required" }),
   lastName: z.string().min(1, { message: "Last name is required" }),
-  locationId: z.string().min(1, { message: "Location is required" })
+  locationId: z.string().min(1, { message: "Location is required" }),
+  pin: chosenConsolePin
 });
+
+/** The Reset PIN / Set Console PIN form: a chosen PIN, or none to generate one. */
+export const consolePinValidator = z.object({ pin: chosenConsolePin });
 
 export const convertOperatorValidator = z.object({
   email: z
@@ -183,16 +236,16 @@ export const convertOperatorValidator = z.object({
 });
 
 /** `users.convertConsoleOperator`: it creates a sign-in account and moves the person to an employee type (Accounts). */
-export const convertConsoleOperatorPermission = {
-  "users.operators": "Edit",
-  "users.accounts": "Edit"
-} satisfies PageGate;
+export const convertConsoleOperatorPermission = Permissions.all(
+  Permissions.Users.Operators.Edit,
+  Permissions.Users.Accounts.Edit
+);
 
 /** `users.resetConsoleOperatorPin` on someone who is not a console operator (`isConsoleOperatorOf`). */
-export const nonOperatorPinResetPermission = {
-  "users.accounts": "Edit",
-  "settings.people": "Edit"
-} satisfies PageGate;
+export const nonOperatorPinResetPermission = Permissions.all(
+  Permissions.Users.Accounts.Edit,
+  Permissions.Settings.People.Edit
+);
 
 /** Whether a person is a console operator of the company: PIN-only and of its Console Operator type. */
 export function isConsoleOperatorOf(
@@ -225,12 +278,14 @@ export const deactivateUsersValidator = z.object({
 export const employeeTypeValidator = z.object({
   id: zfd.text(z.string().optional()),
   name: z.string().trim().min(1, { message: "Name is required" }),
+  expectedVersion: zfd.text(accessVersionField),
   grants: grantsField
 });
 
 export const employeeValidator = z.object({
   id: z.string(),
   employeeType: z.string().min(1, { message: "Employee type is required" }),
+  expectedVersion: zfd.text(accessVersionField),
   grants: grantsField
 });
 
@@ -338,8 +393,10 @@ export const notificationPreferenceValidator = z.object({
   enabled: z.enum(["true", "false"])
 });
 
-// The browser's PushSubscription.toJSON(), plus the endpoint it replaces when
-// the service worker re-subscribes after a pushsubscriptionchange.
+/**
+ * The browser's PushSubscription.toJSON(), plus the endpoint it replaces when
+ * the service worker re-subscribes after a pushsubscriptionchange.
+ */
 export const pushSubscriptionValidator = z.object({
   endpoint: z.string().url(),
   keys: z.object({

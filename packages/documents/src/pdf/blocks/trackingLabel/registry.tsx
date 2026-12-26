@@ -3,9 +3,9 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { DocumentBlockType } from "../../../template";
-import { CustomFieldBlock } from "../CustomFieldBlock";
 import {
   LabelBarcodeBlock,
+  LabelCustomFieldBlock,
   LabelEntityIdBlock,
   LabelFieldBlock,
   LabelHeadingBlock,
@@ -61,6 +61,13 @@ export const trackingLabelBlockRegistry: Record<
   actionTasks: () => null,
   reviewers: () => null,
   approval: () => null,
+  recordIdentification: () => null,
+  recordMaterials: () => null,
+  recordSteps: () => null,
+  recordScrap: () => null,
+  recordOutput: () => null,
+  recordPurchases: () => null,
+  recordSignOff: () => null,
   // Single-line fields are supported (and mirrored in ZPL). Rich text /
   // key-value lists / spacers / shared sections are not.
   field: ({ block, data }) =>
@@ -69,10 +76,7 @@ export const trackingLabelBlockRegistry: Record<
     ) : null,
   customField: ({ block, data }) =>
     block.type === "customField" ? (
-      <CustomFieldBlock
-        block={block}
-        customFields={(data.item.customFields ?? {}) as Record<string, unknown>}
-      />
+      <LabelCustomFieldBlock block={block} data={data} />
     ) : null,
   richText: () => null,
   keyValue: () => null,

@@ -3,18 +3,20 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { Combobox, cn, DatePicker, HStack, VStack } from "@carbon/react";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { parseDate } from "@internationalized/date";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
-import { useMemo } from "react";
+import { type ReactNode, useMemo } from "react";
 import type { LoaderFunctionArgs } from "react-router";
 import { Link, useLoaderData } from "react-router";
 import { Table } from "~/components";
+import Money from "~/components/Money";
 import {
-  useCurrencyFormatter,
+  useBaseCurrency,
   usePercentFormatter,
   useQuantityFormatter,
   useUrlParams
@@ -43,9 +45,10 @@ function parseDateParam(raw: string | null): string | null {
 }
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, api } = await authorize(request, {
-    "accounting.reporting": "View"
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    Permissions.Accounting.Reporting.View
+  );
 
   const url = new URL(request.url);
   // Default: quarter to date in the company's calendar. Stopping at today
@@ -96,7 +99,7 @@ export default function RentalUtilizationRoute() {
     useLoaderData<typeof loader>();
   const { t } = useLingui();
   const [, setParams] = useUrlParams();
-  const currencyFormatter = useCurrencyFormatter();
+  const baseCurrency = useBaseCurrency();
   const percentFormatter = usePercentFormatter();
   const quantityFormatter = useQuantityFormatter();
 
@@ -144,7 +147,7 @@ export default function RentalUtilizationRoute() {
     const percent = (value: number | null) =>
       value === null ? "" : percentFormatter.format(value);
     const numberCell =
-      (render: (row: UtilizationDisplayRow) => string) =>
+      (render: (row: UtilizationDisplayRow) => ReactNode) =>
       ({ row }: { row: { original: UtilizationDisplayRow } }) => (
         <span
           className={cn(
@@ -164,7 +167,7 @@ export default function RentalUtilizationRoute() {
           row.original.assetId ? (
             <Link
               to={path.to.fixedAsset(row.original.assetId)}
-              className="hover:underline"
+              className="inline-block max-w-full truncate align-bottom hover:underline"
             >
               {row.original.asset}
             </Link>
@@ -202,9 +205,9 @@ export default function RentalUtilizationRoute() {
       {
         accessorKey: "recognizedIncome",
         header: t`Recognized Income`,
-        cell: numberCell((row) =>
-          currencyFormatter.format(row.recognizedIncome)
-        ),
+        cell: numberCell((row) => (
+          <Money value={row.recognizedIncome} currency={baseCurrency} />
+        )),
         meta: {
           exportValue: (row: UtilizationDisplayRow) => row.recognizedIncome
         }
@@ -219,7 +222,7 @@ export default function RentalUtilizationRoute() {
         }
       }
     ];
-  }, [t, currencyFormatter, percentFormatter, quantityFormatter]);
+  }, [t, baseCurrency, percentFormatter, quantityFormatter]);
 
   const filters = (
     <HStack>
@@ -241,16 +244,19 @@ export default function RentalUtilizationRoute() {
         value={parseDate(to)}
         onChange={(value) => setParams({ to: value?.toString() ?? to })}
       />
-      <Combobox
-        size="sm"
-        className="w-48"
-        aria-label={t`Fixed asset class`}
-        options={classes}
-        value={fixedAssetClassId ?? undefined}
-        placeholder={t`All classes`}
-        isClearable
-        onChange={(value) => setParams({ fixedAssetClassId: value || null })}
-      />
+      {/* A fixed box: the trigger alone does not hold its width in this row. */}
+      <div className="w-48 shrink-0">
+        <Combobox
+          size="sm"
+          className="w-full"
+          aria-label={t`Fixed asset class`}
+          options={classes}
+          value={fixedAssetClassId ?? undefined}
+          placeholder={t`All classes`}
+          isClearable
+          onChange={(value) => setParams({ fixedAssetClassId: value || null })}
+        />
+      </div>
     </HStack>
   );
 

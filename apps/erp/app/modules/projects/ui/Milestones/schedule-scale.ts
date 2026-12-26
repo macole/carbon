@@ -2,13 +2,13 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { RoundingMode, round } from "@carbon/utils";
+import { RoundingMode, round } from "@carbon/database/precision";
 import {
   type CalendarDate,
   parseDate,
   startOfWeek
 } from "@internationalized/date";
-import { dayIndex } from "../Elements/timeline-geometry";
+import { dayIndex } from "~/modules/projects/ui/Elements/timeline-geometry";
 
 /** The Schedule's zoom: the bottom header row shows weeks, months or quarters. */
 export const scheduleScales = ["week", "month", "quarter"] as const;

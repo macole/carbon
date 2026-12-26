@@ -6,6 +6,7 @@ import { createClient } from "@supabase/supabase-js";
 import { $ } from "execa";
 
 import { client } from "./client";
+import { queuePermissionCacheFlush } from "./inngest";
 import type { LedgerDatabase, SupavisorConfig } from "./one-off-scripts";
 import {
   oneOffScriptEnv,
@@ -148,7 +149,7 @@ async function runPendingScripts(
     try {
       // reject: false, so a deferral (ONE_OFF_SCRIPT_DEFERRED) is read
       // rather than thrown.
-      const result = await $$({ reject: false })`tsx ${script.path}`;
+      const result = await $$({ reject: false })`oxnode ${script.path}`;
       const outcome = oneOffScriptOutcome(result.exitCode);
       if (outcome === "deferred") {
         console.warn(
@@ -317,7 +318,7 @@ async function migrate(): Promise<void> {
       if (!workspace.seeded) {
         try {
           console.log(`✅ 🌱 Seeding ${workspace.id}`);
-          await $$`tsx ../../packages/database/src/seed.ts`;
+          await $$`oxnode ../../packages/database/src/seed.ts`;
           const { error } = await client
             .from("workspaces")
             .update({ seeded: true })
@@ -359,6 +360,11 @@ async function migrate(): Promise<void> {
       if (!(await runPendingScripts(workspace, scripts$))) {
         hasErrors = true;
       }
+
+      // Last, after the seed and one-off scripts, which can change claims too.
+      // The ERP this reaches may predate the flush job: the new ERP then sends
+      // its own after its Inngest sync (on Vercel, post-deploy sends it).
+      await queuePermissionCacheFlush(workspace);
     } catch (error) {
       console.error(`🔴 🍳 Failed to migrate ${workspace.id}`, error);
       hasErrors = true;

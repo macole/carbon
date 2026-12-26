@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { IconButton, type JSONContent, useDebounce } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
 import type { DragControls } from "motion/react";
@@ -20,17 +21,19 @@ import { JiraIssueDialog } from "~/components/ActionTasks/Jira/IssueDialog";
 import { LinearIssueDialog } from "~/components/ActionTasks/Linear/IssueDialog";
 import { useImageUpload, usePermissions, useRouteData, useUser } from "~/hooks";
 import { useIntegrations } from "~/hooks/useIntegrations";
+import type { ChangeNoticeActionTask } from "~/modules/items/types";
 import type { ListItem } from "~/types";
 import { path } from "~/utils/path";
-import type { ChangeNoticeActionTask } from "../../types";
 
-// Change-order actions — a thin wrapper over the shared ActionTaskList (same
-// component the Quality issue uses). Adding picks from the change notice's
-// configured required-action templates via the "Add Actions" modal and writes
-// back through the reconcile route (`$id.action`), which instantiates the union
-// of the current tasks and the newly-picked templates. Each row is an ActionItem
-// (notes, status, assignee) with an inline delete. All actions live here on the
-// top-level detail route.
+/**
+ * Change-order actions — a thin wrapper over the shared ActionTaskList (same
+ * component the Quality issue uses). Adding picks from the change notice's
+ * configured required-action templates via the "Add Actions" modal and writes
+ * back through the reconcile route (`$id.action`), which instantiates the union
+ * of the current tasks and the newly-picked templates. Each row is an ActionItem
+ * (notes, status, assignee) with an inline delete. All actions live here on the
+ * top-level detail route.
+ */
 export default function ChangeNoticeActions({
   changeOrderId,
   actions,
@@ -109,7 +112,7 @@ function ActionItem({
   const [content, setContent] = useState((action.notes ?? {}) as JSONContent);
   const status = (action.status ?? "Pending") as ActionTaskStatus;
   const canEdit =
-    permissions.has({ "parts.changeNotices": "Edit" }) && !isDisabled;
+    permissions.has(Permissions.Parts.ChangeNotices.Edit) && !isDisabled;
 
   const onUploadImage = useImageUpload("parts");
 
@@ -166,6 +169,7 @@ function ActionItem({
       dragControls={dragControls}
       statusBadge={
         <ActionTaskStatusButton
+          taskName={action.name ?? ""}
           status={status}
           onChange={onStatusChange}
           isDisabled={isDisabled}

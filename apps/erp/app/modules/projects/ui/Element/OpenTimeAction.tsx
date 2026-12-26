@@ -2,9 +2,10 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { useAction } from "@carbon/query";
 import { Button, Tooltip, TooltipContent, TooltipTrigger } from "@carbon/react";
-import { weekStartOf } from "@carbon/utils";
+import { weekStartOf } from "@carbon/utils/timekeeping";
 import { parseDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Link, useLocation } from "react-router";
@@ -44,7 +45,7 @@ export function OpenTimeAction({ entry }: { entry: OpenTimeEntry }) {
 
   if (
     entry.status === "Submitted" &&
-    permissions.has({ "projects.approvals": "Edit" })
+    permissions.has(Permissions.Projects.Approvals.Edit)
   ) {
     return (
       <Button

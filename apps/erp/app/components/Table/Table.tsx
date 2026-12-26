@@ -28,7 +28,7 @@ import {
   useViewport,
   VStack
 } from "@carbon/react";
-import { clamp } from "@carbon/utils";
+import { clamp } from "@carbon/utils/math";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { useNumberFormatter } from "@react-aria/i18n";
 import type {
@@ -63,9 +63,10 @@ import type {
   EditableTableCellComponent,
   Position
 } from "~/components/Editable";
-import { useUrlParams } from "~/hooks";
+import Money from "~/components/Money";
+import { useCurrencyFormatter, useUrlParams } from "~/hooks";
 import { useSavedViews } from "~/hooks/useSavedViews";
-import type { fieldMappings } from "~/modules/shared/imports.models";
+import type { fieldMappings } from "~/modules/shared/shared.models";
 import { path } from "~/utils/path";
 import { Row, TableHeader, useSort } from "./components";
 import { CompactList } from "./components/Compact";
@@ -176,6 +177,13 @@ interface TableProps<T extends object> {
   forceEditMode?: boolean;
   withPagination?: boolean;
   withSavedView?: boolean;
+  // The page keeps its own saved views (a report's private and company
+  // views), in place of the Table's: the columns of the one that is open, and
+  // the menu, which gets the columns on screen to save.
+  pageViews?: {
+    current: (TableColumnsState & { id: string; name: string }) | null;
+    renderMenu: (columns: TableColumnsState) => ReactNode;
+  };
   withSearch?: boolean;
   withSelectableRows?: boolean;
   // Forwarded to TableHeader — hide the app-sidebar toggle when this Table is
@@ -293,9 +301,12 @@ function aggregateForCol<TData extends RowData>(
   aggregateFn: AggregateFunction = "sum"
 ): number {
   const rows = table.getFilteredRowModel().rows;
+  const totalValue = table.getColumn(columnId)?.columnDef.meta?.totalValue;
 
   const values = rows
-    .map((r) => numeric(r.getValue(columnId)))
+    .map((r) =>
+      numeric(totalValue ? totalValue(r.original) : r.getValue(columnId))
+    )
     .filter((v): v is number => v !== null);
 
   if (!values.length) return 0;
@@ -331,6 +342,7 @@ interface AggregateSelectorProps {
   formatter?: (
     val: number | bigint | `${number}` | "Infinity" | "-Infinity" | "+Infinity"
   ) => string;
+  currency?: string;
 }
 
 const AggregateSelector = ({
@@ -338,18 +350,24 @@ const AggregateSelector = ({
   columnLabel,
   aggregateFunction,
   onAggregateFunctionChange,
-  formatter
+  formatter,
+  currency
 }: AggregateSelectorProps) => {
   const { t } = useLingui();
   const numberFormatter = useNumberFormatter();
+  const currencyFormatter = useCurrencyFormatter({ currency });
   const currentFunction = aggregateFunctions.find(
     (fn) => fn.value === aggregateFunction
   );
 
-  const formattedValue =
-    aggregateFunction === "count" || !formatter
-      ? numberFormatter.format(value)
-      : formatter(value);
+  const isAmount = aggregateFunction !== "count";
+  const formattedValue = !isAmount
+    ? numberFormatter.format(value)
+    : currency
+      ? currencyFormatter.format(value)
+      : formatter
+        ? formatter(value)
+        : numberFormatter.format(value);
 
   const functionLabel = currentFunction?.label ?? "";
   // The trigger shows only an icon and a number: name the total by its
@@ -369,7 +387,13 @@ const AggregateSelector = ({
           <span aria-hidden="true" className="text-muted-foreground">
             {currentFunction?.icon}
           </span>
-          <span className="font-medium">{formattedValue}</span>
+          <span className="font-medium">
+            {currency && isAmount ? (
+              <Money value={value} currency={currency} />
+            ) : (
+              formattedValue
+            )}
+          </span>
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">
@@ -411,6 +435,7 @@ const Table = <T extends object>({
   forceEditMode = false,
   withPagination = true,
   withSavedView = false,
+  pageViews,
   withSearch = true,
   withSelectableRows = false,
   withSidebarTrigger = true,
@@ -475,7 +500,9 @@ const Table = <T extends object>({
     return () => observer.disconnect();
   }, [measureContainer]);
 
-  const { currentView, view } = useSavedViews();
+  const shellViews = useSavedViews();
+  const currentView = pageViews ? pageViews.current : shellViews.currentView;
+  const view = pageViews ? (pageViews.current?.id ?? null) : shellViews.view;
 
   /* Expandable Rows (keyed by row id): the rows the user toggled, over
      `expandRowsFor` */
@@ -1608,6 +1635,12 @@ const Table = <T extends object>({
       })
     : undefined;
 
+  const viewMenu = pageViews?.renderMenu({
+    columnOrder,
+    columnPinning,
+    columnVisibility
+  });
+
   if (isPhoneList) {
     return (
       <CompactList
@@ -1627,7 +1660,16 @@ const Table = <T extends object>({
         isTruncated={isTruncated && !isInfinite}
         rowLimitNote={rowLimitNote}
         withSelectableRows={withSelectableRows}
-        headerActions={headerActions}
+        headerActions={
+          viewMenu ? (
+            <>
+              {headerActions}
+              {viewMenu}
+            </>
+          ) : (
+            headerActions
+          )
+        }
         primaryAction={primaryAction}
         mobileMenuItems={mobileMenuItems}
         emptyState={emptyState}
@@ -1659,7 +1701,8 @@ const Table = <T extends object>({
                 ? column.columnDef.header
                 : (column.columnDef.meta?.filterHeader ?? column.id),
             value: aggregateForCol(table, column.id, "sum"),
-            formatter: column.columnDef.meta?.formatter
+            formatter: column.columnDef.meta?.formatter,
+            currency: column.columnDef.meta?.totalCurrency
           }))}
       />
     );
@@ -1740,6 +1783,7 @@ const Table = <T extends object>({
             <>
               {headerPrimaryAction}
               {headerActions}
+              {viewMenu}
             </>
           }
           csvExport={csvExport}
@@ -1787,6 +1831,7 @@ const Table = <T extends object>({
           forceEditMode={forceEditMode}
           withPagination={withPagination}
           withSavedView={withSavedView}
+          viewMenu={viewMenu}
           withSearch={withSearch}
           withSelectableRows={withSelectableRows}
           withSidebarTrigger={withSidebarTrigger}
@@ -2202,6 +2247,9 @@ const Table = <T extends object>({
                                   }}
                                   formatter={
                                     footer.column.columnDef.meta?.formatter
+                                  }
+                                  currency={
+                                    footer.column.columnDef.meta?.totalCurrency
                                   }
                                 />
                               ) : footer.column.columnDef.footer ? (

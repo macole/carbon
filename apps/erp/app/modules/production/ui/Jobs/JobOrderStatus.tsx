@@ -15,15 +15,17 @@ import {
 import { AlmostDoneIcon } from "~/assets/icons/AlmostDoneIcon";
 import { InProgressStatusIcon } from "~/assets/icons/InProgressStatusIcon";
 import { TodoStatusIcon } from "~/assets/icons/TodoStatusIcon";
-import { useItems } from "~/stores";
 import {
   getJobOrderStatusCategory,
   shortfallAction
-} from "../../production.models";
-import type { ItemOrderStatus } from "../../types";
+} from "~/modules/production/production.models";
+import type { ItemOrderStatus } from "~/modules/production/types";
+import { useItems } from "~/stores";
 
-// Presentation only — precedence lives in getJobOrderStatusCategory (shared with
-// the status filter); this maps the resolved category to an icon + label.
+/**
+ * Presentation only — precedence lives in getJobOrderStatusCategory (shared with
+ * the status filter); this maps the resolved category to an icon + label.
+ */
 export function JobOrderStatusBadge({
   status,
   itemId,

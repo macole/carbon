@@ -2,8 +2,9 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import type { Database } from "@carbon/database";
 import { anyOf, ITEM_PAGES } from "@carbon/database/access";
-import { ValidatedForm } from "@carbon/form";
+import { useControlField, ValidatedForm } from "@carbon/form";
 import {
   Button,
   Card,
@@ -13,7 +14,8 @@ import {
   CardTitle,
   useDisclosure
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import {
@@ -26,9 +28,12 @@ import {
 } from "~/components/Form";
 import { Confirm } from "~/components/Modals";
 import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
+import {
+  itemCostingMethods,
+  itemCostValidator
+} from "~/modules/items/items.models";
 import { useItems } from "~/stores/items";
 import { path } from "~/utils/path";
-import { itemCostingMethods, itemCostValidator } from "../../items.models";
 
 type ItemCostingFormProps = {
   initialValues: z.infer<typeof itemCostValidator>;
@@ -51,6 +56,7 @@ const ItemCostingForm = ({ initialValues }: ItemCostingFormProps) => {
     <Card>
       <ValidatedForm
         method="post"
+        data-testid={getTestId("form", "part.costing")}
         validator={itemCostValidator}
         defaultValues={initialValues}
         key={`${initialValues.itemId}-${initialValues.unitCost}`}
@@ -84,19 +90,13 @@ const ItemCostingForm = ({ initialValues }: ItemCostingFormProps) => {
                 }))}
             />
 
-            <Number
-              name="unitCost"
-              label={t`Unit Cost`}
+            <UnitCostField
+              replenishmentSystem={replenishmentSystem}
               formatOptions={INPUT_FORMAT.rate(baseCurrency, currencyDecimals)}
-              helperText={
-                replenishmentSystem === "Make"
-                  ? undefined
-                  : t`Weighted average cost over last year calculated when the invoice is posted`
-              }
             />
 
             {/* <Boolean name="costIsAdjusted" label={t`Cost Is Adjusted`} /> */}
-            <CustomFormFields table="partCost" />
+            <CustomFormFields table="itemCost" />
           </div>
         </CardContent>
         <CardFooter>
@@ -122,5 +122,38 @@ const ItemCostingForm = ({ initialValues }: ItemCostingFormProps) => {
     </Card>
   );
 };
+
+function UnitCostField({
+  replenishmentSystem,
+  formatOptions
+}: {
+  replenishmentSystem: Database["public"]["Enums"]["itemReplenishmentSystem"];
+  formatOptions: ReturnType<typeof INPUT_FORMAT.rate>;
+}) {
+  const { t } = useLingui();
+  const [costingMethod] =
+    useControlField<Database["public"]["Enums"]["itemCostingMethod"]>(
+      "costingMethod"
+    );
+
+  // Postings keep an Average item's cost as a moving average. For the other
+  // methods, a bought item's cost is rewritten from a year of purchase
+  // history (updatePurchasedPrices), which skips Average items.
+  const helperText =
+    costingMethod === "Average"
+      ? t`Moving average of stock on hand. Receipts, purchase invoices and job completions update it.`
+      : replenishmentSystem === "Make"
+        ? undefined
+        : t`Weighted average purchase cost over the last year. Purchasing settings decide when it updates.`;
+
+  return (
+    <Number
+      name="unitCost"
+      label={t`Unit Cost`}
+      formatOptions={formatOptions}
+      helperText={helperText}
+    />
+  );
+}
 
 export default ItemCostingForm;

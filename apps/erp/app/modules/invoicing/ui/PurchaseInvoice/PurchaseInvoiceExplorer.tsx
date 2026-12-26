@@ -2,6 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import {
   Alert,
   AlertDescription,
@@ -20,7 +22,7 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { distinctItemText, getItemReadableId, round } from "@carbon/utils";
+import { distinctItemText, getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import {
@@ -45,6 +47,10 @@ import {
   useUser
 } from "~/hooks";
 import type { LineTaxDecision } from "~/modules/accounting/accounting.utils";
+import type {
+  PurchaseInvoice,
+  PurchaseInvoiceLine
+} from "~/modules/invoicing/types";
 import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
 import type { Supplier } from "~/modules/purchasing/types";
 import { itemType } from "~/modules/shared/shared.models";
@@ -52,7 +58,6 @@ import type { ItemType } from "~/modules/shared/types";
 import { EXPLORER_SHORTCUTS } from "~/shortcuts";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
-import type { PurchaseInvoice, PurchaseInvoiceLine } from "../../types";
 import DeletePurchaseInvoiceLine from "./DeletePurchaseInvoiceLine";
 import MapExtractedInvoiceLinesModal from "./MapExtractedInvoiceLinesModal";
 import PurchaseInvoiceLineForm from "./PurchaseInvoiceLineForm";
@@ -108,7 +113,7 @@ export default function PurchaseInvoiceExplorer() {
   );
   const canReorder =
     !isDisabled &&
-    permissions.has({ "invoicing.purchaseInvoices": "Edit" }) &&
+    permissions.has(Permissions.Invoicing.PurchaseInvoices.Edit) &&
     lines.length > 1;
 
   const editMode = useLineOrderEditMode<PurchaseInvoiceLine>({
@@ -123,7 +128,7 @@ export default function PurchaseInvoiceExplorer() {
           className="flex-1 overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent"
           spacing={0}
         >
-          {unmappedLines.length > 0 && !editMode.isEditing && (
+          {unmappedLines.length > 0 && !isDisabled && !editMode.isEditing && (
             <div className="p-2 border-b">
               <Alert variant="warning">
                 <AlertTitle>
@@ -176,7 +181,7 @@ export default function PurchaseInvoiceExplorer() {
             )
           ) : (
             <Empty>
-              {permissions.has({ "invoicing.purchaseInvoices": "Edit" }) && (
+              {permissions.has(Permissions.Invoicing.PurchaseInvoices.Edit) && (
                 <Button
                   isDisabled={isDisabled}
                   leftIcon={<LuCirclePlus />}
@@ -204,7 +209,7 @@ export default function PurchaseInvoiceExplorer() {
                 shortcut={EXPLORER_SHORTCUTS.addLine}
                 isDisabled={
                   isDisabled ||
-                  !permissions.has({ "invoicing.purchaseInvoices": "Edit" })
+                  !permissions.has(Permissions.Invoicing.PurchaseInvoices.Edit)
                 }
                 leftIcon={<LuCirclePlus />}
                 variant="secondary"
@@ -276,7 +281,7 @@ function PurchaseInvoiceLineBody({
     <ReorderableRow dragHandle={dragHandle} isOverlay={isOverlay}>
       <HStack spacing={2} className="flex-grow min-w-0 p-2 pr-10">
         <ItemThumbnail thumbnailPath={line.thumbnailPath} type="Part" />
-        <VStack spacing={0} className="min-w-0">
+        <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
           <span className="font-semibold line-clamp-1">
             {line.invoiceLineType === "G/L Account"
               ? line.description || "Indirect Expense"
@@ -351,7 +356,7 @@ function PurchaseInvoiceLineItem({
         >
           <HStack spacing={2} className="flex-grow min-w-0 pr-10">
             <ItemThumbnail thumbnailPath={line.thumbnailPath} type="Part" />
-            <VStack spacing={0} className="min-w-0">
+            <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
               <span className="font-semibold line-clamp-1">{lineName}</span>
               {subtitle && (
                 <span className="text-muted-foreground text-xs truncate line-clamp-1">
@@ -378,7 +383,7 @@ function PurchaseInvoiceLineItem({
                 destructive
                 disabled={
                   isDisabled ||
-                  !permissions.has({ "invoicing.purchaseInvoices": "Edit" })
+                  !permissions.has(Permissions.Invoicing.PurchaseInvoices.Edit)
                 }
                 onClick={(e) => {
                   e.stopPropagation();

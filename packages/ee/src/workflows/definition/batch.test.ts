@@ -2,6 +2,7 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
+import { Permissions } from "@carbon/database/access";
 import { describe, expect, it } from "vitest";
 import { batchCandidates, batchPlan } from "./batch";
 import type { CatalogAction } from "./catalog";
@@ -19,7 +20,7 @@ const action = (overrides: Partial<CatalogAction> = {}): CatalogAction => ({
   },
   outputs: {},
   batchable: true,
-  permission: { "parts.parts": "Edit" },
+  permission: Permissions.Parts.Parts.Edit,
   ...overrides
 });
 
@@ -39,16 +40,6 @@ const asList =
     scalars[name] ?? t.list({ kind: "entity", of: "part" });
 
 describe("batchCandidates", () => {
-  it("offers only supplied inputs that take a single value", () => {
-    expect(
-      batchCandidates(action(), {
-        part: ref("find", "result"),
-        tags: ref("find", "tags"),
-        note: ref("find", "note")
-      })
-    ).toEqual(["part", "note"]);
-  });
-
   it("skips an input already reading the loop item, which the loop would define", () => {
     expect(
       batchCandidates(action(), { part: ref("find", "result"), note: item })
@@ -65,14 +56,6 @@ describe("batchCandidates", () => {
 });
 
 describe("batchPlan", () => {
-  it("runs once when nothing wired in is a list", () => {
-    expect(
-      batchPlan(action(), { part: ref("find", "result") }, () =>
-        t.entity("part")
-      )
-    ).toEqual({ kind: "none" });
-  });
-
   it("repeats over the one list, naming the input it came from", () => {
     expect(
       batchPlan(

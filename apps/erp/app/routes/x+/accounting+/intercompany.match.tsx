@@ -5,16 +5,18 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { runIntercompanyMatching } from "~/modules/accounting/accounting.service";
 import { getParams, path } from "~/utils/path";
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyGroupId } = await authorize(request, {
-    "accounting.intercompany": "Create"
-  });
+  const { client, companyGroupId } = await authorize(
+    request,
+    Permissions.Accounting.Intercompany.Create
+  );
 
   const result = await runIntercompanyMatching(client, companyGroupId);
 

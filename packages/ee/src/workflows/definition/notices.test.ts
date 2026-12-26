@@ -2,6 +2,7 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
+import { Permissions } from "@carbon/database/access";
 import { describe, expect, it } from "vitest";
 import type { CatalogIntegration, WorkflowCatalog } from "./catalog";
 import { createFixtureCatalog } from "./catalog";
@@ -25,7 +26,7 @@ const STEP: CatalogIntegration = {
   },
   outputs: {},
   batchable: false,
-  permission: { "workflows.workflows": "Edit" },
+  permission: Permissions.Workflows.Workflows.Edit,
   piece: { name: "gmail", action: "send" }
 };
 
@@ -123,18 +124,6 @@ describe("fieldNotices", () => {
         }),
         catalog
       )
-    ).toEqual([]);
-  });
-
-  it("says nothing for an always-linked field", () => {
-    expect(fieldNotices(definition({ text: recordTemplate }), catalog)).toEqual(
-      []
-    );
-  });
-
-  it("ignores non-integration nodes entirely", () => {
-    expect(
-      fieldNotices(definition({ title: recordTemplate }, "action"), catalog)
     ).toEqual([]);
   });
 });

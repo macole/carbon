@@ -3,16 +3,19 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 // Pure logic for the job Complete dialog. No JSX or lingui, so it can be unit
-// tested directly (apps/erp/test/job-complete-logic.test.ts).
+// tested directly (apps/erp/app/modules/production/ui/Jobs/job-complete-logic.test.ts).
 //
 // The completed quantity is CUMULATIVE: complete_job_to_inventory receives the
 // difference between it and what the job has already received. Everything here
 // works on the units the job has not received yet, so the dialog and the
 // database always agree on which units a completion takes.
 
-import type { JobReceiptTracking, JobSerialUnit } from "../../types";
+import type {
+  JobReceiptTracking,
+  JobSerialUnit
+} from "~/modules/production/types";
 
-export type { JobSerialUnit } from "../../types";
+export type { JobSerialUnit } from "~/modules/production/types";
 
 /** What a job has received to inventory, from api+/production.job.$jobId.receipts. */
 export type JobReceiptSnapshot = {
@@ -22,7 +25,9 @@ export type JobReceiptSnapshot = {
   quantityReceivedToInventory: number;
   trackedEntityIds: string[];
   holds: Awaited<
-    ReturnType<typeof import("../../production.service").getJobReceiptHolds>
+    ReturnType<
+      typeof import("~/modules/production/production.service").getJobReceiptHolds
+    >
   >;
   /** The job's Consumed units that were booked out of stock (issued or shipped). */
   issuedTrackedEntityIds: string[];

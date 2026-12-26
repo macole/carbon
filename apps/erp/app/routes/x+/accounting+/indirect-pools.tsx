@@ -5,9 +5,10 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { getIndirectPools } from "@carbon/ee/indirect-rates.server";
 import { RecordOutlet, VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
@@ -24,12 +25,15 @@ export const handle: Handle = {
   to: path.to.indirectPools
 };
 
-// The list loads without a plan check: a gated company sees the upgrade
-// overlay. The write routes and the ee authoring functions enforce the plan.
+/**
+ * The list loads without a plan check: a gated company sees the upgrade
+ * overlay. The write routes and the ee authoring functions enforce the plan.
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "accounting.indirectPools": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Accounting.IndirectPools.View
+  );
 
   const pools = await getIndirectPools(client, companyId);
   if (pools.error) {

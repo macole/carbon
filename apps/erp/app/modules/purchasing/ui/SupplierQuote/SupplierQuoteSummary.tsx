@@ -18,28 +18,29 @@ import {
   Tr,
   TruncatedTooltipText,
   useViewport,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
-import { distinctItemText, getItemReadableId } from "@carbon/utils";
+import { distinctItemText, getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { AnimatePresence, motion } from "motion/react";
 import { useMemo, useState } from "react";
 import { LuChevronRight, LuImage } from "react-icons/lu";
 import { Link, useParams } from "react-router";
-import { DateTime, SupplierAvatar } from "~/components";
+import { DateTime } from "~/components";
 import { useAccounts } from "~/components/Form/Account";
 import { useUnitOfMeasure } from "~/components/Form/UnitOfMeasure";
 import { SummaryLineList, SummaryLineRow } from "~/components/SummaryLineRow";
 import { useCurrencyFormatter, useRouteData, useUser } from "~/hooks";
-import { useItems } from "~/stores";
-import { getPrivateUrl, path } from "~/utils/path";
 import type {
   PurchaseOrderLine,
   SupplierQuote,
   SupplierQuoteLine,
   SupplierQuoteLinePrice
-} from "../../types";
+} from "~/modules/purchasing/types";
+import { useItems } from "~/stores";
+import { getPrivateUrl, path } from "~/utils/path";
 
 const LineItems = ({
   currencyCode,
@@ -271,6 +272,7 @@ const LinePricingOptions = ({
   const { id } = useParams();
   if (!id) throw new Error("Could not find quote id");
   const unitOfMeasures = useUnitOfMeasure();
+  const rateFormatter = useCurrencyFormatter({ rate: true });
 
   return (
     <VStack spacing={4} className="w-full">
@@ -328,20 +330,38 @@ const LinePricingOptions = ({
                     </Td>
                     <Td>
                       <VStack spacing={0}>
-                        <span>{formatter.format(option.unitPrice ?? 0)}</span>
+                        <MoneyText
+                          value={option.unitPrice ?? 0}
+                          formatter={rateFormatter}
+                          rate
+                        />
                         {line.conversionFactor !== 1 && (
                           <span className="text-muted-foreground text-xs">
-                            {formatter.format(
-                              (option.unitPrice ?? 0) /
+                            <MoneyText
+                              value={
+                                (option.unitPrice ?? 0) /
                                 (line.conversionFactor ?? 1)
-                            )}
+                              }
+                              formatter={rateFormatter}
+                              rate
+                            />
                           </span>
                         )}
                       </VStack>
                     </Td>
 
-                    <Td>{formatter.format(option.shippingCost ?? 0)}</Td>
-                    <Td>{formatter.format(option.taxAmount ?? 0)}</Td>
+                    <Td>
+                      <MoneyText
+                        value={option.shippingCost ?? 0}
+                        formatter={formatter}
+                      />
+                    </Td>
+                    <Td>
+                      <MoneyText
+                        value={option.taxAmount ?? 0}
+                        formatter={formatter}
+                      />
+                    </Td>
 
                     <Td>
                       {new Intl.NumberFormat(locale, {
@@ -350,12 +370,17 @@ const LinePricingOptions = ({
                       }).format(option.leadTime)}
                     </Td>
 
+                    {/* All three in base: supplierTaxAmount is in the
+                        supplier's currency, taxAmount is its base value. */}
                     <Td className="text-right">
-                      {formatter.format(
-                        (option.unitPrice ?? 0) * option.quantity +
+                      <MoneyText
+                        value={
+                          (option.unitPrice ?? 0) * option.quantity +
                           (option.shippingCost ?? 0) +
-                          (option.supplierTaxAmount ?? 0)
-                      )}
+                          (option.taxAmount ?? 0)
+                        }
+                        formatter={formatter}
+                      />
                     </Td>
                   </Tr>
                 )
@@ -388,7 +413,6 @@ const SupplierQuoteSummary = () => {
             <CardTitle>{routeData?.quote.supplierQuoteId}</CardTitle>
           </div>
           <div className="flex flex-col gap-1 items-end">
-            <SupplierAvatar supplierId={routeData?.quote.supplierId ?? null} />
             {routeData?.quote?.expirationDate && (
               <span className="text-xs text-muted-foreground tracking-tight">
                 Expires{" "}

@@ -4,6 +4,7 @@
 
 import { dataOrThrow } from "@carbon/api/carbon.server";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import type { JSONContent } from "@carbon/react";
 import {
   Badge,
@@ -49,7 +50,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   }
 
   // Require authentication - this is an internal preview
-  const { api } = await authorize(request, { "purchasing.rfqs": "View" });
+  const { api } = await authorize(request, Permissions.Purchasing.Rfqs.View);
 
   const [rfqResult, linesResult, company] = await Promise.all([
     api.purchasing.getPurchasingRFQ({ id }),
@@ -69,7 +70,6 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     Record<string, string | null>
   >((acc, line) => {
     if (line.thumbnailPath) {
-      // @ts-expect-error TS2538 - TODO: fix type
       acc[line.id] = line.thumbnailPath;
     }
     return acc;
@@ -158,7 +158,6 @@ const LineItems = ({
   thumbnails: Record<string, string | null>;
 }) => {
   const { t } = useLingui();
-  // @ts-expect-error TS2345 - TODO: fix type
   const [openItems, setOpenItems] = useState<string[]>(() =>
     lines.map((line) => line.id).filter(Boolean)
   );

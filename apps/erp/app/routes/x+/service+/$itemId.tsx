@@ -6,6 +6,7 @@ import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import {
   HStack,
   Input,
@@ -19,7 +20,7 @@ import {
   TabsTrigger,
   useRouteData
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Suspense, useState } from "react";
@@ -30,7 +31,7 @@ import { ResizablePanels } from "~/components/Layout";
 import { flattenTree } from "~/components/TreeView";
 import { usePersistentPageTab } from "~/hooks/usePersistentPageTab";
 import {
-  getItemTaxable,
+  getItemFlags,
   getMakeMethodByIdOnce,
   getMakeMethodsOnce,
   streamItemSupersession
@@ -55,14 +56,14 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
 export async function loader({ request, params }: LoaderFunctionArgs) {
   const { client, companyId, api } = await authorize(
     request,
-    { "parts.services": "View" },
+    Permissions.Parts.Services.View,
     { bypassRls: true }
   );
 
   const { itemId } = params;
   if (!itemId) throw new Error("Could not find itemId");
 
-  const taxable = getItemTaxable(client, itemId, companyId);
+  const taxable = getItemFlags(client, itemId, companyId);
 
   const { supersession, supersededBy } = streamItemSupersession(
     client,

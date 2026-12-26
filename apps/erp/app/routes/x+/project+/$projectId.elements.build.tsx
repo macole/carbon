@@ -4,9 +4,10 @@
 
 import { assertIsPost } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
-import { getErrorMessage } from "@carbon/utils";
+import { getErrorMessage } from "@carbon/utils/errors";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { buildFromPartValidator } from "~/modules/projects/projects.models";
 import {
@@ -38,9 +39,10 @@ export async function loader({
   request,
   params
 }: LoaderFunctionArgs): Promise<BuildFromPartPreview> {
-  const { client, companyId } = await authorize(request, {
-    "projects.projects": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Projects.Projects.View
+  );
   const { projectId } = params;
   if (!projectId) throw new Error("Could not find projectId");
 

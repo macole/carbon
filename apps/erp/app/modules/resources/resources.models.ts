@@ -3,23 +3,33 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { Constants } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
+import { maintenanceDispatchStatus } from "@carbon/database/lifecycle";
 import { isUnsafeStoragePath } from "@carbon/files";
 import {
   type BatchRules,
-  isValidTimeZone,
   resolveBatchRules
-} from "@carbon/utils";
+} from "@carbon/utils/batch-compatibility";
+import { dateYearRangeMessage, isDateInYearRange } from "@carbon/utils/date";
+import { isValidTimeZone } from "@carbon/utils/geo";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
-import { operationTypes, standardFactorType } from "../shared/shared.models";
+import {
+  operationTypes,
+  standardFactorType
+} from "~/modules/shared/shared.models";
 
-// Batch compatibility rule levels — mirrors BatchRuleLevel in @carbon/utils.
-// A tuple literal is needed for z.enum; kept in sync with BATCH_RULE_DIMENSIONS.
+/**
+ * Batch compatibility rule levels — mirrors BatchRuleLevel in @carbon/utils.
+ * A tuple literal is needed for z.enum; kept in sync with BATCH_RULE_DIMENSIONS.
+ */
 export const batchRuleLevels = ["must", "guide", "ignore"] as const;
 
-// Seed the six process-form batch-rule fields from a stored (sparse/null)
-// `batchRules` value, filling defaults. Used by the process create/edit forms so
-// an untouched process shows Guide/Ignore defaults and a saved one round-trips.
+/**
+ * Seed the six process-form batch-rule fields from a stored (sparse/null)
+ * `batchRules` value, filling defaults. Used by the process create/edit forms so
+ * an untouched process shows Guide/Ignore defaults and a saved one round-trips.
+ */
 export function batchRuleInitialValues(raw: BatchRules | null | undefined) {
   const r = resolveBatchRules(raw);
   return {
@@ -43,16 +53,20 @@ export const abilityCurveValidator = z.object({
   )
 });
 
-// An ability is a process's qualification: it is created ONLY by picking a
-// process, and it carries no free-form name — the name derives from the linked
-// process (renaming the process renames the ability).
+/**
+ * An ability is a process's qualification: it is created ONLY by picking a
+ * process, and it carries no free-form name — the name derives from the linked
+ * process (renaming the process renames the ability).
+ */
 export const abilityValidator = z.object({
   processId: z.string().min(1, { message: "Process is required" }),
   recertifyEveryDays: zfd.numeric(z.number().int().min(1).optional())
 });
 
-// The edit form only adjusts the recertification cadence; the process (and
-// therefore the name) is fixed for the life of the ability.
+/**
+ * The edit form only adjusts the recertification cadence; the process (and
+ * therefore the name) is fixed for the life of the ability.
+ */
 export const abilityRecertifyValidator = z.object({
   recertifyEveryDays: zfd.numeric(z.number().int().min(1).optional())
 });
@@ -157,41 +171,49 @@ export const maintenanceDispatchPriority = [
   "Critical"
 ] as const;
 
-// Each KPI names the pages it reads, so the dashboard shows only what the person may see.
+/**
+ * Each KPI names the pages it reads, so the dashboard shows only what the person may see.
+ */
 export const MaintenanceKPIs = [
   {
     key: "mttr",
     label: "Mean Time To Repair",
-    gate: { "resources.dispatches": "View" },
+    gate: Permissions.Resources.Dispatches.View,
     lowerIsBetter: true
   },
   {
     key: "mtbf",
     label: "Mean Time Between Failures",
-    gate: { "resources.dispatches": "View", "production.jobs": "View" },
+    gate: Permissions.all(
+      Permissions.Resources.Dispatches.View,
+      Permissions.Production.Jobs.View
+    ),
     lowerIsBetter: false
   },
   {
     key: "sparePartCost",
     label: "Spare Part Cost",
-    gate: { "resources.dispatches": "View" },
+    gate: Permissions.Resources.Dispatches.View,
     lowerIsBetter: true
   },
   {
     key: "worstPerformingMachines",
     label: "Worst Performing Machines",
-    gate: { "resources.dispatches": "View", "resources.workCenters": "View" },
+    gate: Permissions.all(
+      Permissions.Resources.Dispatches.View,
+      Permissions.Resources.WorkCenters.View
+    ),
     lowerIsBetter: true
   },
   {
     key: "sparePartConsumption",
     label: "Spare Part Consumption",
-    gate: { "resources.dispatches": "View" },
+    gate: Permissions.Resources.Dispatches.View,
     lowerIsBetter: true
   }
 ] as const;
 
-export const maintenanceDispatchStatus = [
+export const maintenanceDispatchStatuses = [
   "Open",
   "Assigned",
   "In Progress",
@@ -199,22 +221,18 @@ export const maintenanceDispatchStatus = [
   "Cancelled"
 ] as const;
 
-export const MAINTENANCE_DISPATCH_LOCKED_STATUSES = [
-  "Completed",
-  "Cancelled"
-] as const;
+export const MAINTENANCE_DISPATCH_LOCKED_STATUSES =
+  maintenanceDispatchStatus.sets.locked;
 
 export function isMaintenanceDispatchLocked(
   status: string | null | undefined
 ): boolean {
-  return MAINTENANCE_DISPATCH_LOCKED_STATUSES.includes(
-    status as (typeof MAINTENANCE_DISPATCH_LOCKED_STATUSES)[number]
-  );
+  return maintenanceDispatchStatus.is("locked", status);
 }
 
 export const maintenanceDispatchValidator = z.object({
   id: zfd.text(z.string().optional()),
-  status: z.enum(maintenanceDispatchStatus),
+  status: z.enum(maintenanceDispatchStatuses),
   priority: z.enum(maintenanceDispatchPriority),
   severity: z
     .enum([
@@ -293,7 +311,12 @@ export const maintenanceScheduleValidator = z
     priority: z.enum(maintenanceDispatchPriority),
     estimatedDuration: zfd.numeric(z.number().optional()),
     takesWorkCenterOffline: zfd.checkbox(),
-    nextDueAt: zfd.text(z.string().optional()),
+    nextDueAt: zfd.text(
+      z
+        .string()
+        .optional()
+        .refine(isDateInYearRange, { message: dateYearRangeMessage })
+    ),
     active: zfd.checkbox(),
     // Day-of-week fields for daily frequency
     monday: zfd.checkbox(),
@@ -351,8 +374,10 @@ export const partnerValidator = z.object({
   // abilityId: z.string().min(1, { message: "Invalid ability" }),
 });
 
-// What MES does when an operator lacks the ability a process requires.
-// 'Warn' shows a banner; 'Block' refuses production work on the operation.
+/**
+ * What MES does when an operator lacks the ability a process requires.
+ * 'Warn' shows a banner; 'Block' refuses production work on the operation.
+ */
 export const processAbilityPolicies =
   Constants.public.Enums.processAbilityPolicy;
 
@@ -410,8 +435,10 @@ export const trainingAssignmentStatusOptions = [
   "Not Required"
 ] as const;
 
-// An internal assignment points at a training; an external one only has a
-// name, because the training happens in an outside system.
+/**
+ * An internal assignment points at a training; an external one only has a
+ * name, because the training happens in an outside system.
+ */
 export const trainingAssignmentValidator = z
   .object({
     id: zfd.text(z.string().optional()),
@@ -447,13 +474,17 @@ export const trainingCompletionValidator = z.object({
   period: zfd.text(z.string().optional())
 });
 
-// Guide key: `{companyId}/training/{trainingId}/{uploadId}/{file name}` — the
-// last segment is the name the author uploaded.
+/**
+ * Guide key: `{companyId}/training/{trainingId}/{uploadId}/{file name}` — the
+ * last segment is the name the author uploaded.
+ */
 export function trainingGuideKeyPrefix(companyId: string, trainingId: string) {
   return `${companyId}/training/${trainingId}/`;
 }
 
-// The browser posts the guide's key, so the server must not trust its shape.
+/**
+ * The browser posts the guide's key, so the server must not trust its shape.
+ */
 export function isValidTrainingGuideKey(key: string, prefix: string) {
   if (!key.startsWith(prefix) || isUnsafeStoragePath(key)) return false;
   const segments = key.slice(prefix.length).split("/");
@@ -470,8 +501,10 @@ const YOUTUBE_HOSTS = new Set([
 ]);
 const YOUTUBE_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 
-// The video id of a YouTube link: watch, youtu.be, shorts, live and embed
-// links. Null for anything else, so the server can refuse it.
+/**
+ * The video id of a YouTube link: watch, youtu.be, shorts, live and embed
+ * links. Null for anything else, so the server can refuse it.
+ */
 export function getYouTubeVideoId(url: string) {
   let parsed: URL;
   try {
@@ -494,7 +527,7 @@ export function getYouTubeVideoId(url: string) {
   return id && YOUTUBE_VIDEO_ID.test(id) ? id : null;
 }
 
-// A training's video is stored as the canonical watch link.
+/** A training's video is stored as the canonical watch link. */
 export function youTubeWatchUrl(videoId: string) {
   return `https://www.youtube.com/watch?v=${videoId}`;
 }
@@ -507,9 +540,11 @@ export function trainingCertificateKeyPrefix(
   return `${companyId}/training-certificates/${trainingAssignmentId}/${employeeId}/`;
 }
 
-// A certificate is a PDF or a photo of one. HEIC is never stored: the ERP
-// dropzone converts it to JPEG first, and phone browsers hand a JPEG to a file
-// input that does not list HEIC.
+/**
+ * A certificate is a PDF or a photo of one. HEIC is never stored: the ERP
+ * dropzone converts it to JPEG first, and phone browsers hand a JPEG to a file
+ * input that does not list HEIC.
+ */
 export const trainingCertificateAccept = {
   "application/pdf": [".pdf"],
   "image/png": [".png"],
@@ -726,6 +761,7 @@ export const workCenterValidator = z
       .optional(),
     shifts: z.array(z.string().min(1, { message: "Invalid shift" })).optional(),
     alwaysOn: zfd.checkbox(),
+    oneJobAtATime: zfd.checkbox(),
     batchCapacity: zfd.numeric(z.number().int().min(1).optional()),
     minimumBatchQuantity: zfd.numeric(z.number().int().min(1).optional())
   })

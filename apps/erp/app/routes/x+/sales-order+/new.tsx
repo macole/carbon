@@ -5,8 +5,10 @@
 import { assertIsPost, error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
+import { classify } from "@carbon/database/database-error";
 import { validationError, validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs } from "react-router";
 import { NewRecordPage } from "~/components/NewRecordPage";
@@ -31,7 +33,7 @@ export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
   const { client, companyId, companyGroupId, userId } = await authorize(
     request,
-    { "sales.salesOrders": "Create" },
+    Permissions.Sales.SalesOrders.Create,
     { bypassRls: true }
   );
 
@@ -79,13 +81,13 @@ export async function action({ request }: ActionFunctionArgs) {
     companyId,
     companyGroupId,
     createdBy: userId,
-    customFields: setCustomFields(formData)
+    customFields: setCustomFields(formData, { isCreate: true })
   });
 
   // A typed number another sales order already has: keep the user on the form.
   if (
-    result.error?.code === "23505" &&
-    result.error.details?.includes("salesOrderId") &&
+    classify(result.error)?.kind === "duplicate" &&
+    result.error?.details?.includes("salesOrderId") &&
     data.salesOrderId
   ) {
     return validationError({

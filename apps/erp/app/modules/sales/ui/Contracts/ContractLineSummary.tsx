@@ -2,13 +2,15 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Button,
   Card,
   CardContent,
   CardHeader,
   CardTitle,
-  HStack
+  HStack,
+  MoneyText
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
@@ -16,6 +18,7 @@ import { useState } from "react";
 import { LuHammer, LuTruck } from "react-icons/lu";
 import { useFetcher } from "react-router";
 import { Hyperlink, ReadOnlyField, ReadOnlyFields } from "~/components";
+import Money from "~/components/Money";
 import {
   useCurrencyFormatter,
   useDateFormatter,
@@ -25,17 +28,17 @@ import {
   useRouteData
 } from "~/hooks";
 import { useGovernmentContracting } from "~/modules/projects/ui/useGovernmentContracting";
-import { path } from "~/utils/path";
 import type {
   contractRateUnits,
   contractRevenueMethods,
   contractRevenueTypes
-} from "../../sales.models";
+} from "~/modules/sales/sales.models";
 import {
   contractLineNextStep,
   isProjectBillingMethod
-} from "../../sales.models";
-import type { getContractLine } from "../../sales.service";
+} from "~/modules/sales/sales.models";
+import type { getContractLine } from "~/modules/sales/sales.service";
+import { path } from "~/utils/path";
 import { useBillingMethodLabels } from "./ContractLineBillingFields";
 import ContractLineBuildModal from "./ContractLineBuildModal";
 import type { ContractRouteData } from "./types";
@@ -88,10 +91,6 @@ export default function ContractLineSummary({
   const [isBuilding, setIsBuilding] = useState(false);
   const { formatDate } = useDateFormatter();
   const formatMoney = useCurrencyFormatter({ currency: currencyCode });
-  const formatRate = useCurrencyFormatter({
-    currency: currencyCode,
-    rate: true
-  });
   const formatPercent = usePercentFormatter();
   const formatQuantity = useQuantityFormatter();
   const routeData = useRouteData<ContractRouteData>(
@@ -131,7 +130,9 @@ export default function ContractLineSummary({
 
   const isBilling = isProjectBillingMethod(line.billingMethod);
   const money = (value: number | null) =>
-    value === null ? null : formatMoney.format(Number(value));
+    value === null ? null : (
+      <MoneyText value={Number(value)} formatter={formatMoney} />
+    );
   const percent = (fraction: number | null) =>
     fraction === null ? null : formatPercent.format(Number(fraction));
   const date = (value: string | null) => (value ? formatDate(value) : null);
@@ -149,7 +150,7 @@ export default function ContractLineSummary({
     </span>
   ) : null;
 
-  // The CLIN's one next action (D35): Build, then Deliver.
+  // The CLIN's one next action: Build, then Deliver.
   const nextStep = prototype
     ? contractLineNextStep(
         { isPart: true, quantity: Number(line.quantity) },
@@ -160,14 +161,18 @@ export default function ContractLineSummary({
   const buildingQuantity = (prototype?.jobs ?? [])
     .filter((job) => job.status !== "Cancelled")
     .reduce((sum, job) => sum + job.quantity, 0);
-  const canBuild = permissions.has({
-    "sales.serviceContracts": "Edit",
-    "production.jobs": "Create"
-  });
-  const canDeliver = permissions.has({
-    "sales.serviceContracts": "Edit",
-    "inventory.shipments": "Create"
-  });
+  const canBuild = permissions.has(
+    Permissions.all(
+      Permissions.Sales.ServiceContracts.Edit,
+      Permissions.Production.Jobs.Create
+    )
+  );
+  const canDeliver = permissions.has(
+    Permissions.all(
+      Permissions.Sales.ServiceContracts.Edit,
+      Permissions.Inventory.Shipments.Create
+    )
+  );
 
   return (
     <Card>
@@ -296,7 +301,11 @@ export default function ContractLineSummary({
                   {formatQuantity(Number(line.quantity))}
                 </ReadOnlyField>
                 <ReadOnlyField label={t`Rate`}>
-                  {formatRate.format(Number(line.rate))}
+                  <Money
+                    value={Number(line.rate)}
+                    currency={currencyCode}
+                    rate
+                  />
                   {line.revenueType === "Recurring" && line.rateUnit && (
                     <span className="text-muted-foreground">
                       {" "}

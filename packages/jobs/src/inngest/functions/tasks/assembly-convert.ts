@@ -6,7 +6,7 @@ import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Json } from "@carbon/database";
 import { toJson } from "@carbon/database/json";
 import { storage } from "@carbon/files";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { NonRetriableError } from "inngest";
 import { inngest } from "../../client";
 import {
@@ -33,8 +33,7 @@ const MAX_CONVERT_WAIT_MS = 10 * 60 * 1000;
  * Converts an uploaded CAD model (STEP) into web artifacts via the assembler
  * service: a meshopt-optimised GLB and an assembly graph JSON. Async job model:
  * create → long-poll GET /v1/jobs/{id} → the service late-mint uploads both
- * artifacts to signed URLs handed over on each poll. See
- * .ai/specs/2026-07-04-animated-work-instructions-contracts.md.
+ * artifacts to signed URLs handed over on each poll.
  */
 export const assemblyConvertFunction = inngest.createFunction(
   {
@@ -53,9 +52,9 @@ export const assemblyConvertFunction = inngest.createFunction(
         { modelUploadId, kind: "convert", statuses: ["Processing"] },
         { status: "Failed", error }
       );
-    }
+    },
+    triggers: { event: "carbon/assembly-convert" }
   },
-  { event: "carbon/assembly-convert" },
   async ({ event, step, logger }) => {
     const { modelUploadId, companyId, userId } = event.data;
 

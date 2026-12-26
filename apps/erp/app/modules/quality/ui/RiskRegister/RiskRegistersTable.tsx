@@ -2,13 +2,14 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   MENU_ITEM_SHORTCUTS,
   MenuIcon,
   MenuItem,
   useDisclosure
 } from "@carbon/react";
-import { getItemById, getItemReadableId } from "@carbon/utils";
+import { getItemById, getItemReadableId } from "@carbon/utils/items";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -94,10 +95,10 @@ const RiskRegistersTable = memo((props: RiskRegistersTableProps) => {
         header: t`Title`,
         cell: ({ row }) => (
           <Hyperlink to={row.original.id!} className="font-medium">
-            <div className="flex flex-col gap-1">
-              <span>{row.original.title}</span>
+            <div className="flex min-w-0 flex-col gap-1">
+              <span className="truncate">{row.original.title}</span>
               {row.original.itemId && (
-                <span className="text-muted-foreground text-xs">
+                <span className="truncate text-muted-foreground text-xs">
                   {getItemReadableId(items, row.original.itemId)}
                 </span>
               )}
@@ -271,7 +272,7 @@ const RiskRegistersTable = memo((props: RiskRegistersTableProps) => {
         <MenuItem
           shortcut={MENU_ITEM_SHORTCUTS.delete}
           destructive
-          disabled={!permissions.has({ "quality.risks": "Full" })}
+          disabled={!permissions.has(Permissions.Quality.Risks.Full)}
           onClick={() => onDelete(row)}
         >
           <MenuIcon icon={<LuTrash />} />
@@ -291,7 +292,7 @@ const RiskRegistersTable = memo((props: RiskRegistersTableProps) => {
         columns={columns}
         count={count ?? 0}
         primaryAction={
-          permissions.has({ "quality.risks": "Create" }) && (
+          permissions.has(Permissions.Quality.Risks.Create) && (
             <New label={t`Risk`} to={`new?${params.toString()}`} />
           )
         }

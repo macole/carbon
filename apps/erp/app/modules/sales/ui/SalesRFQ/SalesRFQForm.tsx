@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -30,9 +31,12 @@ import {
 } from "~/components/Form";
 import { PdfExtractor } from "~/components/Form/PdfExtractor";
 import { usePermissions, useRouteData } from "~/hooks";
+import {
+  isSalesRfqLocked,
+  salesRfqValidator
+} from "~/modules/sales/sales.models";
+import type { SalesRFQ } from "~/modules/sales/types";
 import { path } from "~/utils/path";
-import { isSalesRfqLocked, salesRfqValidator } from "../../sales.models";
-import type { SalesRFQ } from "../../types";
 import { useSalesRfqAutoFill } from "./useSalesRfqAutoFill";
 
 type SalesRFQFormValues = z.infer<typeof salesRfqValidator>;
@@ -63,7 +67,9 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
     extractedLineItems,
     extractedStoragePath,
     handleExtractionComplete,
-    onCustomerChange
+    onCustomerChange,
+    setCustomer,
+    isCustomerLoading
   } = useSalesRfqAutoFill(initialValues);
 
   return (
@@ -124,6 +130,7 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
                 autoFocus={!isEditing}
                 name="customerId"
                 label={t`Customer`}
+                isLoading={isCustomerLoading}
                 onChange={onCustomerChange}
               />
               <Input
@@ -136,6 +143,9 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
                 label={t`Purchasing Contact`}
                 customer={customer.id}
                 value={customer.customerContactId}
+                onChange={(contact) =>
+                  setCustomer((c) => ({ ...c, customerContactId: contact?.id }))
+                }
               />
               <CustomerContact
                 name="customerEngineeringContactId"
@@ -148,6 +158,12 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
                 label={t`Customer Location`}
                 customer={customer.id}
                 value={customer.customerLocationId}
+                onChange={(location) =>
+                  setCustomer((c) => ({
+                    ...c,
+                    customerLocationId: location?.id
+                  }))
+                }
               />
               <DatePicker
                 name="rfqDate"
@@ -185,8 +201,8 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
             isDisabled={
               !isDraft ||
               (isEditing
-                ? !permissions.has({ "sales.rfqs": "Edit" })
-                : !permissions.has({ "sales.rfqs": "Create" }))
+                ? !permissions.has(Permissions.Sales.Rfqs.Edit)
+                : !permissions.has(Permissions.Sales.Rfqs.Create))
             }
           >
             <Trans>Save</Trans>

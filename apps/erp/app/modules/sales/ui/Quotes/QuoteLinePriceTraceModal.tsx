@@ -12,15 +12,16 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  MoneyText,
   Spinner
 } from "@carbon/react";
 import { Trans } from "@lingui/react/macro";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { LuRefreshCcw } from "react-icons/lu";
 import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
-import { repricedUnitPrice } from "../../sales.utils";
-import type { QuoteLinePriceTrace } from "../../types";
-import { PriceTraceTable } from "../Pricing/PriceTraceModal";
+import { repricedUnitPrice } from "~/modules/sales/sales.utils";
+import type { QuoteLinePriceTrace } from "~/modules/sales/types";
+import { PriceTraceTable } from "~/modules/sales/ui/Pricing/PriceTraceModal";
 
 function repricedTo(price: QuoteLinePriceTrace, precision: number) {
   return repricedUnitPrice(price.currentTrace, price.unitPrice, precision);
@@ -88,7 +89,13 @@ const QuoteLinePriceTraceModal = ({
                   price={price}
                   repricedPrice={repricedTo(price, unitPricePrecision)}
                   currencyCode={currencyCode}
-                  format={(value) => unitPriceFormatter.format(value)}
+                  format={(value) => (
+                    <MoneyText
+                      value={value}
+                      formatter={unitPriceFormatter}
+                      rate
+                    />
+                  )}
                 />
               ))}
             </div>
@@ -120,7 +127,7 @@ function QuantityTrace({
   price: QuoteLinePriceTrace;
   repricedPrice: number | null;
   currencyCode: string;
-  format: (value: number) => string;
+  format: (value: number) => ReactNode;
 }) {
   const [showCurrent, setShowCurrent] = useState(false);
   const isManual = price.priceSource === "manual";

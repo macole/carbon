@@ -5,9 +5,11 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { getLogger } from "@carbon/logger";
 import { RecordOutlet, VStack } from "@carbon/react";
-import { datetime, redirect } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
 import type { LoaderFunctionArgs } from "react-router";
@@ -42,7 +44,7 @@ export const handle: Handle = {
 export async function loader({ request }: LoaderFunctionArgs) {
   const { client, companyId, userId } = await authorize(
     request,
-    { "production.demandForecasts": "View" },
+    Permissions.Production.DemandForecasts.View,
     { bypassRls: true }
   );
 
@@ -62,6 +64,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
   const periods = await getOrCreatePeriods(
     getDatabaseClient(),
+    companyId,
     datetime.today(await getLocationTimeZone(client, locationId, companyId)),
     PLANNING_WEEKS
   );

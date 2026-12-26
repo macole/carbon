@@ -7,9 +7,10 @@ import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
@@ -31,7 +32,10 @@ export const handle: Handle = {
 };
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { companyId } = await authorize(request, { "quality.gauges": "View" });
+  const { companyId } = await authorize(
+    request,
+    Permissions.Quality.Gauges.View
+  );
 
   const serviceRole = await getCarbonServiceRole();
 
@@ -123,7 +127,6 @@ export default function GaugeRoute() {
   return (
     <GaugeForm
       key={id}
-      // @ts-expect-error
       initialValues={initialValues}
       records={records}
       gaugeTypes={routeData?.gaugeTypes ?? []}

@@ -2,7 +2,9 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Button,
   HStack,
@@ -14,12 +16,12 @@ import {
   ModalDrawerProvider,
   ModalDrawerTitle,
   toast,
+  toastError,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useState } from "react";
-import { useFetcher } from "react-router";
+import { useState } from "react";
 import type { z } from "zod";
 import {
   Account,
@@ -30,13 +32,14 @@ import {
   Submit
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   depreciationMethods,
   fixedAssetClassValidator,
+  macrsConventions,
+  macrsPropertyClasses,
   taxDepreciationMethods
-} from "../../accounting.models";
-import { macrsConventions, macrsPropertyClasses } from "../../accounting.utils";
+} from "~/modules/accounting/accounting.models";
+import { path } from "~/utils/path";
 
 type AssetClassFormProps = {
   initialValues: z.infer<typeof fixedAssetClassValidator>;
@@ -55,25 +58,25 @@ const AssetClassForm = ({
 }: AssetClassFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
 
-  useEffect(() => {
-    if (type !== "modal" || !open) return;
-
-    if (fetcher.state === "loading" && fetcher.data?.data) {
+  // Only a modal reacts here: the page form's route handles its own result.
+  // A modal closed by hand mid-save already ran onClose: skip it and the toast.
+  const fetcher = useAction<PostgrestResponse<{ id: string }>>({
+    onSuccess: () => {
+      if (type !== "modal" || !open) return;
       onClose?.();
       toast.success(t`Created asset class`);
-    } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toast.error(
-        t`Failed to create asset class: ${fetcher.data.error.message}`
-      );
+    },
+    onError: (data) => {
+      if (type !== "modal" || !open) return;
+      toastError(t`Failed to create asset class`, data.error);
     }
-  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
+  });
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.has({ "accounting.assetClasses": "Edit" })
-    : !permissions.has({ "accounting.assetClasses": "Create" });
+    ? !permissions.has(Permissions.Accounting.AssetClasses.Edit)
+    : !permissions.has(Permissions.Accounting.AssetClasses.Create);
 
   const [taxMethod, setTaxMethod] = useState<string>(
     initialValues.taxDepreciationMethod ?? ""

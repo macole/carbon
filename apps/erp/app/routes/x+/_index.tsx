@@ -4,6 +4,7 @@
 
 import { authorize } from "@carbon/auth/auth.server";
 import { getCompanyTimeZone } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
 import { CONTROLLED_ENVIRONMENT, getAppUrl } from "@carbon/env";
 import {
   gatesDone,
@@ -30,7 +31,8 @@ import {
   toast,
   useOperatingSystem
 } from "@carbon/react";
-import { datetime, formatRelativeTime } from "@carbon/utils";
+import { formatRelativeTime } from "@carbon/utils/date";
+import { datetime } from "@carbon/utils/datetime";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import * as cookie from "cookie";
@@ -77,9 +79,11 @@ import { copyToClipboard } from "~/utils/string";
 // cookie so the loader can read it server-side and SSR renders the final state.
 const AGENT_WIDGET_COOKIE = "onboardAgentDismissed";
 
-// The home page is always accessible. When a hub is active (enrolled and not yet
-// finished) it surfaces as a primary-nav item (`getImplementationNavItem`) and a
-// summary card below — it never replaces the home page for anyone.
+/**
+ * The home page is always accessible. When a hub is active (enrolled and not yet
+ * finished) it surfaces as a primary-nav item (`getImplementationNavItem`) and a
+ * summary card below — it never replaces the home page for anyone.
+ */
 export const meta: MetaFunction = () => [{ title: "Home | Carbon" }];
 
 export async function loader({ request }: LoaderFunctionArgs) {
@@ -149,9 +153,11 @@ function ImplementationSummary({ data }: { data: ImplementationHubData }) {
   );
 }
 
-// Phones show the greeting, Search, the recent documents and the modules as
-// full-width cards; creating lives in the dock, and the setup cards wait for
-// a wider screen.
+/**
+ * Phones show the greeting, Search, the recent documents and the modules as
+ * full-width cards; creating lives in the dock, and the setup cards wait for
+ * a wider screen.
+ */
 export default function AppIndexRoute() {
   const { greeting, agentDismissed } = useLoaderData<typeof loader>();
   const modules = useModuleLinks();
@@ -160,7 +166,7 @@ export default function AppIndexRoute() {
   const enrollFetcher = useAction();
   // Self-serve: anyone who can update company settings can enroll their
   // company — no Carbon staff required.
-  const canEnroll = permissions.has({ "settings.company": "Edit" });
+  const canEnroll = permissions.has(Permissions.Settings.Company.Edit);
 
   return (
     <div className="relative w-full h-full overflow-hidden">
@@ -341,7 +347,7 @@ function OnboardAgentWidget({ dismissed: initial }: { dismissed: boolean }) {
   if (dismissed) return null;
 
   const handleCopy = () => {
-    copyToClipboard(buildAgentSetupMessage(getAppUrl()), () => {
+    void copyToClipboard(buildAgentSetupMessage(getAppUrl()), () => {
       toast.success(t`Copied setup prompt to your clipboard`);
     });
   };

@@ -35,7 +35,7 @@ const assetSyncEnabledSchema = z
     if (value === "false") return false;
     return value;
   }, z.boolean())
-  .default(false);
+  .prefault(false);
 
 const backfillAction = {
   id: "backfill",
@@ -48,7 +48,7 @@ const backfillAction = {
   enabledWhenSetting: "assetSyncEnabled"
 };
 
-// A revoked grant or dead refresh token can only be re-authorized.
+/** A revoked grant or dead refresh token can only be re-authorized. */
 export function onshapeReconnectAction(installEndpoint: string) {
   return {
     id: "reconnect",

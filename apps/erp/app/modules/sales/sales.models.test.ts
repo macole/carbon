@@ -2,21 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { describe, expect, it, vi } from "vitest";
-
-// sales.models' module graph transitively loads @carbon/content/glossary and
-// @carbon/onboarding, both of which build Lingui `msg` descriptors at module
-// load. The macro isn't transformed under plain vitest, so raw `msg` throws.
-// Stub it to a plain string builder; the validator under test is untouched.
-vi.mock("@lingui/core/macro", () => ({
-  msg: (strings: TemplateStringsArray | string, ...values: unknown[]) =>
-    Array.isArray(strings)
-      ? strings.reduce(
-          (acc, s, i) => acc + s + (i < values.length ? String(values[i]) : ""),
-          ""
-        )
-      : String(strings)
-}));
+import { describe, expect, it } from "vitest";
 
 const {
   contractBillingMethodsFor,
@@ -37,6 +23,7 @@ const {
   priceTraceStepValidator,
   projectContractFunded,
   projectContractGaps,
+  quoteDeliveryDateCheckValidator,
   quoteLineValidator,
   quoteValidator,
   rentalAgreementChargeValidator,
@@ -727,23 +714,12 @@ describe("priceOverrideValidator scope", () => {
   const scopeError = (values: Record<string, string>) =>
     priceOverrideValidator.safeParse({ ...form, ...values }).error?.issues[0];
 
-  it("refuses an override with no scope", () => {
-    expect(scopeError({ customerId: "", customerTypeId: "" })).toMatchObject({
-      message: "Choose a customer, a customer type, or All Customers",
-      path: ["customerId"]
-    });
-  });
-
-  it("accepts All Customers, a customer, or a type", () => {
+  // The rule itself: `priceOverrideScopeError` in sales.utils.test.ts.
+  it("refuses a form with no scope, on its customer field", () => {
+    expect(scopeError({ customerId: "", customerTypeId: "" })?.path).toEqual([
+      "customerId"
+    ]);
     expect(scopeError({ allCustomers: "on" })).toBeUndefined();
-    expect(scopeError({ customerId: "cust_1" })).toBeUndefined();
-    expect(scopeError({ customerTypeId: "type_1" })).toBeUndefined();
-  });
-
-  it("refuses All Customers with a customer", () => {
-    expect(
-      scopeError({ allCustomers: "on", customerId: "cust_1" })?.message
-    ).toBe("All Customers cannot also name a customer or type");
   });
 });
 
@@ -993,4 +969,24 @@ describe("a sales rule's item types", () => {
     });
     expect(parsed.filteredItemTypes).toEqual(["Part"]);
   });
+});
+
+describe("quoteDeliveryDateCheckValidator", () => {
+  const check = (leadTime: number) =>
+    quoteDeliveryDateCheckValidator.safeParse({
+      quoteId: "quote_1",
+      entries: [{ quoteLineId: "line_1", quantity: 1, leadTime }]
+    }).success;
+
+  // quoteLinePrice.leadTime is NUMERIC(10,5). One refused break loses the
+  // check of every break sent with it.
+  it.each([0, 3651, 99_999.99999])(
+    "accepts %s days, a lead time a quote can store",
+    (leadTime) => expect(check(leadTime)).toBe(true)
+  );
+
+  it.each([-1, 100_000])(
+    "refuses %s days, a lead time no quote can store",
+    (leadTime) => expect(check(leadTime)).toBe(false)
+  );
 });

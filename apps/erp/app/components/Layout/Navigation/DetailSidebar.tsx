@@ -21,8 +21,8 @@ import {
 import type { ReactNode } from "react";
 import { useMemo } from "react";
 import { useNavigate } from "react-router";
+import { CompactTabRow } from "~/components/Layout/CompactTabRow";
 import { useOptimisticLocation } from "~/hooks";
-import { CompactTabRow } from "../CompactTabRow";
 
 type DetailSidebarProps = {
   links: {
@@ -101,10 +101,10 @@ const DetailSidebar = ({ links }: DetailSidebarProps) => {
               >
                 <PrefetchLink
                   to={route.to}
-                  className="flex items-center justify-start gap-2"
+                  className="flex w-full min-w-0 items-center justify-start gap-2"
                 >
                   {route.icon}
-                  <span>{route.name}</span>
+                  <span className="min-w-0 truncate">{route.name}</span>
                   {route.count !== undefined && (
                     <Count count={route.count} className="ml-auto" />
                   )}

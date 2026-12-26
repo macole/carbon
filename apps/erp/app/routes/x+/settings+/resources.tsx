@@ -5,6 +5,7 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { Submit, ValidatedForm, validator } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -18,7 +19,7 @@ import {
   ScrollArea,
   toast
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -40,7 +41,7 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "settings.resources": "View" });
+  const { api } = await authorize(request, Permissions.Settings.Resources.View);
 
   const [company, companySettings] = await Promise.all([
     api.settings.getCompany({}),

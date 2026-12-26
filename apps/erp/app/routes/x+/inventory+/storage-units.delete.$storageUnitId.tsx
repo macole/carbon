@@ -6,6 +6,7 @@ import { respond } from "@carbon/api/carbon.server";
 import { error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -20,7 +21,7 @@ import {
   ModalTitle,
   useRouteDialog
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -36,9 +37,10 @@ const deleteForm = z.object({
 });
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, api } = await authorize(request, {
-    "inventory.storageUnits": "View"
-  });
+  const { client, api } = await authorize(
+    request,
+    Permissions.Inventory.StorageUnits.View
+  );
   const { storageUnitId } = params;
   if (!storageUnitId) throw notFound("storageUnitId not found");
 

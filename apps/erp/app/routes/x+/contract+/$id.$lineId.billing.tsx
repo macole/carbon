@@ -5,12 +5,13 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import {
   getContractRateCeilings,
   getIndirectPools
 } from "@carbon/ee/indirect-rates.server";
 import { getLogger } from "@carbon/logger";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import { usePermissions, useRouteData } from "~/hooks";
@@ -157,7 +158,7 @@ export default function ContractLineBillingRoute() {
       rateCeilings={rateCeilings}
       ceilingPools={ceilingPools}
       canUpdate={
-        permissions.has({ "sales.serviceContracts": "Edit" }) &&
+        permissions.has(Permissions.Sales.ServiceContracts.Edit) &&
         (contract.status === "Draft" || contract.status === "Active")
       }
     />

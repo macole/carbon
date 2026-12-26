@@ -5,13 +5,15 @@
 import { error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { getDatabaseErrorMessage, redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { getDatabaseErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { deleteCustomerLocation } from "~/modules/sales/sales.service";
 import { path } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await authorize(request, { "sales.customers": "Full" });
+  const { client } = await authorize(request, Permissions.Sales.Customers.Full);
 
   const { customerId, customerLocationId } = params;
   if (!customerId || !customerLocationId) {

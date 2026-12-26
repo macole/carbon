@@ -22,7 +22,8 @@ import { trigger } from "@carbon/jobs";
 import { Ratelimit, redis } from "@carbon/kv";
 import { getLogger } from "@carbon/logger";
 import { Heading as _Heading, Button, VStack } from "@carbon/react";
-import { datetime, redirect, redirectExternal } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect, redirectExternal } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { AnimatePresence, motion } from "motion/react";
 import { nanoid } from "nanoid";
@@ -220,6 +221,7 @@ async function requestNewInvite(
   }
 
   const newCode = nanoid();
+  // oxlint-disable-next-line carbon/route-action-shape -- the invited person has no account yet
   const refreshed = await serviceRole
     .from("invite")
     // Not accepted and not revoked (guarded above) — self-serve reissue only
@@ -377,7 +379,7 @@ export default function Invite() {
         <motion.img
           initial={{ opacity: 0, scale: 0.9 }}
           animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.5, ease: [0.23, 1, 0.32, 1] }}
+          transition={{ duration: 0.3, ease: [0.23, 1, 0.32, 1] }}
           src="/carbon-mark-light.svg"
           alt="Carbon Logo"
           className="w-24 dark:hidden"
@@ -385,7 +387,7 @@ export default function Invite() {
         <motion.img
           initial={{ opacity: 0, scale: 0.9 }}
           animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.5, ease: [0.23, 1, 0.32, 1] }}
+          transition={{ duration: 0.3, ease: [0.23, 1, 0.32, 1] }}
           src="/carbon-mark-dark.svg"
           alt="Carbon Logo"
           className="w-24 hidden dark:block"

@@ -11,19 +11,19 @@ import {
 } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
 import { customerLocationValidator } from "~/modules/sales/sales.models";
-import { updateCustomerLocation } from "~/modules/sales/sales.service";
 import { CustomerLocationForm } from "~/modules/sales/ui/Customer";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "sales.customers": "View" });
+  const { api } = await authorize(request, Permissions.Sales.Customers.View);
 
   const { customerId, customerLocationId } = params;
   if (!customerId) throw notFound("customerId not found");
@@ -47,7 +47,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client } = await authorize(request, { "sales.customers": "Edit" });
+  const { api } = await authorize(request, Permissions.Sales.Customers.Edit);
 
   const { customerId, customerLocationId } = params;
   if (!customerId) throw notFound("customerId not found");
@@ -67,7 +67,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (addressId === undefined)
     throw badRequest("addressId is undefined in form data");
 
-  const update = await updateCustomerLocation(client, {
+  const update = await api.sales.updateCustomerLocation({
     addressId,
     name,
     address,

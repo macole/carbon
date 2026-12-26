@@ -6,6 +6,7 @@ import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import {
   Card,
   CardContent,
@@ -13,15 +14,15 @@ import {
   CardTitle,
   RecordOutlet
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
 import { useLoaderData } from "react-router";
 import { DateTime, Hyperlink } from "~/components";
 import { DocumentPage, DocumentSidebar } from "~/components/DocumentPage";
+import Money from "~/components/Money";
 import { useSettings, useUser } from "~/hooks";
-import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
 import { depreciationRunLineDisplay } from "~/modules/accounting/accounting.utils";
 import {
   DepreciationRunDocuments,
@@ -51,9 +52,10 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
   recordMeta(data?.run?.depreciationRunId, "Depreciation Run");
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "accounting.depreciation": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Accounting.Depreciation.View
+  );
 
   const { depreciationRunId } = params;
   if (!depreciationRunId) throw new Error("Could not find depreciationRunId");
@@ -100,10 +102,6 @@ export default function DepreciationRunDetailRoute() {
   const taxDepreciationEnabled =
     (settings as any).assetTaxDepreciationEnabled ?? false;
   const { company } = useUser();
-  const currencyFormatter = useCurrencyFormatter({
-    currency: company.baseCurrencyCode
-  });
-
   const isPosted = run.status === "Posted";
   const totalAmount = lines.reduce((sum, line) => sum + Number(line.amount), 0);
   const totalTaxAmount = taxDepreciationEnabled
@@ -121,14 +119,16 @@ export default function DepreciationRunDetailRoute() {
     runAmountByAsset.set(line.fixedAssetId, before + Number(line.amount));
   }
 
+  // Each row is its own grid, so every track but the name is fixed to keep
+  // the columns aligned with the header.
   const gridCols = taxDepreciationEnabled
-    ? "grid-cols-[auto_100px_1fr_1fr_120px_120px_120px_120px_120px]"
-    : "grid-cols-[auto_100px_1fr_1fr_120px_120px_120px_120px]";
+    ? "grid-cols-[auto_100px_100px_minmax(120px,1fr)_120px_120px_120px_120px_120px]"
+    : "grid-cols-[auto_100px_100px_minmax(120px,1fr)_120px_120px_120px_120px]";
   // The columns are fixed-width money; below this the table scrolls sideways
   // instead of crushing the asset names.
   const minTableWidth = taxDepreciationEnabled
-    ? "min-w-[980px]"
-    : "min-w-[860px]";
+    ? "min-w-[1072px]"
+    : "min-w-[940px]";
 
   return (
     <DocumentPage
@@ -164,7 +164,7 @@ export default function DepreciationRunDetailRoute() {
             <Trans>Depreciation</Trans>
           </dt>
           <dd className="text-sm tabular-nums">
-            {currencyFormatter.format(totalAmount)}
+            <Money value={totalAmount} currency={company.baseCurrencyCode} />
           </dd>
         </div>
         {taxDepreciationEnabled && (
@@ -173,7 +173,10 @@ export default function DepreciationRunDetailRoute() {
               <Trans>Tax Depreciation</Trans>
             </dt>
             <dd className="text-sm tabular-nums">
-              {currencyFormatter.format(totalTaxAmount)}
+              <Money
+                value={totalTaxAmount}
+                currency={company.baseCurrencyCode}
+              />
             </dd>
           </div>
         )}
@@ -273,23 +276,36 @@ export default function DepreciationRunDetailRoute() {
                           {asset?.name ?? "—"}
                         </div>
                         <div className="text-right tabular-nums">
-                          {currencyFormatter.format(cost)}
+                          <Money
+                            value={cost}
+                            currency={company.baseCurrencyCode}
+                          />
                         </div>
                         <div className="text-right tabular-nums">
-                          {currencyFormatter.format(accDepr)}
+                          <Money
+                            value={accDepr}
+                            currency={company.baseCurrencyCode}
+                          />
                         </div>
                         <div className="text-right tabular-nums font-medium">
-                          {currencyFormatter.format(amount)}
+                          <Money
+                            value={amount}
+                            currency={company.baseCurrencyCode}
+                          />
                         </div>
                         {taxDepreciationEnabled && (
                           <div className="text-right tabular-nums font-medium">
-                            {currencyFormatter.format(
-                              Number((line as any).taxAmount ?? 0)
-                            )}
+                            <Money
+                              value={Number((line as any).taxAmount ?? 0)}
+                              currency={company.baseCurrencyCode}
+                            />
                           </div>
                         )}
                         <div className="text-right tabular-nums">
-                          {currencyFormatter.format(nbvAfter)}
+                          <Money
+                            value={nbvAfter}
+                            currency={company.baseCurrencyCode}
+                          />
                         </div>
                       </div>
                     );
@@ -311,11 +327,17 @@ export default function DepreciationRunDetailRoute() {
                   <div />
                   <div />
                   <div className="text-right font-mono text-sm tabular-nums font-medium">
-                    {currencyFormatter.format(totalAmount)}
+                    <Money
+                      value={totalAmount}
+                      currency={company.baseCurrencyCode}
+                    />
                   </div>
                   {taxDepreciationEnabled && (
                     <div className="text-right font-mono text-sm tabular-nums font-medium">
-                      {currencyFormatter.format(totalTaxAmount)}
+                      <Money
+                        value={totalTaxAmount}
+                        currency={company.baseCurrencyCode}
+                      />
                     </div>
                   )}
                   <div />

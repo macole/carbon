@@ -5,9 +5,11 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
+import { classify } from "@carbon/database/database-error";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { isUniqueViolation, redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { issueTypeValidator } from "~/modules/quality/quality.models";
 import {
@@ -19,16 +21,17 @@ import { setCustomFields } from "~/utils/form";
 import { getParams, path, requestReferrer } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await authorize(request, { "quality.issueTypes": "Create" });
+  await authorize(request, Permissions.Quality.IssueTypes.Create);
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "quality.issueTypes": "Create"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Quality.IssueTypes.Create
+  );
 
   const formData = await request.formData();
   const modal = formData.get("type") === "modal";
@@ -56,9 +59,9 @@ export async function action({ request }: ActionFunctionArgs) {
     ...d,
     companyId,
     createdBy: userId,
-    customFields: setCustomFields(formData)
+    customFields: setCustomFields(formData, { isCreate: true })
   });
-  if (isUniqueViolation(insertIssueType.error)) {
+  if (classify(insertIssueType.error)?.kind === "duplicate") {
     return validationError({
       fieldErrors: { name: "An issue type with this name already exists" }
     });

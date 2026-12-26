@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { Json } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
 import {
   DatePicker,
   InputControlled,
@@ -33,9 +34,15 @@ import {
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Suspense, useCallback, useState } from "react";
-import { LuCopy, LuKeySquare, LuLink, LuUnlink2 } from "react-icons/lu";
+import {
+  LuCopy,
+  LuGitPullRequestArrow,
+  LuKeySquare,
+  LuLink,
+  LuUnlink2
+} from "react-icons/lu";
 import { RiProgress8Line } from "react-icons/ri";
-import { Await, useParams } from "react-router";
+import { Await, Link, useParams } from "react-router";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import {
@@ -58,27 +65,28 @@ import CustomFormInlineFields from "~/components/Form/CustomFormInlineFields";
 import { ItemThumbnailUpload } from "~/components/ItemThumnailUpload";
 import { usePermissions, useRouteData } from "~/hooks";
 import type { TrackedEntity } from "~/modules/inventory/types";
-import type { MethodItemType } from "~/modules/shared/types";
-import type { action } from "~/routes/x+/items+/update";
-import { path } from "~/utils/path";
-import { copyToClipboard } from "~/utils/string";
 import {
   deadlineRequiresDueDate,
   deadlineTypes,
   isJobLocked
-} from "../../production.models";
-import type { JobProjectCharge } from "../../production.service";
-import type { Job } from "../../types";
+} from "~/modules/production/production.models";
+import type { JobProjectCharge } from "~/modules/production/production.service";
+import type { Job, JobMakeMethod } from "~/modules/production/types";
+import type { MethodItemType } from "~/modules/shared/types";
+import type { action } from "~/routes/x+/items+/update";
+import { path } from "~/utils/path";
+import { copyToClipboard } from "~/utils/string";
 import { getDeadlineIcon } from "./Deadline";
 
 const JobProperties = () => {
-  const { jobId } = useParams();
+  const { jobId, methodId } = useParams();
   const { t } = useLingui();
   if (!jobId) throw new Error("jobId not found");
 
   const routeData = useRouteData<{
     job: Job;
     projectCharge?: JobProjectCharge | null;
+    createdByMrp?: boolean;
     tags: { name: string }[];
     trackedEntities: Promise<{
       data: TrackedEntity[] | null;
@@ -86,6 +94,27 @@ const JobProperties = () => {
       lastReadableId: string | null;
     }>;
   }>(path.to.job(jobId));
+
+  const makeMethodData = useRouteData<{ makeMethod: JobMakeMethod }>(
+    methodId ? path.to.jobMakeMethod(jobId, methodId) : ""
+  );
+  // On a sub-assembly's page, the part and its picture are the
+  // sub-assembly's. Every other field belongs to the job.
+  const subAssembly = makeMethodData?.makeMethod?.parentMaterialId
+    ? makeMethodData.makeMethod
+    : null;
+  const part = subAssembly
+    ? {
+        itemId: subAssembly.itemId,
+        thumbnailPath:
+          subAssembly.thumbnailPath ?? subAssembly.modelUpload?.thumbnailPath,
+        modelId: subAssembly.modelUpload?.id
+      }
+    : {
+        itemId: routeData?.job?.itemId,
+        thumbnailPath: routeData?.job?.thumbnailPath,
+        modelId: routeData?.job?.modelId
+      };
 
   const unlinkDisclosure = useDisclosure();
 
@@ -209,12 +238,14 @@ const JobProperties = () => {
       ? optimisticAssignment
       : routeData?.job?.assignee;
 
-  const canUpdate = permissions.has({ "production.jobs": "Edit" });
+  const canUpdate = permissions.has(Permissions.Production.Jobs.Edit);
   const isLocked = isJobLocked(routeData?.job?.status);
   const isDisabled = !canUpdate || isLocked;
 
   return (
     <VStack
+      role="region"
+      aria-label={t`Properties`}
       spacing={4}
       className="w-96 bg-background/30 h-full overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent border-l border-border px-4 py-2 text-sm"
     >
@@ -273,15 +304,48 @@ const JobProperties = () => {
             </Tooltip>
           </HStack>
         </HStack>
-        <span className="text-sm">{routeData?.job?.jobId}</span>
-        {routeData?.job?.thumbnailPath && routeData?.job?.itemId && (
+        <ValidatedForm
+          key={part.itemId}
+          defaultValues={{ itemId: part.itemId ?? undefined }}
+          validator={z.object({
+            itemId: z.string().min(1, { message: "Item is required" })
+          })}
+          className="w-full"
+        >
+          {subAssembly ? (
+            <Item
+              name="itemId"
+              inline
+              isReadOnly
+              includeInactive
+              type={subAssembly.itemType as MethodItemType}
+            />
+          ) : (
+            <Item
+              name="itemId"
+              inline
+              isReadOnly={isDisabled}
+              type={type}
+              locationId={routeData?.job?.locationId ?? undefined}
+              validItemTypes={["Part", "Tool"]}
+              onChange={(value) => {
+                onUpdate("itemId", value?.value ?? null);
+              }}
+              onTypeChange={(value) => {
+                setType(value as MethodItemType);
+              }}
+            />
+          )}
+        </ValidatedForm>
+        {part.thumbnailPath && part.itemId && (
           <ItemThumbnailUpload
-            path={routeData.job.thumbnailPath}
-            itemId={routeData.job.itemId}
-            modelId={routeData.job.modelId}
+            path={part.thumbnailPath}
+            itemId={part.itemId}
+            modelId={part.modelId}
             isReadOnly
           />
         )}
+        <span className="text-sm">{routeData?.job?.jobId}</span>
       </VStack>
 
       <VStack spacing={2}>
@@ -312,29 +376,52 @@ const JobProperties = () => {
                         : `${trackingType} Number`;
 
                     return (
-                      <ValidatedForm
-                        key={entity.id}
-                        defaultValues={{
-                          trackingNumber
-                        }}
-                        validator={z.object({
-                          trackingNumber: zfd.text(z.string().optional())
-                        })}
-                        className="w-full"
-                      >
-                        <InputControlled
-                          name="trackingNumber"
-                          label={label}
-                          value={trackingNumber}
-                          size="sm"
-                          inline
-                          onBlur={(e) => {
-                            const next = e.target.value.trim();
-                            if (next === (trackingNumber ?? "").trim()) return;
-                            onUpdateBatchNumber(entity.id, next);
+                      <HStack key={entity.id} className="w-full" spacing={1}>
+                        <ValidatedForm
+                          defaultValues={{
+                            trackingNumber
                           }}
-                        />
-                      </ValidatedForm>
+                          validator={z.object({
+                            trackingNumber: zfd.text(z.string().optional())
+                          })}
+                          className="min-w-0 flex-1"
+                        >
+                          <InputControlled
+                            name="trackingNumber"
+                            label={label}
+                            value={trackingNumber}
+                            size="sm"
+                            inline
+                            onBlur={(e) => {
+                              const next = e.target.value.trim();
+                              if (next === (trackingNumber ?? "").trim())
+                                return;
+                              onUpdateBatchNumber(entity.id, next);
+                            }}
+                          />
+                        </ValidatedForm>
+                        {trackingType === "Serial" &&
+                          permissions.has(
+                            Permissions.Production.TraceabilityCorrections.View
+                          ) && (
+                            <Button
+                              asChild
+                              isIcon
+                              variant="ghost"
+                              size="sm"
+                              aria-label={t`Correct traceability of ${trackingNumber}`}
+                            >
+                              <Link
+                                to={path.to.jobUnitTraceability(
+                                  jobId,
+                                  entity.id
+                                )}
+                              >
+                                <LuGitPullRequestArrow />
+                              </Link>
+                            </Button>
+                          )}
+                      </HStack>
                     );
                   })}
                   {total > shown && (
@@ -432,28 +519,6 @@ const JobProperties = () => {
         isReadOnly={!canUpdate}
       />
 
-      <ValidatedForm
-        defaultValues={{ itemId: routeData?.job?.itemId ?? undefined }}
-        validator={z.object({
-          itemId: z.string().min(1, { message: "Item is required" })
-        })}
-        className="w-full"
-      >
-        <Item
-          name="itemId"
-          inline
-          isReadOnly={isDisabled}
-          type={type}
-          locationId={routeData?.job?.locationId ?? undefined}
-          validItemTypes={["Part", "Tool"]}
-          onChange={(value) => {
-            onUpdate("itemId", value?.value ?? null);
-          }}
-          onTypeChange={(value) => {
-            setType(value as MethodItemType);
-          }}
-        />
-      </ValidatedForm>
       <ValidatedForm
         defaultValues={{ quantity: routeData?.job?.quantity ?? undefined }}
         validator={z.object({
@@ -689,6 +754,11 @@ const JobProperties = () => {
           Created By
         </span>
         <EmployeeAvatar employeeId={routeData?.job?.createdBy ?? null} />
+        {routeData?.createdByMrp && (
+          <span className="text-xs text-muted-foreground">
+            {t`Made by MRP`}
+          </span>
+        )}
       </VStack>
 
       <CustomFormInlineFields

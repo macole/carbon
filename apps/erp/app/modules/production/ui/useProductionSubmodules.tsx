@@ -8,10 +8,12 @@ import {
   LuChartBarBig,
   LuChartCandlestick,
   LuChartLine,
+  LuCirclePause,
   LuCirclePlay,
   LuLayers,
   LuListChecks,
   LuListTodo,
+  LuShieldCheck,
   LuSquareChartGantt,
   LuSquareKanban,
   LuStepForward,
@@ -60,6 +62,11 @@ export default function useProductionSubmodules() {
           name: t`Time Analysis`,
           to: path.to.timeAnalysis,
           icon: <LuChartCandlestick />
+        },
+        {
+          name: t`Scrap Approvals`,
+          to: path.to.scrapApprovals,
+          icon: <LuShieldCheck />
         },
         ...(hasOeeProvider
           ? [
@@ -133,6 +140,11 @@ export default function useProductionSubmodules() {
     {
       name: t`Configure`,
       routes: [
+        {
+          name: t`Pause Reasons`,
+          to: path.to.pauseReasons,
+          icon: <LuCirclePause />
+        },
         {
           name: t`Scrap Reasons`,
           to: path.to.scrapReasons,

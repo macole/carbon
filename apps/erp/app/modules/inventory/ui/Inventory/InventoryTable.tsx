@@ -14,7 +14,7 @@ import {
   TooltipTrigger,
   VStack
 } from "@carbon/react";
-import { distinctItemText } from "@carbon/utils";
+import { distinctItemText } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useNumberFormatter } from "@react-aria/i18n";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -59,6 +59,8 @@ import { useUnitOfMeasure } from "~/components/Form/UnitOfMeasure";
 import { useFilters } from "~/components/Table/components/Filter/useFilters";
 import { useMrpScheduleDescription, useUrlParams } from "~/hooks";
 import { useNonNettableStorageUnits } from "~/hooks/useNonNettableStorageUnits";
+import { inventoryItemTypes } from "~/modules/inventory/inventory.models";
+import type { InventoryItem } from "~/modules/inventory/types";
 import {
   itemReorderingPolicies,
   itemReplenishmentSystems
@@ -70,8 +72,6 @@ import {
 import type { action as mrpAction } from "~/routes/api+/mrp";
 import type { ListItem } from "~/types";
 import { path } from "~/utils/path";
-import { inventoryItemTypes } from "../../inventory.models";
-import type { InventoryItem } from "../../types";
 
 type InventoryTableProps = {
   data: InventoryItem[];
@@ -696,7 +696,8 @@ const InventoryTable = memo(
           }
         ]}
         primaryAction={
-          <div className="flex items-center gap-2">
+          // Wraps beside an open item panel instead of widening the list past it.
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Combobox
               aria-label={t`Location`}
               asButton

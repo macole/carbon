@@ -4,7 +4,11 @@
 
 import type { ValueType } from "@carbon/ee/workflows";
 import { describe, expect, it } from "vitest";
-import { asCalendarDateTime, isWritableList, pickControl } from "./control";
+import {
+  asCalendarDateTime,
+  canClearUnavailableOption,
+  pickControl
+} from "./control";
 
 const STRING_LIST: ValueType = {
   kind: "list",
@@ -19,15 +23,6 @@ const ENTITY_LIST: ValueType = {
   of: { kind: "entity", of: "job" }
 };
 
-describe("isWritableList", () => {
-  it("is a list of plain text and nothing else", () => {
-    expect(isWritableList(STRING_LIST)).toBe(true);
-    expect(isWritableList(NUMBER_LIST)).toBe(false);
-    expect(isWritableList(ENTITY_LIST)).toBe(false);
-    expect(isWritableList({ kind: "primitive", of: "string" })).toBe(false);
-  });
-});
-
 describe("pickControl", () => {
   // Gmail's To/CC/BCC and a calendar's attendees: a person types the addresses.
   it("lets a list of plain text be written down", () => {
@@ -37,6 +32,23 @@ describe("pickControl", () => {
   it("keeps a list of records or numbers variable-only", () => {
     expect(pickControl(ENTITY_LIST, undefined, undefined)).toBe("pick");
     expect(pickControl(NUMBER_LIST, undefined, undefined)).toBe("pick");
+  });
+
+  // A person knows a job by its number, so they may choose one by hand.
+  it("lets a record named by a number be picked by hand", () => {
+    expect(
+      pickControl({ kind: "entity", of: "job" }, undefined, undefined)
+    ).toBe("literal");
+    expect(
+      pickControl({ kind: "entity", of: "salesOrder" }, undefined, undefined)
+    ).toBe("literal");
+  });
+
+  // Many jobs share an operation's description, so a list of them picks nothing.
+  it("keeps a job operation variable-only", () => {
+    expect(
+      pickControl({ kind: "entity", of: "jobOperation" }, undefined, undefined)
+    ).toBe("pick");
   });
 
   it("shows a bound variable as a chip whatever the list holds", () => {
@@ -56,13 +68,30 @@ describe("pickControl", () => {
   });
 });
 
-describe("asCalendarDateTime", () => {
-  it("reads a stored instant on the company's calendar", () => {
-    expect(asCalendarDateTime("2026-08-01T14:30:00Z", "UTC")?.toString()).toBe(
-      "2026-08-01T14:30:00"
-    );
+describe("when a picker has no choices left", () => {
+  const value = {
+    kind: "literal",
+    type: { kind: "primitive", of: "string" },
+    value: "inactive-field"
+  } as const;
+
+  it("lets the author remove the saved selection from an optional input", () => {
+    expect(canClearUnavailableOption({ value })).toBe(true);
   });
 
+  it.each([
+    { value: undefined },
+    { value, required: true },
+    { value, isReadOnly: true }
+  ])(
+    "offers no clear action for an empty, required or read-only input",
+    (input) => {
+      expect(canClearUnavailableOption(input)).toBe(false);
+    }
+  );
+});
+
+describe("asCalendarDateTime", () => {
   it("reads a legacy bare date as midnight", () => {
     expect(asCalendarDateTime("2026-08-01", "UTC")?.toString()).toBe(
       "2026-08-01T00:00:00"

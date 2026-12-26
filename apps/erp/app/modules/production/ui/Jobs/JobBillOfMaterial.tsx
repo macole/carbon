@@ -4,8 +4,9 @@
 
 "use client";
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { needsPullFrom } from "@carbon/database/strict-backflush";
-import { ValidatedForm } from "@carbon/form";
+import { useAutofillQuery, ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
   Badge,
@@ -25,12 +26,13 @@ import {
   IconButton,
   Label,
   toast,
-  toastError,
   useDebounce,
   useDisclosure,
   useViewport
 } from "@carbon/react";
-import { getItemReadableId, INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import { getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { motion } from "motion/react";
 import { nanoid } from "nanoid";
@@ -87,18 +89,18 @@ import {
   MaterialRowDetails,
   MaterialRowTitle
 } from "~/modules/items/ui/Item/MethodRow";
+import type { jobOperationValidator } from "~/modules/production/production.models";
+import {
+  jobMaterialValidator,
+  jobMaterialValidatorForReleasedJob
+} from "~/modules/production/production.models";
+import type { Job } from "~/modules/production/types";
 import type { MethodItemType, MethodType } from "~/modules/shared/types";
 import type { action as updateMaterialAction } from "~/routes/x+/job+/methods+/$jobId.material.$id";
 import type { action as createMaterialAction } from "~/routes/x+/job+/methods+/$jobId.material.new";
 import type { Item as ItemType } from "~/stores";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
-import type { jobOperationValidator } from "../../production.models";
-import {
-  jobMaterialValidator,
-  jobMaterialValidatorForReleasedJob
-} from "../../production.models";
-import type { Job } from "../../types";
 
 type Material = z.infer<typeof jobMaterialValidator> & {
   requiresBatchTracking: boolean;
@@ -324,10 +326,11 @@ const JobBillOfMaterial = ({
     jobData?.job?.status ?? ""
   );
   const isReadOnly =
-    isDisabled || !permissions.has({ "production.jobs": "Edit" });
+    isDisabled || !permissions.has(Permissions.Production.Jobs.Edit);
 
   const onToggleItem = (id: string) => {
-    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
+    if (!permissions.has(Permissions.Production.Jobs.Edit) || isDisabled)
+      return;
     setCheckedState((prev) => ({
       ...prev,
       [id]: !prev[id]
@@ -335,7 +338,8 @@ const JobBillOfMaterial = ({
   };
 
   const onAddItem = () => {
-    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
+    if (!permissions.has(Permissions.Production.Jobs.Edit) || isDisabled)
+      return;
     const materialId = nanoid();
     setSelectedItemId(materialId);
     setSearchParams({ materialId: materialId });
@@ -366,7 +370,8 @@ const JobBillOfMaterial = ({
   // One request for every saved row, so "Delete Selected" removes the checked
   // rows together rather than racing one fetcher submit per row.
   const onRemoveItems = (ids: string[]) => {
-    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
+    if (!permissions.has(Permissions.Production.Jobs.Edit) || isDisabled)
+      return;
 
     const without = <T,>(state: Record<string, T>) =>
       Object.fromEntries(
@@ -400,7 +405,8 @@ const JobBillOfMaterial = ({
   );
 
   const onReorder = (items: ItemWithData[]) => {
-    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
+    if (!permissions.has(Permissions.Production.Jobs.Edit) || isDisabled)
+      return;
 
     const newOrderState = items.reduce<OrderState>((acc, item, index) => {
       acc[item.id] = index + 1;
@@ -561,7 +567,7 @@ const JobBillOfMaterial = ({
               ref={addItemButtonRef}
               variant="secondary"
               isDisabled={
-                isDisabled || !permissions.has({ "production.jobs": "Edit" })
+                isDisabled || !permissions.has(Permissions.Production.Jobs.Edit)
               }
               onClick={onAddItem}
             >
@@ -591,7 +597,7 @@ const JobBillOfMaterial = ({
                     variant="secondary"
                     isDisabled={
                       isDisabled ||
-                      !permissions.has({ "production.jobs": "Edit" })
+                      !permissions.has(Permissions.Production.Jobs.Edit)
                     }
                     onClick={onAddItem}
                   >
@@ -720,60 +726,68 @@ function MaterialForm({
     itemTrackingType: string | null;
   } | null>(null);
 
-  const onItemChange = async (itemId: string) => {
-    if (!carbon) return;
-    if (itemId === params.itemId) {
-      toast.error(t`An item cannot be added to itself.`);
-      return;
-    }
-
-    const [item, itemCost, pickMethod] = await Promise.all([
-      carbon
-        .from("item")
-        .select(
-          "name, readableIdWithRevision, type, unitOfMeasureCode, defaultMethodType, itemTrackingType, replenishmentSystem"
-        )
-        .eq("id", itemId)
-        .eq("companyId", company.id)
-        .single(),
-      carbon.from("itemCost").select("unitCost").eq("itemId", itemId).single(),
-      carbon
-        .from("pickMethod")
-        .select("defaultStorageUnitId")
-        .eq("itemId", itemId)
-        .eq("companyId", company.id)
-        .eq("locationId", locationId!)
-        .maybeSingle()
-    ]);
-
-    if (item.error) {
-      toastError(t`Failed to load item details`, item.error);
-      return;
-    }
-
-    setItemData((d) => ({
-      ...d,
-      itemId,
-      description: item.data?.name ?? "",
-      unitCost: itemCost.data?.unitCost ?? 0,
-      unitOfMeasureCode: item.data?.unitOfMeasureCode ?? "EA",
-      methodType: item.data?.defaultMethodType ?? "Pull from Inventory",
-      requiresBatchTracking:
-        item.data?.itemTrackingType === ItemTrackingType.Batch,
+  // Picking an item fills its description, unit, method, tracking, cost and
+  // the default storage unit at the job's location.
+  const itemAutofill = useAutofillQuery({
+    key: ["job-bom-material", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const itemId = itemData.itemId;
+      const [picked, itemCost, pickMethod] = await Promise.all([
+        carbon
+          .from("item")
+          .select(
+            "name, readableIdWithRevision, type, unitOfMeasureCode, defaultMethodType, itemTrackingType, replenishmentSystem"
+          )
+          .eq("id", itemId)
+          .eq("companyId", company.id)
+          .single(),
+        carbon
+          .from("itemCost")
+          .select("unitCost")
+          .eq("itemId", itemId)
+          .single(),
+        carbon
+          .from("pickMethod")
+          .select("defaultStorageUnitId")
+          .eq("itemId", itemId)
+          .eq("companyId", company.id)
+          .eq("locationId", locationId!)
+          .maybeSingle()
+      ]);
+      if (picked.error) throw picked.error;
+      return {
+        itemId,
+        item: picked.data,
+        unitCost: itemCost.data?.unitCost ?? 0,
+        storageUnitId: pickMethod.data?.defaultStorageUnitId ?? ""
+      };
+    },
+    values: itemData,
+    fields: ({
+      item: picked,
+      unitCost,
+      storageUnitId
+    }): Partial<typeof itemData> => ({
+      description: picked.name ?? "",
+      unitCost,
+      unitOfMeasureCode: picked.unitOfMeasureCode ?? "EA",
+      methodType: picked.defaultMethodType ?? "Pull from Inventory",
+      requiresBatchTracking: picked.itemTrackingType === ItemTrackingType.Batch,
       requiresSerialTracking:
-        item.data?.itemTrackingType === ItemTrackingType.Serial,
-      storageUnitId: pickMethod.data?.defaultStorageUnitId ?? "",
-      itemReplenishmentSystem: item.data?.replenishmentSystem ?? "Buy"
-    }));
-    setChangedItemTracking({
-      itemId,
-      itemTrackingType: item.data?.itemTrackingType ?? null
-    });
-
-    if (item.data?.type) {
-      setItemType(item.data.type as MethodItemType);
+        picked.itemTrackingType === ItemTrackingType.Serial,
+      storageUnitId,
+      itemReplenishmentSystem: picked.replenishmentSystem ?? "Buy"
+    }),
+    onFill: (patch, { itemId, item: picked }) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      setChangedItemTracking({
+        itemId,
+        itemTrackingType: picked.itemTrackingType ?? null
+      });
+      if (picked.type) setItemType(picked.type as MethodItemType);
     }
-  };
+  });
 
   const sourceDisclosure = useDisclosure();
   const isReleased =
@@ -805,6 +819,7 @@ function MaterialForm({
 
   return (
     <ValidatedForm
+      data-testid={getTestId("form", "job.material")}
       action={
         temporaryItems[item.id]
           ? path.to.newJobMaterial(jobId)
@@ -849,8 +864,14 @@ function MaterialForm({
           locationId={locationId}
           validItemTypes={["Consumable", "Material", "Part"]}
           type={itemType}
+          isLoading={itemAutofill.isFetching}
           onChange={(value) => {
-            onItemChange(value?.value as string);
+            const itemId = value?.value as string;
+            if (itemId && itemId === params.itemId) {
+              toast.error(t`An item cannot be added to itself.`);
+              return;
+            }
+            setItemData((d) => ({ ...d, itemId: itemId ?? "" }));
           }}
           onTypeChange={onTypeChange}
         />
@@ -882,6 +903,9 @@ function MaterialForm({
             value={itemData.unitCost}
             minValue={0}
             formatOptions={INPUT_FORMAT.rate(baseCurrency, currencyDecimals)}
+            onChange={(newValue) =>
+              setItemData((d) => ({ ...d, unitCost: newValue }))
+            }
           />
         )}
       </div>

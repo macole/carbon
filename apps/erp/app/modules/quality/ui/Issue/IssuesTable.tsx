@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   MENU_ITEM_SHORTCUTS,
@@ -36,16 +37,16 @@ import { ConfirmDelete } from "~/components/Modals";
 import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
+import {
+  nonConformancePriority,
+  nonConformanceSource,
+  nonConformanceStatuses
+} from "~/modules/quality/quality.models";
+import type { Issue } from "~/modules/quality/types";
 import { useItems } from "~/stores/items";
 import { usePeople } from "~/stores/people";
 import type { ListItem } from "~/types";
 import { path } from "~/utils/path";
-import {
-  nonConformancePriority,
-  nonConformanceSource,
-  nonConformanceStatus
-} from "../../quality.models";
-import type { Issue } from "../../types";
 import { getPriorityIcon, getSourceIcon } from "./IssueIcons";
 import IssueStatus from "./IssueStatus";
 
@@ -76,11 +77,11 @@ const IssuesTable = memo((props: IssuesTableProps) => {
         header: t`Name`,
         cell: ({ row }) => (
           <Hyperlink to={path.to.issue(row.original.id!)}>
-            <div className="flex flex-col gap-0">
-              <span className="text-sm font-medium">
+            <div className="flex min-w-0 flex-col gap-0">
+              <span className="truncate text-sm font-medium">
                 {row.original.nonConformanceId}
               </span>
-              <span className="text-xs text-muted-foreground">
+              <span className="truncate text-xs text-muted-foreground">
                 {row.original.name}
               </span>
             </div>
@@ -101,7 +102,7 @@ const IssuesTable = memo((props: IssuesTableProps) => {
           icon: <LuCircleGauge />,
           filter: {
             type: "static",
-            options: nonConformanceStatus.map((status) => ({
+            options: nonConformanceStatuses.map((status) => ({
               label: status,
               value: status
             }))
@@ -329,7 +330,7 @@ const IssuesTable = memo((props: IssuesTableProps) => {
         <>
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.edit}
-            disabled={!permissions.has({ "quality.issues": "Edit" })}
+            disabled={!permissions.has(Permissions.Quality.Issues.Edit)}
             onClick={() => {
               navigate(`${path.to.issue(row.id!)}`);
             }}
@@ -340,7 +341,7 @@ const IssuesTable = memo((props: IssuesTableProps) => {
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
-            disabled={!permissions.has({ "quality.issues": "Full" })}
+            disabled={!permissions.has(Permissions.Quality.Issues.Full)}
             onClick={() => {
               flushSync(() => {
                 setSelectedIssue(row);
@@ -365,7 +366,7 @@ const IssuesTable = memo((props: IssuesTableProps) => {
         columns={columns}
         count={count}
         primaryAction={
-          permissions.has({ "quality.issues": "Create" }) && (
+          permissions.has(Permissions.Quality.Issues.Create) && (
             <New label={t`Issue`} to={path.to.newIssue} />
           )
         }

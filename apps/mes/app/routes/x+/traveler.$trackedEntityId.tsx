@@ -5,21 +5,21 @@
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { Button, Card, CardContent, toast } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { LuExternalLink } from "react-icons/lu";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
 import { useLoaderData, useNavigate } from "react-router";
-import { OperationsList } from "~/components";
-import { MesAppBar, MesQueueHeader } from "~/components/MesAppBar";
-import { MesEmptyState } from "~/components/MesEmptyState";
-import { userContext } from "~/context";
-import { resolveTravelerScan } from "~/services/traveler.server";
-import type { Handle } from "~/utils/handle";
-import { pageMeta } from "~/utils/meta";
-import { path, TRAVELER_PARAM } from "~/utils/path";
-import { postTravelerScan } from "~/utils/travelerScan";
+import { OperationsList } from "#/components";
+import { MesAppBar, MesQueueHeader } from "#/components/MesAppBar";
+import { MesEmptyState } from "#/components/MesEmptyState";
+import { userContext } from "#/context";
+import { resolveTravelerScan } from "#/services/traveler.server";
+import type { Handle } from "#/utils/handle";
+import { pageMeta } from "#/utils/meta";
+import { path, TRAVELER_PARAM } from "#/utils/path";
+import { postTravelerScan } from "#/utils/travelerScan";
 
 export const handle: Handle = {
   realtime: ["jobOperation"]
@@ -27,8 +27,10 @@ export const handle: Handle = {
 
 export const meta: MetaFunction = () => pageMeta("Traveler");
 
-// Read-only: a phone camera opens this page with a GET, so it never issues.
-// A scanner posts to `/x/traveler/scan` instead, which claims in one scan.
+/**
+ * Read-only: a phone camera opens this page with a GET, so it never issues.
+ * A scanner posts to `/x/traveler/scan` instead, which claims in one scan.
+ */
 export async function loader({ request, params, context }: LoaderFunctionArgs) {
   const { companyId, userId } = await authorize(request, {});
   const { locationId, effectiveUserId } = context.get(userContext) ?? {};
@@ -58,7 +60,7 @@ export default function TravelerRoute() {
       <MesAppBar title={<Trans>Traveler</Trans>} />
       <MesQueueHeader
         title={
-          result.kind === "notFound" ? (
+          result.kind === "notFound" || result.kind === "failed" ? (
             <Trans>Traveler</Trans>
           ) : (
             result.unit.readableId
@@ -72,6 +74,9 @@ export default function TravelerRoute() {
             className="h-full"
             title={t`This label does not belong to a unit in this company`}
           />
+        )}
+        {result.kind === "failed" && (
+          <MesEmptyState className="h-full" title={result.message} />
         )}
         {result.kind === "status" && (
           <MesEmptyState
@@ -105,6 +110,12 @@ export default function TravelerRoute() {
             unit={result.unit}
             options={result.options}
             auto={result.auto}
+          />
+        )}
+        {result.kind === "start" && (
+          <MesEmptyState
+            className="h-full"
+            title={t`Scan this label to start a unit for it`}
           />
         )}
         {result.kind === "refuse" && (

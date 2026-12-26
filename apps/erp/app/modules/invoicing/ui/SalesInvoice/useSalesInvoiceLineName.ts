@@ -2,11 +2,11 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { getItemReadableId } from "@carbon/utils";
+import { getItemReadableId } from "@carbon/utils/items";
 import { useLingui } from "@lingui/react/macro";
+import { isItemlessServiceLine } from "~/modules/invoicing/invoicing.models";
+import type { SalesInvoiceLine } from "~/modules/invoicing/types";
 import { useItems } from "~/stores";
-import { isItemlessServiceLine } from "../../invoicing.models";
-import type { SalesInvoiceLine } from "../../types";
 import { useRentalLineTypeLabel } from "./useRentalLineTypeLabel";
 
 /**

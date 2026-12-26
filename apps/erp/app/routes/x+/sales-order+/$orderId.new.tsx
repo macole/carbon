@@ -4,7 +4,7 @@
 
 import { authorize } from "@carbon/auth/auth.server";
 import { validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { useParams } from "react-router";
 import { useRouteData, useUser } from "~/hooks";
@@ -35,7 +35,7 @@ export async function action(args: ActionFunctionArgs) {
       : undefined,
     // The URL order, not the form's copy.
     salesOrderId: orderId,
-    customFields: setCustomFields(formData),
+    customFields: setCustomFields(formData, { isCreate: true }),
     acknowledged: formData.get("acknowledged") === "true"
   });
   // An error is toasted; the violation modal reads `violations`.

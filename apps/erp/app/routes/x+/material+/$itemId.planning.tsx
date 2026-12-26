@@ -6,9 +6,10 @@ import { respond } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import { useRouteData } from "~/hooks";
@@ -21,9 +22,10 @@ import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId, api } = await authorize(request, {
-    "parts.materials": "View"
-  });
+  const { client, companyId, userId, api } = await authorize(
+    request,
+    Permissions.Parts.Materials.View
+  );
 
   const { itemId } = params;
   if (!itemId) throw new Error("Could not find itemId");
@@ -94,8 +96,9 @@ export async function action(args: ActionFunctionArgs) {
   const { api } = await authorize(args.request);
   const result = await api.items.updateItemPlanning({
     ...input.data,
-    // the form always posts the fence: an emptied field inherits
+    // the form always posts the fence and the check: an emptied field inherits
     planningTimeFenceDays: input.data.planningTimeFenceDays ?? null,
+    deliveryDateControl: input.data.deliveryDateControl ?? null,
     itemId,
     customFields: input.formData && setCustomFields(input.formData)
   });

@@ -6,8 +6,10 @@ import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { batchTrigger } from "@carbon/jobs";
-import { datetime, redirect } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
+import { contractAutomationGate } from "~/modules/sales/sales.models";
 import type { DraftedContractInvoice } from "~/modules/sales/sales.service";
 import {
   generateContractInvoicesNow,
@@ -20,10 +22,10 @@ import { path, requestReferrer } from "~/utils/path";
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
   // Drafts sales invoices, so the invoicing permission is required too.
-  const { client, companyId, userId } = await authorize(request, {
-    "sales.serviceContracts": "Edit",
-    "invoicing.salesInvoices": "Create"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    contractAutomationGate
+  );
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
@@ -90,7 +92,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
     await batchTrigger(
       "invoice-automate",
       toAutomate.map((i) => ({
-        payload: { companyId, invoiceId: i.invoiceId, mode: i.mode }
+        payload: {
+          companyId,
+          invoiceId: i.invoiceId,
+          mode: i.mode,
+          contractId: id
+        }
       }))
     );
 

@@ -3,21 +3,25 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { ASSEMBLER_SERVICE_API_KEY, ASSEMBLER_SERVICE_URL } from "@carbon/env";
 import type { LoaderFunctionArgs } from "react-router";
 
 const NO_SIGNAL = { phase: null, done: 0, total: 0 } as const;
 
-// Polled by the assembly page while a model converts: resolves the in-flight
-// convert job for the model, then proxies the geometry service's live phase
-// (downloading / converting / uploading + byte counts for the download).
-// phase: null means no live signal — job still queued, already finished, or
-// the service doesn't track it — and the client falls back to its coarse
-// processingStatus rendering.
+/**
+ * Polled by the assembly page while a model converts: resolves the in-flight
+ * convert job for the model, then proxies the geometry service's live phase
+ * (downloading / converting / uploading + byte counts for the download).
+ * phase: null means no live signal — job still queued, already finished, or
+ * the service doesn't track it — and the client falls back to its coarse
+ * processingStatus rendering.
+ */
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "production.assemblies": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Production.Assemblies.View
+  );
   const { modelUploadId } = params;
   if (!modelUploadId) throw new Response("Not found", { status: 404 });
 

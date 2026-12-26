@@ -18,7 +18,7 @@ import {
   Thead,
   Tr
 } from "@carbon/react";
-import { toDisplayCredit, toDisplayDebit } from "@carbon/utils";
+import { toDisplayCredit, toDisplayDebit } from "@carbon/utils/accounting";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useNavigate } from "react-router";
 import { InfiniteStatus } from "~/components/Table/components/InfiniteStatus";
@@ -30,8 +30,8 @@ import type {
   AccountLedgerLine,
   AccountLedgerSummary
 } from "~/modules/accounting/types";
+import JournalEntryStatus from "~/modules/accounting/ui/JournalEntries/JournalEntryStatus";
 import { path } from "~/utils/path";
-import JournalEntryStatus from "../JournalEntries/JournalEntryStatus";
 
 type AccountLedgerDrawerProps = {
   account: {

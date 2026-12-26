@@ -4,9 +4,11 @@
 
 import { respond } from "@carbon/api/carbon.server";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
+import type { ContractBillingBasis } from "@carbon/database/contract-schedule";
+import { suggestContractType } from "@carbon/database/contract-schedule";
 import { validator } from "@carbon/form";
-import type { ContractBillingBasis } from "@carbon/utils";
-import { redirect, suggestContractType } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -44,9 +46,10 @@ export const handle: Handle = {
  *  project picked. A contract started from a customer (`?customerId=`) opens
  *  with that customer's currency and suggested type already filled in. */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "sales.serviceContracts": "Create"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Sales.ServiceContracts.Create
+  );
 
   const searchParams = new URL(request.url).searchParams;
   const billingBasis: ContractBillingBasis =
@@ -108,7 +111,9 @@ export async function action(args: ActionFunctionArgs) {
   const { api } = await authorize(args.request);
   const result = await api.sales.createContract({
     ...input.data,
-    customFields: input.formData ? setCustomFields(input.formData) : undefined
+    customFields: input.formData
+      ? setCustomFields(input.formData, { isCreate: true })
+      : undefined
   });
   if (!result.data) {
     const listPath =

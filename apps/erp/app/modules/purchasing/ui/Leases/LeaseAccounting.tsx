@@ -2,7 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useMemo } from "react";
@@ -61,7 +62,7 @@ const LeaseAccounting = ({
   const { save } = useLeaseTermSave(id);
   const isDisabled =
     lease.status !== "Draft" ||
-    !permissions.has({ "purchasing.leases": "Edit" });
+    !permissions.has(Permissions.Purchasing.Leases.Edit);
 
   return (
     <>
@@ -198,7 +199,7 @@ function LeaseAssetInputsGrid({
       value === null ? (
         <span className="text-muted-foreground">—</span>
       ) : (
-        <Money value={value} currencyCode={currencyCode} />
+        <Money value={value} currency={currencyCode} />
       ),
     [currencyCode]
   );

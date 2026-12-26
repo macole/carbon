@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Card,
   CardAction,
@@ -27,9 +28,9 @@ import { Trans, useLingui } from "@lingui/react/macro";
 import { LuEllipsisVertical, LuPencil, LuTrash } from "react-icons/lu";
 import { useNavigate } from "react-router";
 import { DateTime, New } from "~/components";
+import Money from "~/components/Money";
 import { usePermissions } from "~/hooks";
 import type { getCustomerItemRentalRates } from "~/modules/sales/sales.service";
-import RentalMoney from "~/modules/sales/ui/Rentals/RentalMoney";
 import { path } from "~/utils/path";
 
 type CustomerRentalRate = NonNullable<
@@ -48,9 +49,9 @@ const CustomerRentalRates = ({ itemId, rates }: CustomerRentalRatesProps) => {
   const { t } = useLingui();
   const navigate = useNavigate();
   const permissions = usePermissions();
-  const canCreate = permissions.has({ "sales.rentalAgreements": "Create" });
-  const canUpdate = permissions.has({ "sales.rentalAgreements": "Edit" });
-  const canDelete = permissions.has({ "sales.rentalAgreements": "Full" });
+  const canCreate = permissions.has(Permissions.Sales.RentalAgreements.Create);
+  const canUpdate = permissions.has(Permissions.Sales.RentalAgreements.Edit);
+  const canDelete = permissions.has(Permissions.Sales.RentalAgreements.Full);
 
   return (
     <Card>
@@ -107,23 +108,23 @@ const CustomerRentalRates = ({ itemId, rates }: CustomerRentalRatesProps) => {
                         : "—")}
                   </Td>
                   <Td className="text-right">
-                    <RentalMoney
+                    <Money
                       value={rate.dayRate}
-                      currencyCode={rate.currencyCode}
+                      currency={rate.currencyCode}
                       rate
                     />
                   </Td>
                   <Td className="text-right">
-                    <RentalMoney
+                    <Money
                       value={rate.weekRate}
-                      currencyCode={rate.currencyCode}
+                      currency={rate.currencyCode}
                       rate
                     />
                   </Td>
                   <Td className="text-right">
-                    <RentalMoney
+                    <Money
                       value={rate.monthRate}
-                      currencyCode={rate.currencyCode}
+                      currency={rate.currencyCode}
                       rate
                     />
                   </Td>

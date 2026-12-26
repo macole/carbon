@@ -2,14 +2,12 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-// The database reads of the accounting cutover
-// (.ai/specs/implemented/2026-10-08-accounting-cutover.md sections 3 and 4): the
-// readiness checks, the open items, the inventory and fixed assets at the
-// cutover date, and Migration Clearing. Also the two writes the wizard makes
-// before the enable: the Draft opening trial balance and the accumulated
-// depreciation of an asset. Server-only. Every function takes a Kysely handle
-// or a transaction, so the wizard loaders and the enable transaction run the
-// same reads.
+// The database reads of the accounting cutover: the readiness checks, the open
+// items, the inventory and fixed assets at the cutover date, and Migration
+// Clearing. Also the two writes the wizard makes before the enable: the Draft
+// opening trial balance and the accumulated depreciation of an asset.
+// Server-only. Every function takes a Kysely handle or a transaction, so the
+// wizard loaders and the enable transaction run the same reads.
 //
 // This file is the public entry (`@carbon/database/accounting-cutover-reads`);
 // the reads live in ./accounting-cutover/, one module per wizard step.
@@ -28,7 +26,8 @@ export {
   type CutoverInventoryItem,
   type CutoverInventoryValuedItem,
   getCutoverInventory,
-  getCutoverInventoryValuation
+  getCutoverInventoryValuation,
+  setCutoverItemCost
 } from "./accounting-cutover/inventory";
 export {
   getLegacyDocumentCounts,
@@ -48,8 +47,7 @@ export {
 export {
   ACCOUNT_DEFAULT_COLUMNS,
   ACCOUNTING_ALREADY_SET_UP,
-  type CutoverDb,
-  FEATURE_ACCOUNT_DEFAULTS
+  type CutoverDb
 } from "./accounting-cutover/shared";
 export {
   applyCarbonToOpeningTrialBalance,

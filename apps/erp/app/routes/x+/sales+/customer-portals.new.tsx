@@ -5,11 +5,13 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { upsertCustomerPortal } from "@carbon/ee/customer-portals.server";
 import { requireFeature } from "@carbon/ee/plan.server";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { datetime, redirect } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { customerPortalValidator } from "~/modules/sales/sales.models";
 import {
@@ -21,20 +23,20 @@ import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import { getParams, path, requestReferrer } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await authorize(request, { "sales.portals": "Create" });
+  await authorize(request, Permissions.Sales.Portals.Create);
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await authorize(request, {
-    "sales.portals": "Create"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Sales.Portals.Create
+  );
 
   await requireFeature({
     request,
-    client,
     companyId,
     feature: "CUSTOMER_PORTALS",
     redirectTo: path.to.customerPortals

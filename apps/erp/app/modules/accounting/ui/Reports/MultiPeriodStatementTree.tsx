@@ -6,8 +6,8 @@ import { cn } from "@carbon/react";
 import type {
   ReportColumnGranularity,
   ReportPeriodBucket
-} from "@carbon/utils";
-import { formatDate } from "@carbon/utils";
+} from "@carbon/utils/accounting";
+import { formatDate } from "@carbon/utils/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { memo, useEffect, useMemo, useRef } from "react";
@@ -27,8 +27,9 @@ import {
   useTree
 } from "~/components/TreeView";
 import { useRealtime, useUrlParams } from "~/hooks";
-import type { ChartPeriodSeries } from "../../types";
-import { NET_INCOME_ACCOUNT_ID } from "../../types";
+import type { LedgerPath } from "~/modules/accounting/accounting.utils";
+import type { ChartPeriodSeries } from "~/modules/accounting/types";
+import { NET_INCOME_ACCOUNT_ID } from "~/modules/accounting/types";
 import { reportFrameClassName, useReportColumnStep } from "./ColumnStepper";
 import { accountsToFlatTree, filterAccounts } from "./reportTree";
 import {
@@ -56,7 +57,7 @@ type MultiPeriodStatementTreeProps = {
   parentCurrency?: string | null;
   search: string;
   /** When provided, clicking a leaf account opens its ledger drill-down */
-  ledgerPath?: (accountId: string) => string;
+  ledgerPath?: LedgerPath;
 };
 
 function formatCurrency(value: number | null | undefined): string {

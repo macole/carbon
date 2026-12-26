@@ -4,11 +4,11 @@
 
 // Pure: the purchasing order drawer's open PO lines as the item planning
 // chart draws them. No JSX, no lingui — unit-tested by
-// apps/erp/test/open-orders-chart.test.ts.
+// apps/erp/app/modules/purchasing/ui/Planning/open-orders-chart.test.ts.
 
 import { chartedOrderQuantity } from "~/modules/production/ui/Planning/planning-increase";
 import { actionForOrder } from "~/modules/production/ui/Planning/planning-review";
-import type { PlannedOrder } from "../../purchasing.models";
+import type { PlannedOrder } from "~/modules/purchasing/purchasing.models";
 
 /** An existing PO line in the planned-order shape the chart reads, plus the
  *  factor between its purchase units and inventory units, and the quantity it

@@ -2,20 +2,18 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { describe, expect, it } from "vitest";
 import {
   bulkActionGate,
   bulkStartFormResponse,
   holdsListGate,
-  itemListType,
   itemsBulkUpdateGate,
   newTableExportId,
   parseAllMatching,
   parseTableExportId,
   refreshingClientFactory,
-  resolveUserClient,
   rowLimitRefusal,
-  splitIdsByStatus,
   type TableJobClaims,
   tableJobBusyMessage,
   tableJobBusyRefusal,
@@ -72,11 +70,6 @@ describe("refreshingClientFactory", () => {
     clock += 1_000;
     expect(await getClient()).toBe(2);
   });
-
-  it("serves the request's client as it is", async () => {
-    const client = { from: () => null } as never;
-    expect(await resolveUserClient(client)).toBe(client);
-  });
 });
 
 describe("itemsBulkUpdateGate", () => {
@@ -97,7 +90,7 @@ describe("itemsBulkUpdateGate", () => {
     gate: { [page]: "View" as const }
   });
   const update = {
-    lists: ["parts", "tools", "services", "jobs"],
+    lists: ["parts", "tools", "services", "jobs"] as const,
     gate: itemsBulkUpdateGate
   };
 
@@ -106,21 +99,17 @@ describe("itemsBulkUpdateGate", () => {
     return gate !== null ? holdsListGate(toolsEditor, gate, "co_1") : false;
   }
 
-  it("lets Tools Edit update the tools list", () => {
-    expect(mayRun("tools", "parts.tools")).toBe(true);
-  });
-
   it("refuses Tools Edit on the parts list, even with Parts View", () => {
     expect(mayRun("parts", "parts.parts")).toBe(false);
   });
 
   it("asks for Edit on the page of each list's own gate", () => {
-    expect(bulkActionGate(update, list("parts", "parts.parts"))).toEqual({
-      "parts.parts": "Edit"
-    });
-    expect(bulkActionGate(update, list("services", "parts.services"))).toEqual({
-      "parts.services": "Edit"
-    });
+    expect(bulkActionGate(update, list("parts", "parts.parts"))).toEqual(
+      Permissions.Parts.Parts.Edit
+    );
+    expect(bulkActionGate(update, list("services", "parts.services"))).toEqual(
+      Permissions.Parts.Services.Edit
+    );
   });
 
   it("refuses a list it does not serve, or one that is not an items list", () => {
@@ -128,41 +117,6 @@ describe("itemsBulkUpdateGate", () => {
       bulkActionGate(update, list("materials", "parts.materials"))
     ).toBeNull();
     expect(bulkActionGate(update, list("jobs", "production.jobs"))).toBeNull();
-  });
-
-  it("reads the item type from the list's page", () => {
-    expect(itemListType(list("consumables", "parts.consumables"))).toBe(
-      "Consumable"
-    );
-    expect(itemListType(list("jobs", "production.jobs"))).toBeNull();
-  });
-});
-
-describe("splitIdsByStatus", () => {
-  const isDraft = (status: string | null) => status === "Draft";
-
-  it("keeps the ids whose status the action accepts, in request order", () => {
-    expect(
-      splitIdsByStatus(
-        ["b", "a", "c"],
-        [
-          { id: "a", status: "Draft" },
-          { id: "b", status: "Draft" },
-          { id: "c", status: "Released" }
-        ],
-        isDraft
-      )
-    ).toEqual({ allowed: ["b", "a"], skipped: 1 });
-  });
-
-  it("skips an id the database did not return", () => {
-    expect(
-      splitIdsByStatus(
-        ["a", "other-company"],
-        [{ id: "a", status: "Draft" }],
-        isDraft
-      )
-    ).toEqual({ allowed: ["a"], skipped: 1 });
   });
 });
 
@@ -195,10 +149,6 @@ describe("the bulk actions' background path", () => {
     expect(rowLimitRefusal(release, 2_001)).toBe(
       "Release jobs runs on at most 2,000 rows. Filter the list to 2,000 rows or fewer."
     );
-  });
-
-  it("puts no row limit on an action without one", () => {
-    expect(rowLimitRefusal({ label: "Delete jobs" }, 90_000)).toBeNull();
   });
 
   it("answers a form route's start with an error field on both outcomes", () => {

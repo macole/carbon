@@ -2,14 +2,12 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
-import { applyRate, round } from "@carbon/utils";
+import { applyRate, round } from "@carbon/database/precision";
 
 // The pure contract financing engine: the SF 1443 progress payment request,
 // the performance-based payment request and the liquidation of a delivery
 // invoice. It reads nothing: `loaders.server.ts` builds its input and
 // `service.server.ts` writes its output.
-// Spec: .ai/specs/2026-10-12-wbs-interop-and-contract-financing.md (Phase B)
-// Research: .ai/research/wbs-interop-and-contract-financing.md (SF 1443 lines)
 
 /** Every SF 1443 amount is whole dollars. */
 export const SF1443_WHOLE_DOLLAR_SCALE = 0;

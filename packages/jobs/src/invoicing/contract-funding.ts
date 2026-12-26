@@ -6,17 +6,15 @@
 // from the recurring billing job. A notice goes out once per threshold per
 // funded cost: the line stores the funded cost each notice went out for, so a
 // funding change starts a new cycle.
-// Plan: .ai/plans/2026-10-09-project-billing-phase-4a.md (Task 13, P12–P14).
 
 import type { Kysely, KyselyDatabase } from "@carbon/database/client";
+import { formatDate } from "@carbon/utils/date";
+import { formatMoney, formatPercent } from "@carbon/utils/format";
 import {
   estimateAtCompletion,
-  formatDate,
-  formatMoney,
-  formatPercent,
   fundingNotice,
   sumSubtree
-} from "@carbon/utils";
+} from "@carbon/utils/project-billing";
 import { sql } from "kysely";
 
 const LOCALE = "en-US";
@@ -99,7 +97,7 @@ export function buildFundingNotices(
       override: null
     };
     const eac = estimateAtCompletion(cost);
-    // The plan caps the expected cost only when the subtree has one (P14).
+    // The plan caps the expected cost only when the subtree has one.
     const remainingPlan =
       cost.plan > 0 || cost.override !== null
         ? Math.max(eac - position.incurred, 0)

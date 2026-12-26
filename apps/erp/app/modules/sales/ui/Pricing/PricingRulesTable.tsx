@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   HStack,
@@ -34,19 +35,20 @@ import { CustomerAvatar, Hyperlink, New, Table } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
 import { useCustomerTypes } from "~/components/Form/CustomerType";
 import { useItemPostingGroups } from "~/components/Form/ItemPostingGroup";
+import Money from "~/components/Money";
 import type { InfiniteOptions } from "~/components/Table";
 import {
-  useCurrencyFormatter,
   useDateFormatter,
   usePercentFormatter,
   usePermissions,
-  useUrlParams
+  useUrlParams,
+  useBaseCurrency
 } from "~/hooks";
+import { pricingRuleTypes } from "~/modules/sales/sales.models";
+import type { PricingRule } from "~/modules/sales/types";
 import { useCustomers } from "~/stores/customers";
 import { useItems } from "~/stores/items";
 import { path } from "~/utils/path";
-import { pricingRuleTypes } from "../../sales.models";
-import type { PricingRule } from "../../types";
 
 type PricingRulesTableProps = {
   data: PricingRule[];
@@ -68,10 +70,10 @@ const PricingRulesTable = memo((props: PricingRulesTableProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
   const { formatDate } = useDateFormatter();
-  const canCreate = permissions.has({ "sales.pricingRules": "Create" });
-  const canUpdate = permissions.has({ "sales.pricingRules": "Edit" });
-  const canDelete = permissions.has({ "sales.pricingRules": "Full" });
-  const currencyFormatter = useCurrencyFormatter();
+  const canCreate = permissions.has(Permissions.Sales.PricingRules.Create);
+  const canUpdate = permissions.has(Permissions.Sales.PricingRules.Edit);
+  const canDelete = permissions.has(Permissions.Sales.PricingRules.Full);
+  const baseCurrency = useBaseCurrency();
   const percentFormatter = usePercentFormatter();
   const fetcher = useFetcher();
   const [customers] = useCustomers();
@@ -123,7 +125,9 @@ const PricingRulesTable = memo((props: PricingRulesTableProps) => {
               {amountType === "Percentage" ? (
                 <span>{percentFormatter.format(amount)}</span>
               ) : (
-                <span>{currencyFormatter.format(amount)}</span>
+                <span>
+                  <Money value={amount} currency={baseCurrency} />
+                </span>
               )}
               {ruleType === "Discount" ? <LuArrowDown /> : <LuArrowUp />}
             </Badge>
@@ -318,7 +322,7 @@ const PricingRulesTable = memo((props: PricingRulesTableProps) => {
           }
 
           return (
-            <HStack spacing={1} className="flex-wrap">
+            <HStack spacing={1}>
               {groupLabel && <Enumerable value={groupLabel} />}
               {itemIds[0] && (
                 <Badge variant="outline">
@@ -329,7 +333,7 @@ const PricingRulesTable = memo((props: PricingRulesTableProps) => {
                 <Popover>
                   <PopoverTrigger
                     aria-label={t`More items for ${row.original.name}: ${remainingItems.length}`}
-                    className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Badge variant="secondary" className="cursor-pointer">
                       +{remainingItems.length}
@@ -419,7 +423,6 @@ const PricingRulesTable = memo((props: PricingRulesTableProps) => {
     ];
     return defaultColumns;
   }, [
-    currencyFormatter,
     customers,
     customerTypes,
     itemPostingGroups,
@@ -427,7 +430,8 @@ const PricingRulesTable = memo((props: PricingRulesTableProps) => {
     params,
     percentFormatter,
     t,
-    formatDate
+    formatDate,
+    baseCurrency
   ]);
 
   const renderContextMenu = useCallback(

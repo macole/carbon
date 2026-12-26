@@ -3,15 +3,13 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { Database } from "@carbon/database";
-import {
-  DEFAULT_LABEL_DPI,
-  datetime,
-  type LabelDpi,
-  searchFilter
-} from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { DEFAULT_LABEL_DPI, type LabelDpi } from "@carbon/utils/labels";
+import { searchFilter } from "@carbon/utils/supabase";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { LabelTemplateType } from "./registry";
 import type {
+  PrinterChoice,
   PrinterRoute,
   PrintingSettings,
   PrintJobContentType,
@@ -205,6 +203,28 @@ export async function getPrinterRoutes(
     ...result,
     // "format" is text in the DB but constrained to 'zpl' | 'pdf' by a CHECK
     data: result.data as PrinterRoute[] | null
+  };
+}
+
+/**
+ * Every printer of the company as the app shells hand it to the browser:
+ * only what picking one needs, never `printerUrl` (an internal host, sometimes
+ * with credentials). Read as the system, so it skips Settings › Printing.
+ */
+export async function getPrinterChoices(
+  client: SupabaseClient<Database>,
+  companyId: string
+) {
+  const result = await client
+    .from("printerRoute")
+    .select("id, name, format, locationId, mediaSizeId, dpi")
+    .eq("companyId", companyId)
+    .order("name");
+
+  return {
+    ...result,
+    // "format" is text in the DB but constrained to 'zpl' | 'pdf' by a CHECK
+    data: result.data as PrinterChoice[] | null
   };
 }
 

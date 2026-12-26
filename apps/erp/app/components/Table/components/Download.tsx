@@ -16,10 +16,10 @@ import { useNumberFormatter } from "@react-aria/i18n";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { LuDownload } from "react-icons/lu";
 import { useLocation } from "react-router";
+import { BROWSER_ROW_LIMIT } from "~/components/Table/infiniteRowsStore";
+import { selectExportColumns } from "~/components/Table/utils";
 import { useCustomers, useItems, usePeople, useSuppliers } from "~/stores";
 import { path } from "~/utils/path";
-import { BROWSER_ROW_LIMIT } from "../infiniteRowsStore";
-import { selectExportColumns } from "../utils";
 import { useTableJobRefusalMessage } from "./SelectAllMatching";
 
 /** An infinite list's export: the rows the browser has not loaded yet. */
@@ -138,7 +138,9 @@ export function useCsvDownload({
             search,
             columns: exportColumns.map((key) => ({
               key,
-              label: columnAccessors[key]
+              label: columnAccessors[key],
+              // The server checks the list can write this column's value.
+              computed: key in exportValues
             }))
           }),
           credentials: "include"
@@ -157,7 +159,7 @@ export function useCsvDownload({
         toast.error(failed);
       }
     },
-    [t, refusalMessage, search, exportColumns, columnAccessors]
+    [t, refusalMessage, search, exportColumns, columnAccessors, exportValues]
   );
 
   const onClick = useCallback(async () => {

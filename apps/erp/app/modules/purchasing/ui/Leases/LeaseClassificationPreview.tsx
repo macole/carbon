@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   Button,
@@ -14,13 +15,13 @@ import {
   Thead,
   Tr
 } from "@carbon/react";
-import { formatPercent } from "@carbon/utils";
+import { formatPercent } from "@carbon/utils/format";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import type { ReactNode } from "react";
 import { LuCircleCheck, LuCircleMinus } from "react-icons/lu";
 import Money from "~/components/Money";
-import { useDrawerItem, usePermissions } from "~/hooks";
+import { useDrawerItem, usePermissions, useBaseCurrency } from "~/hooks";
 import {
   LeaseClassificationOverrideModal,
   RemoveClassificationOverride
@@ -102,6 +103,7 @@ export function LeaseClassificationPreview({
   payments,
   policy
 }: LeaseClassificationPreviewProps) {
+  const baseCurrency = useBaseCurrency();
   const { t } = useLingui();
   const { locale } = useLocale();
   const permissions = usePermissions();
@@ -118,7 +120,7 @@ export function LeaseClassificationPreview({
   const percent = (value: number) => formatPercent(value / 100, locale);
   const canOverride =
     lease.status === "Draft" &&
-    permissions.has({ "accounting.leases": "Edit" });
+    permissions.has(Permissions.Accounting.Leases.Edit);
   const isSingle = assets.length === 1;
 
   if (!lease.endDate) {
@@ -339,7 +341,7 @@ export function LeaseClassificationPreview({
               <Td className="text-right">
                 <Money
                   value={asset.preview.pvPayments}
-                  currencyCode={lease.currencyCode}
+                  currency={lease.currencyCode ?? baseCurrency}
                 />
               </Td>
               {canOverride && (

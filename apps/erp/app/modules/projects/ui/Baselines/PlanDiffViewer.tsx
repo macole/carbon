@@ -4,6 +4,7 @@
 
 import {
   IconButton,
+  MoneyText,
   Select,
   SelectContent,
   SelectItem,
@@ -11,7 +12,7 @@ import {
   SelectValue,
   VStack
 } from "@carbon/react";
-import { getItemReadableId } from "@carbon/utils";
+import { getItemReadableId } from "@carbon/utils/items";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
 import { useMemo } from "react";
@@ -25,17 +26,20 @@ import {
   useQuantityFormatter,
   useRouteData
 } from "~/hooks";
-import type { DiffEntry } from "~/modules/shared/diff";
-import { useItems } from "~/stores";
-import { path } from "~/utils/path";
 import type {
   PlanRow,
   ProjectPlanDiff,
   ProjectPlanSnapshotKey,
   ProjectPlanTable
-} from "../../projects.models";
-import { buildElementTree, CURRENT_PLAN } from "../../projects.models";
-import type { ProjectBaselineListItem } from "../../types";
+} from "~/modules/projects/projects.models";
+import {
+  buildElementTree,
+  CURRENT_PLAN
+} from "~/modules/projects/projects.models";
+import type { ProjectBaselineListItem } from "~/modules/projects/types";
+import type { DiffEntry } from "~/modules/shared/shared.utils";
+import { useItems } from "~/stores";
+import { path } from "~/utils/path";
 
 type Entry = DiffEntry<PlanRow>;
 type LineKey = Exclude<ProjectPlanSnapshotKey, "elements">;
@@ -236,7 +240,9 @@ export function PlanDiffGroups({
       return laborCategoryNames[String(value)] ?? t`Unknown labor category`;
     }
     if (LINKED_FIELDS.has(field)) return t`Linked`;
-    if (MONEY_FIELDS.has(field)) return formatMoney.format(Number(value));
+    if (MONEY_FIELDS.has(field)) {
+      return <MoneyText value={Number(value)} formatter={formatMoney} />;
+    }
     if (QUANTITY_FIELDS.has(field)) return formatQuantity(Number(value));
     if (PERCENT_FIELDS.has(field)) return formatPercent.format(Number(value));
     if (DATE_FIELDS.has(field)) return formatDate(String(value));

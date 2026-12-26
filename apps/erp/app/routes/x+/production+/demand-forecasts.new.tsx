@@ -4,9 +4,10 @@
 
 import { respond } from "@carbon/api/carbon.server";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { useRouteData, useRouteDialog } from "@carbon/react";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import {
   demandProjectionValidator,
@@ -23,14 +24,16 @@ import { path } from "~/utils/path";
 const WEEKS_TO_PROJECT = 52;
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "production.demandForecasts": "Create"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Production.DemandForecasts.Create
+  );
 
   // No location yet — it is picked in the form — so the week grid anchors on
   // the company calendar.
   const periods = await getOrCreatePeriods(
     getDatabaseClient(),
+    companyId,
     datetime.today(await getCompanyTimeZone(client, companyId)),
     WEEKS_TO_PROJECT
   );

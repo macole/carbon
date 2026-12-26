@@ -6,7 +6,7 @@
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { CarbonEdition, ERP_URL, getAppUrl, getEnv } from "@carbon/env";
 import { getLogger } from "@carbon/logger";
-import { Edition } from "@carbon/utils";
+import { Edition } from "@carbon/utils/types";
 import { requireEntitlement } from "../entitlements.server";
 import {
   patchIntegrationState,
@@ -66,7 +66,7 @@ export async function ensureSenseWebhook(
   }
 
   const serviceRole = getCarbonServiceRole();
-  await requireEntitlement(serviceRole, companyId, "INTEGRATIONS");
+  await requireEntitlement(companyId, "INTEGRATIONS");
 
   const row = await serviceRole
     .from("companyIntegration")

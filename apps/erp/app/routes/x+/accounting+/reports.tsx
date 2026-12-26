@@ -5,6 +5,7 @@
 import { assertIsPost, error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import {
   Badge,
@@ -28,10 +29,12 @@ import {
   LuBookOpen,
   LuBoxes,
   LuBriefcase,
+  LuFactory,
   LuFileSpreadsheet,
   LuGauge,
   LuHandCoins,
   LuPin,
+  LuReceipt,
   LuRecycle,
   LuScale,
   LuSearch,
@@ -51,6 +54,8 @@ import { PinnedCard, PinToggle } from "~/components/ReportPin";
 import { useDrawerItem } from "~/hooks";
 import { reportPinValidator } from "~/modules/accounting/accounting.models";
 import { upsertReportPin } from "~/modules/accounting/accounting.service";
+import { reportViewPath } from "~/modules/accounting/ui/Reports/CloseReports/closeReportLinks";
+import { useCanReadLedger } from "~/modules/accounting/ui/Reports/useLedgerPath";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
@@ -64,9 +69,10 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { companyId, userId, api } = await authorize(request, {
-    "accounting.reporting": "View"
-  });
+  const { companyId, userId, api } = await authorize(
+    request,
+    Permissions.Accounting.Reporting.View
+  );
 
   const [pins, savedViews] = await Promise.all([
     api.accounting.getReportPins({}),
@@ -82,9 +88,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "accounting.reporting": "View"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Accounting.Reporting.View
+  );
 
   const validation = await validator(reportPinValidator).validate(
     await request.formData()
@@ -135,184 +142,204 @@ export default function ReportsIndexRoute() {
   const [search, setSearch] = useState("");
   const viewPendingDelete = useDrawerItem<SavedView>();
   const pinFetcher = useFetcher<typeof action>();
+  const canReadLedger = useCanReadLedger();
 
   // The core financial statements default to pinned; users can pin/unpin from
   // the cards and list rows below (persisted per user + company).
   const reports = useMemo<ReportDefinition[]>(
-    () => [
-      {
-        key: "income-statement",
-        name: t`Income Statement`,
-        description: t`Revenue and expenses over a period`,
-        to: path.to.incomeStatement,
-        icon: LuTrendingUp,
-        category: t`Financial Statements`,
-        defaultPinned: true
-      },
-      {
-        key: "executive-pnl",
-        name: t`Executive P&L`,
-        description: t`Condensed P&L with margins and key subtotals`,
-        to: path.to.executivePnl,
-        icon: LuBriefcase,
-        category: t`Financial Statements`,
-        defaultPinned: false
-      },
-      {
-        key: "balance-sheet",
-        name: t`Balance Sheet`,
-        description: t`Assets, liabilities and equity as of a date`,
-        to: path.to.balanceSheet,
-        icon: LuScale,
-        category: t`Financial Statements`,
-        defaultPinned: true
-      },
-      {
-        key: "tax-liability",
-        name: t`Tax Liability`,
-        description: t`Tax collected and recoverable by authority, and the net due`,
-        to: path.to.taxLiability,
-        icon: LuFileSpreadsheet,
-        category: t`Close Reports`,
-        defaultPinned: false
-      },
-      {
-        key: "trial-balance",
-        name: t`Trial Balance`,
-        description: t`Account balances with debits and credits`,
-        to: path.to.trialBalance,
-        icon: LuFileSpreadsheet,
-        category: t`Close Reports`,
-        defaultPinned: true
-      },
-      {
-        key: "general-ledger",
-        name: t`General Ledger`,
-        description: t`Every posted journal line in a period`,
-        to: path.to.generalLedger,
-        icon: LuBookOpen,
-        category: t`Close Reports`,
-        defaultPinned: false
-      },
-      {
-        key: "inventory-valuation",
-        name: t`Inventory Valuation`,
-        description: t`On-hand value by location or item, with GL tie-out`,
-        to: path.to.inventoryValuation,
-        icon: LuBoxes,
-        category: t`Close Reports`,
-        defaultPinned: false
-      },
-      {
-        key: "revenue-waterfall",
-        name: t`Deferred Revenue Waterfall`,
-        description: t`When deferred, accrued and lease-interest revenue will be recognized`,
-        to: path.to.revenueWaterfall,
-        icon: LuFileSpreadsheet,
-        category: t`Close Reports`,
-        defaultPinned: false
-      },
-      {
-        key: "lease-net-investment",
-        name: t`Net Investment in Leases`,
-        description: t`Sales-type lease balances, the next interest and payments due by fiscal year`,
-        to: path.to.leaseNetInvestment,
-        icon: LuScale,
-        category: t`Close Reports`,
-        defaultPinned: false
-      },
-      {
-        key: "lease-liabilities",
-        name: t`Lease Liabilities`,
-        description: t`Lessee lease balances, maturity analysis and lease cost`,
-        to: path.to.leaseLiabilities,
-        icon: LuScale,
-        category: t`Close Reports`,
-        defaultPinned: false
-      },
-      {
-        key: "revenue",
-        name: t`Revenue`,
-        description: t`Slice revenue by customer, customer type, or any dimension`,
-        to: path.to.analyticsReport("revenue"),
-        icon: LuUsers,
-        category: t`Analytics`,
-        defaultPinned: false
-      },
-      {
-        key: "expenses",
-        name: t`Expenses`,
-        description: t`Slice expenses by location, cost center, or any dimension`,
-        to: path.to.analyticsReport("expenses"),
-        icon: LuTruck,
-        category: t`Analytics`,
-        defaultPinned: false
-      },
-      {
-        key: "purchases",
-        name: t`Purchases`,
-        description: t`Spend by supplier, item, or category — your biggest cost drivers`,
-        to: path.to.purchasesReport,
-        icon: LuHandCoins,
-        category: t`Analytics`,
-        defaultPinned: false
-      },
-      {
-        key: "assets",
-        name: t`Assets`,
-        description: t`Slice asset activity by location, item, or any dimension`,
-        to: path.to.analyticsReport("assets"),
-        icon: LuBanknote,
-        category: t`Analytics`,
-        defaultPinned: false
-      },
-      {
-        key: "inventory-change",
-        name: t`Inventory`,
-        description: t`What drove inventory up or down, by any dimension`,
-        to: path.to.analyticsReport("inventory-change"),
-        icon: LuArrowUpDown,
-        category: t`Analytics`,
-        defaultPinned: false
-      },
-      {
-        key: "rental-utilization",
-        name: t`Rental Utilization`,
-        description: t`Time and dollar utilization of the rental fleet by asset and class`,
-        to: path.to.rentalUtilization,
-        icon: LuGauge,
-        category: t`Analytics`,
-        defaultPinned: false
-      },
-      {
-        key: "scrap",
-        name: t`Scrap`,
-        description: t`Biggest causes of scrap by reason, item, or work center`,
-        to: path.to.analyticsReport("scrap"),
-        icon: LuRecycle,
-        category: t`Analytics`,
-        defaultPinned: false
-      },
-      {
-        key: "ar-aging",
-        name: t`AR Aging`,
-        description: t`Open receivables by customer and age`,
-        to: path.to.arAging,
-        icon: LuHandCoins,
-        category: t`Aging`,
-        defaultPinned: false
-      },
-      {
-        key: "ap-aging",
-        name: t`AP Aging`,
-        description: t`Open payables by supplier and age`,
-        to: path.to.apAging,
-        icon: LuBanknote,
-        category: t`Aging`,
-        defaultPinned: false
-      }
-    ],
-    [t]
+    () =>
+      [
+        {
+          key: "income-statement",
+          name: t`Income Statement`,
+          description: t`Revenue and expenses over a period`,
+          to: path.to.incomeStatement,
+          icon: LuTrendingUp,
+          category: t`Financial Statements`,
+          defaultPinned: true
+        },
+        {
+          key: "executive-pnl",
+          name: t`Executive P&L`,
+          description: t`Condensed P&L with margins and key subtotals`,
+          to: path.to.executivePnl,
+          icon: LuBriefcase,
+          category: t`Financial Statements`,
+          defaultPinned: false
+        },
+        {
+          key: "balance-sheet",
+          name: t`Balance Sheet`,
+          description: t`Assets, liabilities and equity as of a date`,
+          to: path.to.balanceSheet,
+          icon: LuScale,
+          category: t`Financial Statements`,
+          defaultPinned: true
+        },
+        {
+          key: "tax-liability",
+          name: t`Tax Liability`,
+          description: t`Tax collected and recoverable by authority, and the net due`,
+          to: path.to.taxLiability,
+          icon: LuFileSpreadsheet,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "trial-balance",
+          name: t`Trial Balance`,
+          description: t`Account balances with debits and credits`,
+          to: path.to.trialBalance,
+          icon: LuFileSpreadsheet,
+          category: t`Close Reports`,
+          defaultPinned: true
+        },
+        {
+          key: "general-ledger",
+          name: t`General Ledger`,
+          description: t`Every posted journal line in a period`,
+          to: path.to.generalLedger,
+          icon: LuBookOpen,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "sales-detail",
+          name: t`Sales Detail`,
+          description: t`Every invoice and memo line posted in a period, with GL tie-out`,
+          to: path.to.salesDetailReport,
+          icon: LuReceipt,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "production",
+          name: t`Production`,
+          description: t`Opening to closing work in progress by job, with GL tie-out`,
+          to: path.to.productionReport,
+          icon: LuFactory,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "inventory-valuation",
+          name: t`Inventory Valuation`,
+          description: t`On-hand value by location or item, with GL tie-out`,
+          to: path.to.inventoryValuation,
+          icon: LuBoxes,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "revenue-waterfall",
+          name: t`Deferred Revenue Waterfall`,
+          description: t`When deferred, accrued and lease-interest revenue will be recognized`,
+          to: path.to.revenueWaterfall,
+          icon: LuFileSpreadsheet,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "lease-net-investment",
+          name: t`Net Investment in Leases`,
+          description: t`Sales-type lease balances, the next interest and payments due by fiscal year`,
+          to: path.to.leaseNetInvestment,
+          icon: LuScale,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "lease-liabilities",
+          name: t`Lease Liabilities`,
+          description: t`Lessee lease balances, maturity analysis and lease cost`,
+          to: path.to.leaseLiabilities,
+          icon: LuScale,
+          category: t`Close Reports`,
+          defaultPinned: false
+        },
+        {
+          key: "revenue",
+          name: t`Revenue`,
+          description: t`Slice revenue by customer, customer type, or any dimension`,
+          to: path.to.analyticsReport("revenue"),
+          icon: LuUsers,
+          category: t`Analytics`,
+          defaultPinned: false
+        },
+        {
+          key: "expenses",
+          name: t`Expenses`,
+          description: t`Slice expenses by location, cost center, or any dimension`,
+          to: path.to.analyticsReport("expenses"),
+          icon: LuTruck,
+          category: t`Analytics`,
+          defaultPinned: false
+        },
+        {
+          key: "purchases",
+          name: t`Purchases`,
+          description: t`Spend by supplier, item, or category — your biggest cost drivers`,
+          to: path.to.purchasesReport,
+          icon: LuHandCoins,
+          category: t`Analytics`,
+          defaultPinned: false
+        },
+        {
+          key: "assets",
+          name: t`Assets`,
+          description: t`Slice asset activity by location, item, or any dimension`,
+          to: path.to.analyticsReport("assets"),
+          icon: LuBanknote,
+          category: t`Analytics`,
+          defaultPinned: false
+        },
+        {
+          key: "inventory-change",
+          name: t`Inventory`,
+          description: t`What drove inventory up or down, by any dimension`,
+          to: path.to.analyticsReport("inventory-change"),
+          icon: LuArrowUpDown,
+          category: t`Analytics`,
+          defaultPinned: false
+        },
+        {
+          key: "rental-utilization",
+          name: t`Rental Utilization`,
+          description: t`Time and dollar utilization of the rental fleet by asset and class`,
+          to: path.to.rentalUtilization,
+          icon: LuGauge,
+          category: t`Analytics`,
+          defaultPinned: false
+        },
+        {
+          key: "scrap",
+          name: t`Scrap`,
+          description: t`Biggest causes of scrap by reason, item, or work center`,
+          to: path.to.analyticsReport("scrap"),
+          icon: LuRecycle,
+          category: t`Analytics`,
+          defaultPinned: false
+        },
+        {
+          key: "ar-aging",
+          name: t`AR Aging`,
+          description: t`Open receivables by customer and age`,
+          to: path.to.arAging,
+          icon: LuHandCoins,
+          category: t`Aging`,
+          defaultPinned: false
+        },
+        {
+          key: "ap-aging",
+          name: t`AP Aging`,
+          description: t`Open payables by supplier and age`,
+          to: path.to.apAging,
+          icon: LuBanknote,
+          category: t`Aging`,
+          defaultPinned: false
+        }
+      ].filter((report) => report.key !== "general-ledger" || canReadLedger),
+    [canReadLedger, t]
   );
 
   // Persisted overrides + optimistic in-flight toggle
@@ -415,7 +442,7 @@ export default function ReportsIndexRoute() {
               {pinnedViews.map((view) => (
                 <PinnedCard
                   key={view.id}
-                  to={`${path.to.analyticsReport(view.reportKey)}?view=${view.id}`}
+                  to={reportViewPath(view)}
                   icon={LuBookmark}
                   name={view.name}
                   pinned
@@ -429,8 +456,8 @@ export default function ReportsIndexRoute() {
         )}
 
         {categories.map(([category, categoryReports]) => {
-          // Saved pivot views belong to a report card (by reportKey); show them
-          // directly beneath the category that hosts that card (Analytics).
+          // Saved views belong to a report card (by reportKey); show them
+          // directly beneath the category that hosts that card.
           const categoryViews = savedViews.filter((view) =>
             categoryReports.some((report) => report.key === view.reportKey)
           );
@@ -488,7 +515,7 @@ export default function ReportsIndexRoute() {
                       >
                         <LuBookmark className="h-4 w-4 shrink-0 text-muted-foreground" />
                         <PrefetchLink
-                          to={`${path.to.analyticsReport(view.reportKey)}?view=${view.id}`}
+                          to={reportViewPath(view)}
                           className="text-sm font-medium outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
                         >
                           {view.name}

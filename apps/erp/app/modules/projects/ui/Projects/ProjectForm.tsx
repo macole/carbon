@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -21,6 +22,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { useFetcher } from "react-router";
@@ -43,19 +45,20 @@ import {
   TextArea
 } from "~/components/Form";
 import { usePermissions, useUser } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   costObjectivesForTreatment,
-  projectCostTreatments,
+  type ProjectCostTreatment,
   projectElementPriorities,
   projectValidator,
   suggestProjectIdentifier
-} from "../../projects.models";
+} from "~/modules/projects/projects.models";
 import {
   getCipFixedAssetClasses,
   getPlanningGroupsList
-} from "../../projects.utils";
-import { useGovernmentContracting } from "../useGovernmentContracting";
+} from "~/modules/projects/projects.utils";
+import { useCostTreatments } from "~/modules/projects/ui/useCostTreatments";
+import { useGovernmentContracting } from "~/modules/projects/ui/useGovernmentContracting";
+import { path } from "~/utils/path";
 
 type ProjectFormValues = z.infer<typeof projectValidator>;
 
@@ -107,8 +110,8 @@ const ProjectForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const canSave = isEditing
-    ? permissions.has({ "projects.projects": "Edit" })
-    : permissions.has({ "projects.projects": "Create" });
+    ? permissions.has(Permissions.Projects.Projects.Edit)
+    : permissions.has(Permissions.Projects.Projects.Create);
 
   const [name, setName] = useState(initialValues.name ?? "");
   const [identifier, setIdentifier] = useState(initialValues.identifier ?? "");
@@ -121,7 +124,8 @@ const ProjectForm = ({
       ? suggestProjectIdentifier(name)
       : "";
 
-  const [costTreatment, setCostTreatment] = useState<string>(
+  const costTreatments = useCostTreatments();
+  const [costTreatment, setCostTreatment] = useState<ProjectCostTreatment>(
     initialValues.costTreatment
   );
   // Only the user's pick is state. Until they pick, the saved objective shows,
@@ -151,10 +155,6 @@ const ProjectForm = ({
     isEditing && hasPlanningGroups && projectStock
   );
 
-  const treatmentOptions = projectCostTreatments.map((treatment) => ({
-    label: treatment,
-    value: treatment
-  }));
   const priorityOptions = projectElementPriorities.map((priority) => ({
     label: priority,
     value: priority
@@ -189,9 +189,12 @@ const ProjectForm = ({
       name="costTreatment"
       label={t`Cost Treatment`}
       termId="cost-treatment"
-      options={treatmentOptions}
+      options={costTreatments.options}
       value={costTreatment}
-      onChange={(option) => setCostTreatment(option?.value ?? "")}
+      helperText={costTreatments.description(costTreatment)}
+      onChange={(option) => {
+        if (option) setCostTreatment(option.value as ProjectCostTreatment);
+      }}
     />
   );
   const cipClassField = (
@@ -440,6 +443,7 @@ const ProjectForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "project")}
             validator={projectValidator}
             method="post"
             action={path.to.newProject}
@@ -485,7 +489,7 @@ const ProjectForm = ({
 
 export default ProjectForm;
 
-/** A folded group of form fields (D14): the shared `FormFold`. */
+/** A folded group of form fields: the shared `FormFold`. */
 export const FormSection = FormFold;
 
 /** The company's active planning groups, read once when needed. */

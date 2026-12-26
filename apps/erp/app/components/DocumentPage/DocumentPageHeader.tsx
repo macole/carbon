@@ -16,8 +16,8 @@ import { useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
 import { Children, useEffect, useRef, useState } from "react";
 import { LuEllipsisVertical, LuPanelRight } from "react-icons/lu";
-import { PhoneActionBar } from "../Layout/Mobile/ChromeSlots";
-import { RecordPhoneChrome } from "../Layout/RecordHeader";
+import { PhoneActionBar } from "~/components/Layout/Mobile/ChromeSlots";
+import { RecordPhoneChrome } from "~/components/Layout/RecordHeader";
 import { useDocumentPage } from "./DocumentPage";
 
 type DocumentPageHeaderProps = {
@@ -154,7 +154,13 @@ export function DocumentPageHeader({
                 </DropdownMenu>
               )}
               {status && (
-                <div className="flex items-center gap-1 shrink-0">{status}</div>
+                <div
+                  role="group"
+                  aria-label={t`Status`}
+                  className="flex items-center gap-1 shrink-0"
+                >
+                  {status}
+                </div>
               )}
             </div>
             <div className="flex items-center gap-2 shrink-0">

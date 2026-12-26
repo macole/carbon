@@ -5,7 +5,8 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { validator } from "@carbon/form";
+import { Permissions } from "@carbon/database/access";
+import { ValidatedForm, validator } from "@carbon/form";
 import {
   Button,
   Copy,
@@ -20,10 +21,12 @@ import {
   useRouteDialog,
   VStack
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
-import { Trans } from "@lingui/react/macro";
+import { redirect } from "@carbon/utils/redirect";
+import { Trans, useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
+import { ConsolePinField } from "~/modules/users/ui";
+import { consolePinValidator } from "~/modules/users/users.models";
 import { path } from "~/utils/path";
 
 /**
@@ -32,11 +35,11 @@ import { path } from "~/utils/path";
  * caller) come from the action, and the modal shows them.
  */
 async function requireResetPinPermission(request: Request, operatorId: string) {
-  const { client } = await authorize(request, { "users.operators": "Edit" });
+  const { client } = await authorize(request, Permissions.Users.Operators.Edit);
 
   const user = await client
     .from("user")
-    .select("id, firstName, lastName")
+    .select("id, firstName, lastName, isConsoleOperator")
     .eq("id", operatorId)
     .single();
 
@@ -59,28 +62,41 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     operator: {
       id: operator.id,
       firstName: operator.firstName,
-      lastName: operator.lastName
+      lastName: operator.lastName,
+      isConsoleOperator: operator.isConsoleOperator
     }
   };
 }
 
 export async function action(args: ActionFunctionArgs) {
-  const input = await validator().request(args, { params: ["operatorId"] });
+  const input = await validator(consolePinValidator).request(args, {
+    params: ["operatorId"]
+  });
   if ("invalid" in input) return input.invalid;
   const { api } = await authorize(args.request);
   return api.users.resetConsoleOperatorPin({
+    ...input.data,
     operatorId: input.params.operatorId
   });
 }
 
 export default function ResetPinRoute() {
+  const { t } = useLingui();
   const { operator } = useLoaderData<typeof loader>();
   const formFetcher = useFetcher<typeof action>();
   const result =
     formFetcher.data && "error" in formFetcher.data ? formFetcher.data : null;
   const newPin = result?.data?.pin ?? null;
   const failure = result?.error?.message ?? null;
-  const dialog = useRouteDialog(newPin ? path.to.operators : undefined);
+  // Anyone but a console operator is reset from the Employees list (a scrap
+  // approver signs with the PIN, console mode on or off), so goes back there.
+  const dialog = useRouteDialog(
+    !operator.isConsoleOperator
+      ? path.to.employeeAccounts
+      : newPin
+        ? path.to.operators
+        : undefined
+  );
 
   return (
     <Modal
@@ -91,7 +107,12 @@ export default function ResetPinRoute() {
     >
       <ModalOverlay />
       <ModalContent>
-        <formFetcher.Form method="post" className="flex flex-col h-full">
+        <ValidatedForm
+          method="post"
+          validator={consolePinValidator}
+          fetcher={formFetcher}
+          className="flex flex-col h-full"
+        >
           <ModalHeader>
             <ModalTitle>
               <Trans>
@@ -105,8 +126,8 @@ export default function ResetPinRoute() {
               <VStack spacing={4}>
                 <p className="text-sm text-muted-foreground">
                   <Trans>
-                    Share this PIN with the operator so they can pin in at MES
-                    terminals.
+                    Share this PIN with them. They enter it at the MES to pin
+                    in, or to approve scrap.
                   </Trans>
                 </p>
                 <div className="flex items-center justify-center gap-3 w-full">
@@ -122,11 +143,11 @@ export default function ResetPinRoute() {
             ) : (
               <VStack spacing={4}>
                 <p className="text-sm text-muted-foreground">
-                  <Trans>
-                    Generate a new 4-digit PIN. The operator's current PIN stops
-                    working immediately.
-                  </Trans>
+                  <Trans>The current PIN will stop working immediately.</Trans>
                 </p>
+                <ConsolePinField
+                  helperText={t`Carbon generates a new 4-digit PIN unless you choose one.`}
+                />
                 {failure && (
                   <p className="text-sm text-destructive">{failure}</p>
                 )}
@@ -150,7 +171,7 @@ export default function ResetPinRoute() {
               )}
             </HStack>
           </ModalFooter>
-        </formFetcher.Form>
+        </ValidatedForm>
       </ModalContent>
     </Modal>
   );

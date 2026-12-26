@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { useRouteData, useRouteDialog } from "@carbon/react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -14,9 +15,10 @@ import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "parts.parts": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Parts.Parts.View
+  );
 
   const { supplierPartId } = params;
   if (!supplierPartId) throw new Error("Could not find supplierPartId");
@@ -59,8 +61,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-// Answers with the result rather than redirecting, so a drawer opened
-// outside the item page (a supplier's parts, a change notice) stays put.
+/**
+ * Answers with the result rather than redirecting, so a drawer opened
+ * outside the item page (a supplier's parts, a change notice) stays put.
+ */
 export async function action(args: ActionFunctionArgs) {
   const input = await validator(supplierPartFormValidator).request(args, {
     params: ["itemId", "supplierPartId"]

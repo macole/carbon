@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -20,9 +21,9 @@ import { useState } from "react";
 import { useFetcher } from "react-router";
 import type { z } from "zod";
 import { DatePicker, Location, StorageUnit, Submit } from "~/components/Form";
+import Money from "~/components/Money";
 import { usePermissions, useUser } from "~/hooks";
-import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
-import { fixedAssetReturnToInventoryValidator } from "../../accounting.models";
+import { fixedAssetReturnToInventoryValidator } from "~/modules/accounting/accounting.models";
 
 type FixedAssetReturnToInventoryFormProps = {
   initialValues: z.infer<typeof fixedAssetReturnToInventoryValidator>;
@@ -43,9 +44,6 @@ const FixedAssetReturnToInventoryForm = ({
   const permissions = usePermissions();
   const fetcher = useFetcher();
   const { company } = useUser();
-  const currencyFormatter = useCurrencyFormatter({
-    currency: company.baseCurrencyCode
-  });
   const [locationId, setLocationId] = useState(initialValues.locationId ?? "");
 
   return (
@@ -74,7 +72,10 @@ const FixedAssetReturnToInventoryForm = ({
                 <div className="text-sm text-muted-foreground">
                   <Trans>Current Net Book Value:</Trans>{" "}
                   <span className="font-medium text-foreground tabular-nums">
-                    {currencyFormatter.format(currentNBV)}
+                    <Money
+                      value={currentNBV}
+                      currency={company.baseCurrencyCode}
+                    />
                   </span>
                 </div>
                 <p className="text-sm text-muted-foreground">
@@ -102,7 +103,7 @@ const FixedAssetReturnToInventoryForm = ({
               <HStack>
                 <Submit
                   isDisabled={
-                    !permissions.has({ "accounting.assets": "Create" })
+                    !permissions.has(Permissions.Accounting.Assets.Create)
                   }
                 >
                   <Trans>Return to Inventory</Trans>

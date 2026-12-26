@@ -3,9 +3,9 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { Status } from "@carbon/react";
-import { JOURNAL_ENTRY_STATUS_COLOR_MAP } from "@carbon/utils";
+import { JOURNAL_ENTRY_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
 import { useLingui } from "@lingui/react/macro";
-import type { journalEntryStatuses } from "../../accounting.models";
+import type { journalEntryStatuses } from "~/modules/accounting/accounting.models";
 
 type JournalEntryStatusProps = {
   status?: (typeof journalEntryStatuses)[number] | null;

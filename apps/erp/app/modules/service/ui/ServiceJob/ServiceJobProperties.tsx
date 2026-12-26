@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { DatePicker, Select, ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -14,7 +15,8 @@ import {
   toast,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP, isServiceJobLocked } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
+import { isServiceJobLocked } from "@carbon/utils/service-job";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback } from "react";
 import { LuCopy, LuKeySquare, LuLink } from "react-icons/lu";
@@ -36,19 +38,22 @@ import {
   useUser
 } from "~/hooks";
 import MaintenancePriority from "~/modules/resources/ui/Maintenance/MaintenancePriority";
-import type { action as coverageAction } from "~/routes/x+/service-job+/$jobId.coverage";
-import type { action as updateAction } from "~/routes/x+/service-job+/update";
-import { path } from "~/utils/path";
-import { copyToClipboard } from "~/utils/string";
-import type { ServiceCoverage, ServiceJobPriority } from "../../service.models";
+import type {
+  ServiceCoverage,
+  ServiceJobPriority
+} from "~/modules/service/service.models";
 import {
   serviceBillingMethods,
   serviceCoverages,
   serviceJobPriorities,
   serviceWorkSites
-} from "../../service.models";
-import type { ServiceJobDetail } from "../../types";
-import { WarrantyBadge } from "../ServiceStatus";
+} from "~/modules/service/service.models";
+import type { ServiceJobDetail } from "~/modules/service/types";
+import { WarrantyBadge } from "~/modules/service/ui/ServiceStatus";
+import type { action as coverageAction } from "~/routes/x+/service-job+/$jobId.coverage";
+import type { action as updateAction } from "~/routes/x+/service-job+/update";
+import { path } from "~/utils/path";
+import { copyToClipboard } from "~/utils/string";
 import CoverageBadge from "./CoverageBadge";
 import ServiceJobStatus from "./ServiceJobStatus";
 import {
@@ -110,7 +115,8 @@ const ServiceJobProperties = () => {
   );
 
   const isLocked = isServiceJobLocked(job?.status);
-  const isDisabled = isLocked || !permissions.has({ "service.jobs": "Edit" });
+  const isDisabled =
+    isLocked || !permissions.has(Permissions.Service.Jobs.Edit);
   // The customer saw the estimate at this rate.
   const isBillRateLocked =
     job?.estimateStatus === "Sent" || job?.estimateStatus === "Accepted";
@@ -263,9 +269,19 @@ const ServiceJobProperties = () => {
         {asset ? (
           <Hyperlink to={path.to.customerAsset(asset.id)}>
             <span className="whitespace-nowrap">
-              {asset.trackedEntity?.readableId}
+              {job?.trackedEntity?.readableId}
             </span>
           </Hyperlink>
+        ) : job?.rentalAgreementLineId ? (
+          <HStack spacing={2}>
+            <span className="whitespace-nowrap">
+              {job.trackedEntity?.readableId}
+            </span>
+            <RentalAgreementLabel
+              rental={job.rentalAgreement}
+              canView={permissions.has(Permissions.Sales.RentalAgreements.View)}
+            />
+          </HStack>
         ) : (
           <span className="text-muted-foreground">
             <Trans>No asset</Trans>
@@ -511,3 +527,22 @@ const ServiceJobProperties = () => {
 };
 
 export default ServiceJobProperties;
+
+/** "Rental RA000001", linked to the agreement for a user who may open it. */
+function RentalAgreementLabel({
+  rental,
+  canView
+}: {
+  rental: ServiceJobDetail["rentalAgreement"];
+  canView: boolean;
+}) {
+  const { t } = useLingui();
+  // Named as in the unit picker, so both share one translation.
+  const agreement = rental?.rentalAgreementId ?? "";
+  const label = t`Rental ${agreement}`;
+  return rental && canView ? (
+    <Hyperlink to={path.to.rentalAgreement(rental.id)}>{label}</Hyperlink>
+  ) : (
+    <span className="text-muted-foreground">{label}</span>
+  );
+}

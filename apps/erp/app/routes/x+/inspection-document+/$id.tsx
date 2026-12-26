@@ -6,9 +6,10 @@ import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import type { JSONContent } from "@carbon/react";
 import { ClientOnly, Spinner } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { lazy, Suspense } from "react";
 import type {
@@ -48,18 +49,21 @@ export const handle: Handle = {
 export const meta: MetaFunction<typeof loader> = ({ data }) =>
   recordMeta(data?.diagram?.name, "Inspection Plan");
 
-// The editor saves itself, and each save's response already carries the
-// saved rows — reloading the plan after every edit would only slow the next
-// save down.
+/**
+ * The editor saves itself, and each save's response already carries the
+ * saved rows — reloading the plan after every edit would only slow the next
+ * save down.
+ */
 export const shouldRevalidate: ShouldRevalidateFunction = ({
   formAction,
   defaultShouldRevalidate
 }) => (formAction?.endsWith("/save") ? false : defaultShouldRevalidate);
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { companyId, api } = await authorize(request, {
-    "quality.inspectionPlans": "View"
-  });
+  const { companyId, api } = await authorize(
+    request,
+    Permissions.Quality.InspectionPlans.View
+  );
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");

@@ -2,10 +2,9 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
-import { createHash } from "node:crypto";
 import type { Database } from "@carbon/database";
 import type { KyselyTx } from "@carbon/database/client";
-import { deriveRate, round } from "@carbon/utils";
+import { deriveRate, round } from "@carbon/database/precision";
 import { loadAccountCodesById } from "../../../core/account-mapping";
 import {
   loadMemoRecoverableShare,
@@ -39,8 +38,7 @@ import {
  * create, allocation, recovery) is identical, so it lives once here rather
  * than being copied into two files that would drift.
  *
- * Three Xero rules drive the shape (primary-source API survey, recorded in
- * `.ai/plans/implemented/2026-09-23-memo-external-gl-representation.md`):
+ * Three Xero rules drive the shape (from a survey of its API):
  *  1. A credit note is created directly AUTHORISED — Xero will not allocate a
  *     DRAFT one, and it forbids create-and-allocate in one request.
  *  2. Allocation is a separate `PUT /CreditNotes/{id}/Allocations` and is
@@ -531,7 +529,7 @@ export abstract class XeroCreditNoteSyncerBase extends BaseEntitySyncer<
   // 4. SHOULD SYNC — party, v1 increaser limit, posted gate
   // =================================================================
 
-  protected shouldSync(
+  protected override shouldSync(
     context: ShouldSyncContext<XeroMemoSource, Xero.CreditNote>
   ): boolean | string {
     if (context.direction !== "push" || !context.localEntity) return true;
@@ -773,13 +771,12 @@ export abstract class XeroCreditNoteSyncerBase extends BaseEntitySyncer<
       return existing.CreditNoteID;
     }
 
-    const created = await this.xeroProvider.createCreditNote(data, {
-      // Transient-network guard only (Xero expires it after six minutes);
-      // durable idempotency is the mapping row + the recovery read above.
-      idempotencyKey: createHash("sha256")
-        .update(`${this.companyId}:${this.entityType}:${localId}`)
-        .digest("hex")
-    });
+    // The key is a transient-network guard only (Xero expires it after six
+    // minutes); durable idempotency is the mapping row + the recovery read above.
+    const created = await this.xeroProvider.createCreditNote(
+      data,
+      this.createKey(localId)
+    );
 
     return created.CreditNoteID;
   }

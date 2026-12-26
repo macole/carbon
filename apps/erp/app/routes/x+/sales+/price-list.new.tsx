@@ -6,9 +6,11 @@ import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { datetime, redirect } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import {
@@ -25,9 +27,10 @@ import { getDatabaseClient } from "~/services/database.server";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "sales.priceLists": "Create"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Sales.PriceLists.Create
+  );
 
   const url = new URL(request.url);
   const customerId = url.searchParams.get("customerId") ?? undefined;
@@ -55,9 +58,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await authorize(request, {
-    "sales.priceLists": "Create"
-  });
+  const { companyId, userId } = await authorize(
+    request,
+    Permissions.Sales.PriceLists.Create
+  );
 
   const formData = await request.formData();
   const validation = await validator(priceOverrideValidator).validate(formData);

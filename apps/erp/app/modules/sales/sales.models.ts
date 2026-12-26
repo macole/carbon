@@ -2,37 +2,40 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import type { Database } from "@carbon/database";
-import { anyOf, type PageGate } from "@carbon/database/access";
+import { Constants, type Database } from "@carbon/database";
+import { type PageGate, Permissions } from "@carbon/database/access";
+import {
+  quoteStatus,
+  rentalAgreementStatus,
+  salesOrderStatus,
+  salesReturnOrderStatus,
+  salesRfqStatus
+} from "@carbon/database/lifecycle";
+import { equals, round } from "@carbon/database/precision";
 import { PART_NUMBER_DISPLAYS } from "@carbon/documents/utils";
 import {
   bicMatchesCountry,
-  colorNames,
+  getBankFieldConfig,
+  isValidSwiftBic
+} from "@carbon/utils/bank";
+import { colorNames } from "@carbon/utils/color";
+import { dateYearRangeMessage, isDateInYearRange } from "@carbon/utils/date";
+import { getFieldDef } from "@carbon/utils/field-registry";
+import {
+  isFieldAvailableOnSalesRuleSurfaces,
+  SALES_RULE_SURFACES
+} from "@carbon/utils/rules";
+import {
   conditionAstFormField,
   conditionAstSchema,
-  equals,
-  getBankFieldConfig,
-  getFieldDef,
-  isFieldAvailableOnSalesRuleSurfaces,
-  isValidSwiftBic,
-  RULE_SEVERITIES,
-  round,
-  SALES_RULE_SURFACES
-} from "@carbon/utils";
+  RULE_SEVERITIES
+} from "@carbon/utils/rules-schema";
 import { parseDate } from "@internationalized/date";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
-import {
-  address,
-  contact,
-  contactEmailRequiredMessage,
-  contactNameOrEmailMessage,
-  hasContactEmail,
-  hasContactNameOrEmail
-} from "~/types/validators";
-import { currencyCodes } from "../accounting/types";
-import { returnTypes } from "../service/service.models";
-import { inheritableInvoiceAutomations } from "../settings/settings.models";
+import { currencyCodes } from "~/modules/accounting/types";
+import { returnTypes } from "~/modules/service/service.models";
+import { inheritableInvoiceAutomations } from "~/modules/settings/settings.models";
 import {
   incoterms,
   itemType,
@@ -45,16 +48,24 @@ import {
   optionalTiptapDoc,
   standardFactorType,
   taxExemptionReasons
-} from "../shared/shared.models";
+} from "~/modules/shared/shared.models";
+import {
+  address,
+  contact,
+  contactEmailRequiredMessage,
+  contactNameOrEmailMessage,
+  hasContactEmail,
+  hasContactNameOrEmail
+} from "~/types/validators";
 import {
   priceOverrideScopeError,
   pricingRuleConfigurationPriceValidator
 } from "./sales.utils";
 
 /** View on either contracts list: both open the same contract page. */
-export const CONTRACT_READ_GATE = anyOf(
-  ["sales.serviceContracts", "sales.projectContracts"],
-  "View"
+export const CONTRACT_READ_GATE = Permissions.some(
+  Permissions.Sales.ServiceContracts.View,
+  Permissions.Sales.ProjectContracts.View
 );
 
 /** `gate` together with View on either contracts list. */
@@ -62,36 +73,38 @@ export function withContractRead(gate: PageGate): PageGate[] {
   return CONTRACT_READ_GATE.map((read) => ({ ...gate, ...read }));
 }
 
-// Each KPI names the pages it reads, so the dashboard shows only what the person may see.
+/**
+ * Each KPI names the pages it reads, so the dashboard shows only what the person may see.
+ */
 export const KPIs = [
   {
     key: "quoteCount",
     label: "Quotes",
-    gate: { "sales.quotes": "View" }
+    gate: Permissions.Sales.Quotes.View
   },
   {
     key: "rfqCount",
     label: "RFQs",
-    gate: { "sales.rfqs": "View" }
+    gate: Permissions.Sales.Rfqs.View
   },
   {
     key: "salesFunnel",
     label: "Sales Funnel",
-    gate: {
-      "sales.rfqs": "View",
-      "sales.quotes": "View",
-      "sales.salesOrders": "View"
-    }
+    gate: Permissions.all(
+      Permissions.Sales.Rfqs.View,
+      Permissions.Sales.Quotes.View,
+      Permissions.Sales.SalesOrders.View
+    )
   },
   {
     key: "salesOrderCount",
     label: "Sales Orders",
-    gate: { "sales.salesOrders": "View" }
+    gate: Permissions.Sales.SalesOrders.View
   },
   {
     key: "salesOrderRevenue",
     label: "Sales Revenue",
-    gate: { "sales.salesOrders": "View" }
+    gate: Permissions.Sales.SalesOrders.View
   }
   // {
   //   key: "turnaroundTime",
@@ -199,82 +212,101 @@ export const customerBankAccountValidator = z
     swiftBic: zfd.text(z.string().optional()),
     notes: zfd.text(z.string().optional())
   })
-  .superRefine((data, ctx) => {
-    const config = getBankFieldConfig(data.countryCode);
+  .superRefine(checkBankAccount)
+  .transform(nullBankCodeOutsideCountry);
 
-    if (!data.accountNumber) {
+/** The country-specific checks of a bank account: account number, bank code
+ *  and SWIFT/BIC. Shared by the form and the API operations. */
+export function checkBankAccount(
+  data: {
+    countryCode: string;
+    accountNumber?: string;
+    bankCode?: string;
+    swiftBic?: string;
+  },
+  ctx: z.RefinementCtx
+) {
+  const config = getBankFieldConfig(data.countryCode);
+
+  if (!data.accountNumber) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "An account number is required",
+      path: ["accountNumber"]
+    });
+  } else if (
+    config.validateAccount &&
+    !config.validateAccount(data.accountNumber)
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Invalid account number for the selected country",
+      path: ["accountNumber"]
+    });
+  }
+
+  if (config.bankCodeLabel !== null) {
+    // A country that defines a routing identifier always needs it — there is
+    // no scheme where it is optional.
+    if (!data.bankCode) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "An account number is required",
-        path: ["accountNumber"]
+        message: "A bank code is required for the selected country",
+        path: ["bankCode"]
       });
     } else if (
-      config.validateAccount &&
-      !config.validateAccount(data.accountNumber)
+      config.validateBankCode &&
+      !config.validateBankCode(data.bankCode)
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Invalid account number for the selected country",
-        path: ["accountNumber"]
+        message: "Invalid bank code for the selected country",
+        path: ["bankCode"]
       });
     }
+  }
 
-    if (config.bankCodeLabel !== null) {
-      // A country that defines a routing identifier always needs it — there is
-      // no scheme where it is optional.
-      if (!data.bankCode) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "A bank code is required for the selected country",
-          path: ["bankCode"]
-        });
-      } else if (
-        config.validateBankCode &&
-        !config.validateBankCode(data.bankCode)
-      ) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "Invalid bank code for the selected country",
-          path: ["bankCode"]
-        });
-      }
-    }
-
-    // Cross-border payments will not route without a BIC, so where the country
-    // config demands one, absence is an error rather than a blank field.
-    if (!data.swiftBic) {
-      if (config.requiresSwift) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "A SWIFT/BIC code is required for this country",
-          path: ["swiftBic"]
-        });
-      }
-    } else if (!isValidSwiftBic(data.swiftBic)) {
+  // Cross-border payments will not route without a BIC, so where the country
+  // config demands one, absence is an error rather than a blank field.
+  if (!data.swiftBic) {
+    if (config.requiresSwift) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Invalid SWIFT/BIC code",
-        path: ["swiftBic"]
-      });
-    } else if (!bicMatchesCountry(data.swiftBic, data.countryCode)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "This SWIFT/BIC belongs to a different country",
+        message: "A SWIFT/BIC code is required for this country",
         path: ["swiftBic"]
       });
     }
-  })
-  // Countries with no routing identifier (SEPA: the IBAN carries it) unmount the
-  // input, so nothing is submitted. Left undefined, an update would skip the
-  // column entirely and strand the previous country's code on the row — so it is
-  // explicitly nulled rather than merely absent.
-  .transform((data) => ({
+  } else if (!isValidSwiftBic(data.swiftBic)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Invalid SWIFT/BIC code",
+      path: ["swiftBic"]
+    });
+  } else if (!bicMatchesCountry(data.swiftBic, data.countryCode)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "This SWIFT/BIC belongs to a different country",
+      path: ["swiftBic"]
+    });
+  }
+}
+
+/**
+ * Nulls `bankCode` for a country with no routing identifier (SEPA: the IBAN
+ * carries it). The form unmounts that input, and left undefined an update
+ * would skip the column and strand the previous country's code on the row.
+ */
+export function nullBankCodeOutsideCountry<
+  T extends { countryCode: string; bankCode?: string }
+>(data: T) {
+  return {
     ...data,
     bankCode:
       getBankFieldConfig(data.countryCode).bankCodeLabel === null
         ? null
         : (data.bankCode ?? null)
-  }));
+  };
+}
 
 export const customerPaymentValidator = z.object({
   customerId: z.string().min(1, { message: "Customer is required" }),
@@ -426,7 +458,9 @@ export const priceResolutionInputValidator = z.object({
   configuration: z.record(z.string(), z.unknown()).optional()
 });
 
-// One step of how a price was resolved — the shape of PriceTraceStep (types.ts).
+/**
+ * One step of how a price was resolved — the shape of PriceTraceStep (types.ts).
+ */
 export const priceTraceStepValidator = z.object({
   step: z.string(),
   source: z.string(),
@@ -437,8 +471,10 @@ export const priceTraceStepValidator = z.object({
   label: z.string().optional()
 });
 
-// A Configuration rule prices one configurable item's parameter values
-// (`configurationPrices`) and has no discount or markup of its own.
+/**
+ * A Configuration rule prices one configurable item's parameter values
+ * (`configurationPrices`) and has no discount or markup of its own.
+ */
 export const pricingRuleTypes = [
   "Discount",
   "Markup",
@@ -863,6 +899,7 @@ export const quoteFinalizeValidator = z
     notification: z.enum(["Email", "None"]).optional(),
     customerContact: zfd.text(z.string().optional()),
     cc: z.array(z.string()).optional(),
+    bcc: z.array(z.string()).optional(),
     emailOrderOnAcceptance: zfd.checkbox()
   })
   .refine(
@@ -915,19 +952,13 @@ export const salesOrderStatusType = [
   "Closed"
 ] as const;
 
-// Sales orders in these statuses can still receive/fulfill a job — i.e. a job
-// may be linked to one of their lines. The terminal statuses (Completed,
-// Invoiced, Cancelled, Closed) are excluded. Used when offering sales order
-// lines to link a job to (see getOpenSalesOrderLinesForItem).
-export const OPEN_SALES_ORDER_STATUSES = [
-  "Draft",
-  "Needs Approval",
-  "Confirmed",
-  "In Progress",
-  "To Ship and Invoice",
-  "To Ship",
-  "To Invoice"
-] as const;
+/**
+ * Sales orders in these statuses can still receive/fulfill a job — i.e. a job
+ * may be linked to one of their lines. The terminal statuses (Completed,
+ * Invoiced, Cancelled, Closed) are excluded. Used when offering sales order
+ * lines to link a job to (see getOpenSalesOrderLinesForItem).
+ */
+export const OPEN_SALES_ORDER_STATUSES = salesOrderStatus.sets.open;
 
 /**
  * True for terminal statuses (Completed, Invoiced, Cancelled, Closed) — and for
@@ -944,7 +975,8 @@ export const salesConfirmValidator = z
   .object({
     notification: z.enum(["Email", "None"]).optional(),
     customerContact: zfd.text(z.string().optional()),
-    cc: z.array(z.string()).optional()
+    cc: z.array(z.string()).optional(),
+    bcc: z.array(z.string()).optional()
   })
   .refine(
     (data) => (data.notification === "Email" ? data.customerContact : true),
@@ -1219,10 +1251,12 @@ export const salesRfqLineValidator = z.object({
   modelUploadId: zfd.text(z.string().optional())
 });
 
-// The `convert` server function derives every financial field (net unit price,
-// shipping, add-ons) from the canonical quoteLinePrice rows server-side. These
-// money fields are UI/display only and are NOT trusted as an input to quote
-// conversion — only `quantity` (the selected quantity break) is authoritative.
+/**
+ * The `convert` server function derives every financial field (net unit price,
+ * shipping, add-ons) from the canonical quoteLinePrice rows server-side. These
+ * money fields are UI/display only and are NOT trusted as an input to quote
+ * conversion — only `quantity` (the selected quantity break) is authoritative.
+ */
 export const selectedLineSchema = z.object({
   addOn: z.number().optional(),
   convertedAddOn: z.number().optional(),
@@ -1238,7 +1272,7 @@ export const selectedLineSchema = z.object({
 
 export const selectedLinesValidator = z.record(z.string(), selectedLineSchema);
 
-// Quote lead-time prediction — a JSON body (not FormData), so plain zod.
+/** Quote lead-time prediction — a JSON body (not FormData), so plain zod. */
 export const quoteLeadTimeValidator = z.object({
   // Each quantity runs two full scheduling simulations; cap the per-request work.
   quantities: z.array(z.number().positive()).min(1).max(50),
@@ -1249,8 +1283,10 @@ export const quoteLeadTimeValidator = z.object({
     .nullable()
 });
 
-// A sales order line's delivery date check — a JSON body (not FormData), so
-// plain zod. The fields are the line's as the form holds them before a save.
+/**
+ * A sales order line's delivery date check — a JSON body (not FormData), so
+ * plain zod. The fields are the line's as the form holds them before a save.
+ */
 export const deliveryDateCheckValidator = z.object({
   salesOrderLineId: z.string().optional().nullable(),
   salesOrderLineType: z.enum(salesOrderLineType),
@@ -1261,20 +1297,29 @@ export const deliveryDateCheckValidator = z.object({
   promisedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
 });
 
-// Sales Order Locked Status
-export const SALES_ORDER_LOCKED_STATUSES = [
-  "To Ship and Invoice",
-  "To Ship",
-  "To Invoice",
-  "Completed",
-  "Cancelled",
-  "Closed"
-] as const;
+/** At most this many quantity breaks are checked in one request. */
+const QUOTE_DELIVERY_CHECK_MAX_ENTRIES = 100;
+
+export const quoteDeliveryDateCheckValidator = z.object({
+  quoteId: z.string().min(1),
+  entries: z
+    .array(
+      z.object({
+        quoteLineId: z.string().min(1),
+        quantity: z.number().positive(),
+        // The lead time as the quote shows it; omitted, the saved one. Bounded
+        // by what `quoteLinePrice.leadTime`, NUMERIC(10,5), can store.
+        leadTime: z.number().min(0).lt(100_000).optional()
+      })
+    )
+    .min(1)
+    .max(QUOTE_DELIVERY_CHECK_MAX_ENTRIES)
+});
+
+export const SALES_ORDER_LOCKED_STATUSES = salesOrderStatus.sets.locked;
 
 export function isSalesOrderLocked(status: string | null | undefined): boolean {
-  return SALES_ORDER_LOCKED_STATUSES.includes(
-    status as (typeof SALES_ORDER_LOCKED_STATUSES)[number]
-  );
+  return salesOrderStatus.is("locked", status);
 }
 
 /**
@@ -1285,14 +1330,12 @@ export const salesRuleAcknowledgementValidator = z.object({
   acknowledged: zfd.checkbox({ trueValue: "true" })
 });
 
-// Sales RFQ Locked Status
 export function isSalesRfqLocked(status: string | null | undefined): boolean {
-  return status !== null && status !== undefined && status !== "Draft";
+  return salesRfqStatus.is("locked", status);
 }
 
-// Quote Locked Status
 export function isQuoteLocked(status: string | null | undefined): boolean {
-  return status !== null && status !== undefined && status !== "Draft";
+  return quoteStatus.is("locked", status);
 }
 
 // -----------------------------------------------------------------------------
@@ -1390,9 +1433,11 @@ export const salesReturnOrderStatusType = [
   "Cancelled"
 ] as const;
 
-// Picker subset of the DB `disposition` enum for RMA lines — same
-// commented-subset technique as `disposition` in quality.models.ts. Scrap and
-// Rework are set via Issue escalation, not directly.
+/**
+ * Picker subset of the DB `disposition` enum for RMA lines — same
+ * commented-subset technique as `disposition` in quality.models.ts. Scrap and
+ * Rework are set via Issue escalation, not directly.
+ */
 export const salesReturnDispositionType = [
   // "Conditional Acceptance",
   // "Deviation Accepted",
@@ -1407,17 +1452,13 @@ export const salesReturnDispositionType = [
   "Use As Is"
 ] as const;
 
-export const SALES_RETURN_ORDER_LOCKED_STATUSES = [
-  "Completed",
-  "Cancelled"
-] as const;
+export const SALES_RETURN_ORDER_LOCKED_STATUSES =
+  salesReturnOrderStatus.sets.locked;
 
 export function isSalesReturnOrderLocked(
   status: string | null | undefined
 ): boolean {
-  return SALES_RETURN_ORDER_LOCKED_STATUSES.includes(
-    status as (typeof SALES_RETURN_ORDER_LOCKED_STATUSES)[number]
-  );
+  return salesReturnOrderStatus.is("locked", status);
 }
 
 export const returnReasonValidator = z.object({
@@ -1525,15 +1566,64 @@ export const salesReturnOrderNextStepValidator = z.object({
   })
 });
 
+/** Scrap or Rework opens a quality Issue; the server and the menu read this one gate. */
+export const returnLineEscalateGate = Permissions.all(
+  Permissions.Sales.Returns.Edit,
+  Permissions.Quality.Issues.Create
+);
+
+/**
+ * A contract's invoices drafted or posted from the contract: confirming or
+ * switching a contract whose invoices post on their own, and its Invoice
+ * button, read this one gate.
+ */
+export const contractAutomationGate = Permissions.all(
+  Permissions.Sales.ServiceContracts.Edit,
+  Permissions.Invoicing.SalesInvoices.Create
+);
+
+/** The dispositions only `escalateReturnOrderLine` sets: each opens a quality Issue. */
+export const salesReturnEscalatedDispositions = ["Scrap", "Rework"] as const;
+
+type EscalatedDisposition = (typeof salesReturnEscalatedDispositions)[number];
+
+/** Whether only escalating the line to an Issue sets the disposition. */
+export function isEscalatedDisposition(
+  value: string
+): value is EscalatedDisposition {
+  return salesReturnEscalatedDispositions.some(
+    (disposition) => disposition === value
+  );
+}
+
+/** Every disposition `setSalesReturnOrderLineDisposition` sets: all but the escalated ones. */
+export const salesReturnSettableDispositions =
+  Constants.public.Enums.disposition.filter(
+    (
+      disposition
+    ): disposition is Exclude<
+      Database["public"]["Enums"]["disposition"],
+      EscalatedDisposition
+    > => !isEscalatedDisposition(disposition)
+  );
+
+/** The picker's dispositions a line takes directly, without an Issue. */
+const salesReturnDirectDispositions = [
+  "Pending",
+  "Return to Customer",
+  "Use As Is"
+] as const satisfies readonly (typeof salesReturnDispositionType)[number][];
+
 export const salesReturnOrderDispositionValidator = z.object({
-  lineId: z.string().min(1),
-  disposition: z.enum(salesReturnDispositionType, {
+  disposition: z.enum(salesReturnDirectDispositions, {
     error: "Disposition is required"
   })
 });
 
-// Credit dialog: repeatable per-line quantity rows (same encoding as
-// selectedLines in purchasing.models.ts — a JSON-encoded field)
+/**
+ * Credit dialog: repeatable per-line quantity rows (same encoding as
+ * selectedLines in purchasing.models.ts — a JSON-encoded field)
+ */
 export const salesReturnOrderCreditValidator = z.object({
   lines: z
     .string()
@@ -1557,7 +1647,7 @@ export const salesReturnOrderCreditValidator = z.object({
     )
 });
 
-// Rental agreements (spec §3): the agreement header, its lines (one fleet
+// Rental agreements: the agreement header, its lines (one fleet
 // unit each), variable charges, the return form and the item rate ladder.
 // Every enum value comes from these arrays — the DB enums of the same name.
 
@@ -1567,6 +1657,12 @@ export const rentalAgreementStatuses = [
   "Closed",
   "Cancelled"
 ] as const;
+
+export function isRentalAgreementLocked(
+  status: string | null | undefined
+): boolean {
+  return rentalAgreementStatus.is("locked", status);
+}
 
 export const rentalAgreementLineStatuses = [
   "Pending",
@@ -1598,7 +1694,9 @@ export const rentalEarlyInvoiceValidator = z.object({
   periods: zfd.numeric(z.number().int().min(0)),
   /** The preview's first period, so a resubmit cannot bill later periods.
    *  Drafting refuses periods > 0 without it; the preview reads none. */
-  fromPeriodStart: zfd.text(z.string().optional())
+  fromPeriodStart: zfd.text(z.string().optional()),
+  /** "false" leaves it a draft a person posts; the dialog always sends it. */
+  schedule: zfd.checkbox({ trueValue: "true" })
 });
 
 /** A rental unit's rate frequency: what one unit of its `rate` buys. */
@@ -1638,6 +1736,8 @@ export const rentalAgreementValidator = z
     id: zfd.text(z.string().optional()),
     rentalAgreementId: zfd.text(z.string().optional()),
     customerId: z.string().min(1, { message: "Customer is required" }),
+    /** The customer's PO: every invoice drafted copies it. */
+    customerReference: zfd.text(z.string().trim().max(255).optional()),
     customerLocationId: zfd.text(z.string().optional()),
     /** The primary contact: the contact on every invoice drafted. */
     customerContactId: zfd.text(z.string().optional()),
@@ -1647,7 +1747,10 @@ export const rentalAgreementValidator = z
     ),
     salesPersonId: zfd.text(z.string().optional()),
     locationId: z.string().min(1, { message: "Location is required" }),
-    startDate: z.string().min(1, { message: "Start date is required" }),
+    startDate: z
+      .string()
+      .min(1, { message: "Start date is required" })
+      .refine(isDateInYearRange, { message: dateYearRangeMessage }),
     endDate: zfd.text(z.string().optional()),
     billingCycle: z.enum(rentalBillingCycles, {
       error: "Billing cycle is required"
@@ -1750,8 +1853,8 @@ export const rentalAgreementChargeValidator = z.object({
   invoiceSeparately: zfd.checkbox()
 });
 
-/** Where a Sale unit's closing net investment goes when it comes back
- *  (spec §4): a new asset in the Rental Fleet class, or finished goods. */
+/** Where a Sale unit's closing net investment goes when it comes back:
+ *  a new asset in the Rental Fleet class, or finished goods. */
 export const rentalResidualDestinations = ["Fleet", "Inventory"] as const;
 
 export const rentalAgreementReleaseValidator = z.object({
@@ -1763,7 +1866,7 @@ export const rentalAgreementReleaseValidator = z.object({
 
 export const lessorClassificationOverrides = ["Rental", "Sale"] as const;
 
-/** A manual lessor classification (spec §4), audit-logged with its reason. */
+/** A manual lessor classification, audit-logged with its reason. */
 export const rentalAgreementLineClassificationValidator = z.object({
   classification: z.enum(lessorClassificationOverrides, {
     error: "Classification is required"
@@ -1828,11 +1931,11 @@ export const itemRentalRateValidator = z
   );
 
 // ----------------------------------------------------------------------
-// Customer contracts (`.ai/specs/implemented/2026-09-22-revenue-recognition-rentals-and-contracts.md` Part III): the header, its
-// lines, edits to the invoice schedule, amendments, cancellation and Create
-// Contract from a sales order. Each enum array mirrors the DB enum of the
-// same name. Percentages on these forms are percent POINTS (10 = 10%); the
-// services divide by 100 before writing the 0–1 fraction the columns hold.
+// Customer contracts: the header, its lines, edits to the invoice schedule,
+// amendments, cancellation and Create Contract from a sales order. Each enum
+// array mirrors the DB enum of the same name. Percentages on these forms are
+// percent POINTS (10 = 10%); the services divide by 100 before writing the 0–1
+// fraction the columns hold.
 
 type Enums = Database["public"]["Enums"];
 
@@ -1861,6 +1964,62 @@ export const customerContractResearchFields = [
 ] as const;
 export type CustomerContractResearchField =
   (typeof customerContractResearchFields)[number];
+
+/** The terms one contract field can change from its properties panel. */
+export const contractTermFields = [
+  "name",
+  "customerId",
+  "invoiceCustomerId",
+  "invoiceCustomerContactId",
+  "invoiceCustomerLocationId",
+  "shipToCustomerLocationId",
+  "salesPersonId",
+  "projectId",
+  "customerReference",
+  "closeDate",
+  "startDate",
+  "duration",
+  "endDate",
+  "renewal",
+  "renewalUplift",
+  "billingFrequency",
+  "billingAlignment",
+  "billingTiming",
+  "firstInvoiceDate",
+  "billedThrough",
+  "recognizeRevenueFrom",
+  "paymentTermId",
+  "currencyCode",
+  "notes"
+] as const;
+
+/**
+ * The rental agreement fields a term update may set. Not `customerContactId`:
+ * the primary contact changes only through `setRentalAgreementContacts`, which
+ * checks it against the customer.
+ */
+export const rentalTermFields = [
+  "customerId",
+  "customerReference",
+  "customerLocationId",
+  "salesPersonId",
+  "locationId",
+  "startDate",
+  "endDate",
+  "billingCycle",
+  "billingTiming",
+  "paymentTermId",
+  "currencyCode",
+  "depositAmount",
+  "taxPercent",
+  "taxCodeId",
+  "discountRate",
+  "ownershipTransfers",
+  "specializedAsset",
+  "purchaseOptionAmount",
+  "purchaseOptionReasonablyCertain",
+  "notes"
+] as const;
 
 export const contractRevenueTypes = [
   "One-time",
@@ -2091,7 +2250,10 @@ export const customerContractValidator = z
      *  a period of performance instead of a term, so it takes no duration,
      *  renewal or billing timing. */
     billingBasis: zfd.text(z.enum(contractBillingBases).optional()),
-    startDate: z.string().min(1, { message: "Start date is required" }),
+    startDate: z
+      .string()
+      .min(1, { message: "Start date is required" })
+      .refine(isDateInYearRange, { message: dateYearRangeMessage }),
     /** Required on a service contract. */
     duration: zfd.text(z.enum(contractDurations).optional()),
     /** Required when `duration` is `custom` and on a project contract;
@@ -2218,9 +2380,9 @@ const contractLineFundingFields = {
   )
 };
 
-/** The funding of one billing line, edited on an Active contract (P9). */
+/** The funding of one billing line, edited on an Active contract. */
 /**
- * The one action a part CLIN shows next (spec section 10.2, D35), as JAMIS
+ * The one action a part CLIN shows next, as JAMIS
  * guides a user to the next step: Deliver while a job has completed units
  * that are not delivered, else Build while the jobs do not cover the line's
  * quantity, else nothing. A Service line has no step. A cancelled job counts
@@ -2240,7 +2402,7 @@ export function contractLineNextStep(
   return null;
 }
 
-/** Build on a part CLIN (spec section 10.2): the job's task, quantity, due
+/** Build on a part CLIN: the job's task, quantity, due
  *  date and location. Every other job setting follows from the CLIN. */
 export const contractLineBuildValidator = z.object({
   elementId: z.string().min(1, { message: "Task is required" }),
@@ -2308,7 +2470,7 @@ const contractLineFields = {
   ...contractLineFundingFields
 };
 
-/** Revenue methods each billing method allows (plan decision P6). */
+/** Revenue methods each billing method allows. */
 export const contractRevenueMethodsByBillingMethod = {
   Fixed: ["Daily", "Even Period", "Percent Complete"],
   "Time & Materials": ["Right to Invoice"],
@@ -2693,7 +2855,7 @@ type BillingTerms = {
   feePercent?: number;
 };
 
-/** The billing rules of a line (plan decision P6 and the line CHECKs). */
+/** The billing rules of a line (the table's CHECKs hold the same). */
 function checkBillingTerms(line: BillingTerms, ctx: z.RefinementCtx) {
   const allowed: readonly string[] =
     contractRevenueMethodsByBillingMethod[line.billingMethod];
@@ -2902,7 +3064,7 @@ const moveLineScheduleEdit = z.object({
   customerContractInvoiceLineId: z.string().min(1),
   invoiceDate: scheduleInvoiceDate
 });
-// The invoice grid (plan D10): one cell, one invoice, one deletion. Money
+// The invoice grid: one cell, one invoice, one deletion. Money
 // only moves — the footer shows what each line has left to invoice.
 const setAmountScheduleEdit = z.object({
   intent: z.literal("setAmount"),
@@ -2956,7 +3118,7 @@ export const customerContractScheduleEditValidator = z.discriminatedUnion(
   ]
 );
 
-/** One edit to a Draft contract's revenue plan (plan D11): one cell (line ×
+/** One edit to a Draft contract's revenue plan: one cell (line ×
  *  month), a month added or deleted, or the edits thrown away. The first
  *  edit stores the live plan. */
 export const customerContractRevenueEditValidator = z.discriminatedUnion(

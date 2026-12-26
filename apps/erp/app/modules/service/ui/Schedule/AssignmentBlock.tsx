@@ -17,7 +17,8 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
-import { formatDate, INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import type { KeyboardEvent } from "react";
@@ -25,8 +26,8 @@ import { LuExternalLink } from "react-icons/lu";
 import { Link } from "react-router";
 import { Hidden, Number, Submit, TextArea } from "~/components/Form";
 import { formatHours } from "~/modules/production/ui/Schedule/People/peopleShared";
+import { serviceJobAssignmentValidator } from "~/modules/service/service.models";
 import { path } from "~/utils/path";
-import { serviceJobAssignmentValidator } from "../../service.models";
 import type { ScheduleAssignment } from "./ServiceSchedule";
 
 // A block sits inside a draggable chip, which starts a keyboard drag on Enter

@@ -9,6 +9,7 @@ import {
 } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { consumeOAuthState } from "@carbon/auth/oauth-state.server";
+import { Permissions } from "@carbon/database/access";
 import { QuickBooks } from "@carbon/ee";
 import {
   getProviderIntegration,
@@ -18,7 +19,7 @@ import {
 } from "@carbon/ee/accounting";
 import { quickbooksOnInstall } from "@carbon/ee/quickbooks/hooks.server";
 import { getLogger } from "@carbon/logger";
-import { redirectExternal } from "@carbon/utils";
+import { redirectExternal } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { upsertCompanyIntegration } from "~/modules/settings/settings.service";
@@ -32,7 +33,10 @@ export const config = {
 const logger = getLogger("erp", "quickbooks", "oauth");
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const caller = await authorize(request, { "settings.integrations": "Edit" });
+  const caller = await authorize(
+    request,
+    Permissions.Settings.Integrations.Edit
+  );
   const { client, userId, companyId } = caller;
 
   const url = new URL(request.url);

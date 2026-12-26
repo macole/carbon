@@ -16,13 +16,15 @@ import {
   upsertCheckStates,
   upsertFieldValue
 } from "@carbon/onboarding/server";
-import { isInternalEmail } from "@carbon/utils";
+import { isInternalEmail } from "@carbon/utils/const";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 
-// Single action endpoint for every hub state mutation. Toggles + customer/shared
-// fields + custom rows + finishing (setStatus) are open to any company employee;
-// structural edits (tier/exclusions/contacts) require an internal Carbon user.
+/**
+ * Single action endpoint for every hub state mutation. Toggles + customer/shared
+ * fields + custom rows + finishing (setStatus) are open to any company employee;
+ * structural edits (tier/exclusions/contacts) require an internal Carbon user.
+ */
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
   const { client, companyId, userId, email } = await authorize(request);

@@ -6,14 +6,15 @@ import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import type { JSONContent } from "@carbon/react";
 import { Menubar, VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import { Suspense } from "react";
 import type { LoaderFunctionArgs } from "react-router";
 import { Await, useLoaderData, useParams } from "react-router";
-import { CadModel } from "~/components";
+import { CadModel, DeferredFiles } from "~/components";
 import { useRouteData } from "~/hooks";
 import { usePermissions } from "~/hooks/usePermissions";
 import {
@@ -25,17 +26,23 @@ import type { PartSummary } from "~/modules/items/types";
 import {
   BillOfMaterial,
   BillOfProcess,
+  ItemDocuments,
   MakeMethodTools,
   MethodCorrections
 } from "~/modules/items/ui/Item";
 import { toMethodCorrectionsProps } from "~/modules/items/ui/Item/MethodCorrections";
-import type { MethodItemType, MethodType } from "~/modules/shared/types";
+import type {
+  ItemType,
+  MethodItemType,
+  MethodType
+} from "~/modules/shared/types";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, api } = await authorize(request, {
-    "parts.parts": "View"
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    Permissions.Parts.Parts.View
+  );
 
   const { itemId, makeMethodId } = params;
   if (!itemId) throw new Error("Could not find itemId");
@@ -99,14 +106,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         configurationRules: []
       };
 
-  const methodCorrections = await getMethodCorrectionsData(
-    client,
-    makeMethodId,
-    companyId
-  );
+  // A subcomponent opens on its top-level item's route, so its type can differ
+  // from the route's: the Files card checks permissions and records uploads by it.
+  const [methodCorrections, subItem] = await Promise.all([
+    getMethodCorrectionsData(client, makeMethodId, companyId),
+    api.items.getItem({ id: makeMethod.data.itemId }).then(dataOrThrow)
+  ]);
 
   return {
     corrections: toMethodCorrectionsProps(methodCorrections.data),
+    itemType: subItem.type as ItemType,
     makeMethod: makeMethod.data,
     methodMaterials:
       methodMaterials.data?.map((m) => ({
@@ -136,6 +145,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     ...configData,
     model: api.shared
       .getModelByItemId({ itemId: makeMethod.data.itemId })
+      .then(dataOrThrow),
+    files: api.items
+      .getItemFiles({ itemId: makeMethod.data.itemId })
       .then(dataOrThrow),
     makeMethods: api.items.getMakeMethods({ itemId: makeMethod.data.itemId }),
     tags: tags.data ?? [],
@@ -214,17 +226,33 @@ export default function PartMakeMethodPage() {
         key={`corrections:${makeMethod.id}`}
         makeMethod={makeMethod}
         {...loaderData.corrections}
-        routingOperations={methodOperations as never}
+        routingOperations={methodOperations}
         tags={tags}
         revisionStatus={revisionStatus}
         releaseControl={releaseControl}
       />
+      {permissions.is("employee") && (
+        <DeferredFiles resolve={loaderData.files}>
+          {(files) => (
+            <Await resolve={loaderData.model}>
+              {(model) => (
+                <ItemDocuments
+                  files={files}
+                  itemId={makeMethod.itemId}
+                  modelUpload={model}
+                  type={loaderData.itemType}
+                />
+              )}
+            </Await>
+          )}
+        </DeferredFiles>
+      )}
       <Suspense fallback={null}>
         <Await resolve={loaderData.model}>
           {(model) => (
             <CadModel
               key={`cad:${model.itemId}`}
-              isReadOnly={!permissions.has({ "parts.parts": "Edit" })}
+              isReadOnly={!permissions.has(Permissions.Parts.Parts.Edit)}
               metadata={{
                 itemId: model?.itemId ?? undefined
               }}

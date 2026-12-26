@@ -3,7 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { cn } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
 import { useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -17,9 +17,11 @@ import {
 } from "react-icons/lu";
 import { DateTime, Hyperlink, Table } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
-import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
+import Money from "~/components/Money";
+import { useBaseCurrency } from "~/hooks/useCurrencyFormatter";
+import type { AccountingSyncTieOutListItem } from "~/modules/accounting/accounting.service";
+import { useCanReadLedger } from "~/modules/accounting/ui/Reports/useLedgerPath";
 import { path } from "~/utils/path";
-import type { AccountingSyncTieOutListItem } from "../../accounting.service";
 
 type SyncTieOutTableProps = {
   data: AccountingSyncTieOutListItem[];
@@ -59,7 +61,8 @@ const SyncTieOutTable = memo(
   ({ data, count, integrations, accounts }: SyncTieOutTableProps) => {
     const { t } = useLingui();
     const { locale } = useLocale();
-    const currencyFormatter = useCurrencyFormatter();
+    const baseCurrency = useBaseCurrency();
+    const canOpenCell = useCanReadLedger();
 
     const columns = useMemo<ColumnDef<AccountingSyncTieOutListItem>[]>(() => {
       const formatAmount = (value: number | null | undefined) =>
@@ -67,7 +70,7 @@ const SyncTieOutTable = memo(
           "—"
         ) : (
           <span className="tabular-nums">
-            {currencyFormatter.format(Number(value))}
+            <Money value={Number(value)} currency={baseCurrency} />
           </span>
         );
 
@@ -81,7 +84,7 @@ const SyncTieOutTable = memo(
               nonzero && "font-semibold text-destructive"
             )}
           >
-            {currencyFormatter.format(Number(value))}
+            <Money value={Number(value)} currency={baseCurrency} />
           </span>
         );
       };
@@ -90,11 +93,14 @@ const SyncTieOutTable = memo(
         {
           accessorKey: "accountingPeriodId",
           header: t`Period`,
-          cell: ({ row }) => (
-            <Hyperlink to={path.to.accountingSyncTieOutCell(row.original.id)}>
-              {periodLabel(row.original.accountingPeriod, locale)}
-            </Hyperlink>
-          ),
+          cell: ({ row }) =>
+            canOpenCell ? (
+              <Hyperlink to={path.to.accountingSyncTieOutCell(row.original.id)}>
+                {periodLabel(row.original.accountingPeriod, locale)}
+              </Hyperlink>
+            ) : (
+              periodLabel(row.original.accountingPeriod, locale)
+            ),
           meta: {
             mobile: "P1",
             icon: <LuCalendar />,
@@ -223,7 +229,7 @@ const SyncTieOutTable = memo(
           meta: { icon: <LuCalendar /> }
         }
       ];
-    }, [accounts, currencyFormatter, integrations, locale, t]);
+    }, [accounts, baseCurrency, canOpenCell, integrations, locale, t]);
 
     return (
       <Table<AccountingSyncTieOutListItem>

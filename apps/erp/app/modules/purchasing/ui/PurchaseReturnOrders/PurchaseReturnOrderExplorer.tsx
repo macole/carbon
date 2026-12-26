@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   Button,
@@ -24,7 +25,7 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { distinctItemText } from "@carbon/utils";
+import { distinctItemText } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import {
@@ -38,9 +39,9 @@ import { useParams } from "react-router";
 import { Empty, ItemThumbnail } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
 import { useOptimisticLocation, usePermissions, useRouteData } from "~/hooks";
+import { isPurchaseReturnOrderLocked } from "~/modules/purchasing/purchasing.models";
 import { EXPLORER_SHORTCUTS } from "~/shortcuts";
 import { path } from "~/utils/path";
-import { isPurchaseReturnOrderLocked } from "../../purchasing.models";
 import PurchaseReturnOrderLineForm from "./PurchaseReturnOrderLineForm";
 import ReturnableReceiptLinesModal from "./ReturnableReceiptLinesModal";
 import type { PurchaseReturnOrder, PurchaseReturnOrderLine } from "./types";
@@ -80,7 +81,7 @@ export default function PurchaseReturnOrderExplorer() {
     routeData?.purchaseReturnOrder?.status
   );
   const isDisabled =
-    isLocked || !permissions.has({ "purchasing.returns": "Edit" });
+    isLocked || !permissions.has(Permissions.Purchasing.Returns.Edit);
 
   const lineInitialValues = {
     purchaseReturnOrderId: orderId,
@@ -120,7 +121,7 @@ export default function PurchaseReturnOrderExplorer() {
             ))
           ) : (
             <Empty>
-              {permissions.has({ "purchasing.returns": "Edit" }) && (
+              {permissions.has(Permissions.Purchasing.Returns.Edit) && (
                 <Button
                   isDisabled={isDisabled}
                   leftIcon={<LuCirclePlus />}
@@ -281,7 +282,7 @@ function PurchaseReturnOrderLineItem({
               thumbnailPath={line.item?.thumbnailPath}
               type="Part"
             />
-            <VStack spacing={0} className="min-w-0">
+            <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
               <span className="font-semibold line-clamp-1">
                 {line.item?.readableIdWithRevision}
               </span>
@@ -334,7 +335,7 @@ function PurchaseReturnOrderLineItem({
                   destructive
                   disabled={
                     isDisabled ||
-                    !permissions.has({ "purchasing.returns": "Full" })
+                    !permissions.has(Permissions.Purchasing.Returns.Full)
                   }
                   onClick={(e) => {
                     e.stopPropagation();

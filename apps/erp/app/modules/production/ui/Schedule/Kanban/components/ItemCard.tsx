@@ -23,7 +23,7 @@ import {
   TooltipContent,
   TooltipTrigger
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { parseDate } from "@internationalized/date";
@@ -57,12 +57,18 @@ import { MoveToSubmenu } from "~/components/MoveToSubmenu";
 import { useDateFormatter } from "~/hooks";
 import { useTags } from "~/hooks/useTags";
 import { JobOperationStatus } from "~/modules/production/ui/Jobs/JobOperationStatus";
+import { KANBAN_CARD_SHELL } from "~/modules/production/ui/Schedule/Kanban/cardShell";
+import { useKanban } from "~/modules/production/ui/Schedule/Kanban/context/KanbanContext";
+import {
+  DUE_URGENCY_BORDER,
+  getDueUrgency
+} from "~/modules/production/ui/Schedule/Kanban/dueUrgency";
+import type {
+  Item,
+  OperationItem
+} from "~/modules/production/ui/Schedule/Kanban/types";
+import { isBatchItem } from "~/modules/production/ui/Schedule/Kanban/types";
 import { getPrivateUrl, path } from "~/utils/path";
-import { KANBAN_CARD_SHELL } from "../cardShell";
-import { useKanban } from "../context/KanbanContext";
-import { DUE_URGENCY_BORDER, getDueUrgency } from "../dueUrgency";
-import type { Item, OperationItem } from "../types";
-import { isBatchItem } from "../types";
 import { CardMaterialChips, CardSummaryRows } from "./CardSummaryRows";
 
 interface Progress {
@@ -104,8 +110,10 @@ type ItemCardProps = {
   progressByItemId: Record<string, Progress>;
 };
 
-// Batch items render via BatchItemCard (an explicit variant); this guard keeps
-// the union out of the hook-bearing body so field access stays narrowed.
+/**
+ * Batch items render via BatchItemCard (an explicit variant); this guard keeps
+ * the union out of the hook-bearing body so field access stays narrowed.
+ */
 export function ItemCard({ item, ...rest }: ItemCardProps) {
   if (isBatchItem(item)) return null;
   return <OperationCard item={item} {...rest} />;

@@ -18,7 +18,7 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { LuTriangleAlert } from "react-icons/lu";
 import {
@@ -30,8 +30,8 @@ import {
 } from "~/components/Form";
 import { useCompanyToday, useUser } from "~/hooks";
 import { useCurrencyDecimals } from "~/hooks/useCurrencies";
+import { projectExpenseValidator } from "~/modules/projects/projects.models";
 import { path } from "~/utils/path";
-import { projectExpenseValidator } from "../../projects.models";
 
 type ChargeCostModalProps = {
   open?: boolean;

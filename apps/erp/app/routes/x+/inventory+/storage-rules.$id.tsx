@@ -5,12 +5,13 @@
 import { assertIsPost, error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { requireFeature } from "@carbon/ee/plan.server";
 import { upsertEnforcementRule } from "@carbon/ee/rules.server";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import type { ConditionAst } from "@carbon/utils";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
+import type { ConditionAst } from "@carbon/utils/rules";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data, useLoaderData } from "react-router";
 import { storageRuleValidator } from "~/modules/inventory/inventory.models";
@@ -18,9 +19,10 @@ import StorageRuleForm from "~/modules/inventory/ui/StorageRules/StorageRuleForm
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "inventory.storageRules": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Inventory.StorageRules.View
+  );
   const { id } = params;
   if (!id) throw notFound("id required");
   const rule = await api.shared.getEnforcementRule({ family: "storage", id });
@@ -30,13 +32,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "inventory.storageRules": "Edit"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Inventory.StorageRules.Edit
+  );
 
   await requireFeature({
     request,
-    client,
     companyId,
     feature: "STORAGE_RULES",
     redirectTo: path.to.storageRules
@@ -71,13 +73,11 @@ export default function EditStorageRuleRoute() {
   const dialog = useRouteDialog(path.to.storageRules);
   return (
     <StorageRuleForm
-      initialValues={
-        {
-          ...((rule ?? {}) as Record<string, unknown>),
-          conditionAst: (rule as { conditionAst: unknown })
-            .conditionAst as unknown as ConditionAst
-        } as never
-      }
+      initialValues={{
+        ...((rule ?? {}) as Record<string, unknown>),
+        conditionAst: (rule as { conditionAst: unknown })
+          .conditionAst as unknown as ConditionAst
+      }}
       open={dialog.open}
       onClose={dialog.close}
     />

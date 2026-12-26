@@ -2,12 +2,12 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import type { LabelSize } from "@carbon/utils";
+import type { LabelSize } from "@carbon/utils/labels";
 import { Document, Image, Page, Text, View } from "@react-pdf/renderer";
 import { createTw } from "react-pdf-tailwind";
+import { fitLabelText } from "../labels/label-fit";
 import { generateQRCode } from "../qr/qr-code";
 import {
-  fitKanbanLabelText,
   getKanbanLabelLayout,
   KANBAN_LABEL_COLORS,
   type KanbanLabelAction,
@@ -352,7 +352,7 @@ const ThermalKanbanLabels = ({
               color: style.color
             }}
           >
-            {fitKanbanLabelText(value, layout.textWidth, size)}
+            {fitLabelText(value, layout.textWidth, size)}
           </Text>
         );
 

@@ -1,0 +1,319 @@
+name: "Integration tests"
+
+# The integration tests (tests/integration) need a local database, so Checks' Test
+# job, which has none, never runs them. This boots a
+# migrated database and PostgREST and runs them, and fails if they cannot run.
+#
+# On every pull request that can change what they test: the ERP, the MES whose
+# server code they also test, any package these load (the migrations among them)
+# and the lockfile. A docs-only pull request does not wait for them. A pull
+# request runs only the test files its change can affect (`vitest --changed`):
+# those that import a changed file, or all of them when it changes a file every
+# test depends on without importing it (`forceRerunTriggers` in
+# tests/vitest.config.ts). A manual run and the nightly run on main run the
+# whole suite.
+#
+# `crbn test --integration` brings its own stack: Postgres from a snapshot
+# image of the migrated database, PostgREST behind the gateway, and Redis. It
+# runs the Vitest tests, then the SQL tests, and removes the stack. The nightly
+# run leaves on the triggers no test reads.
+#
+# The same database says whether the committed types and swagger schema match
+# the migrations (`--generate`), so `crbn up` does not have to regenerate them
+# on every boot. The
+# Catalog check (check.yml) holds the workflow catalog and its labels to the
+# committed swagger schema.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/erp/**"
+      - "apps/mes/**"
+      - "tests/**"
+      - "packages/**"
+      - "ci/checks/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "patches/**"
+      - ".nvmrc"
+      - "lingui.config.js"
+      - "scripts/generate-db-types.ts"
+      - "scripts/generate-swagger-docs.ts"
+      - "scripts/lib/generate-db-types.ts"
+      - "scripts/lib/swagger-schema.ts"
+      - ".github/workflows/integration-tests.yml"
+      - "!**/*.md"
+  workflow_dispatch:
+  # Nothing runs on a push to main, and a pull request runs only what its
+  # change can affect. This catches what that selection misses: a dependency
+  # neither a test's imports nor the trigger list name. It also saves main's
+  # test database, which every pull request can restore. A night when nothing
+  # the tests read changed runs nothing.
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nightly:
+    name: Anything to test tonight
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.changed.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # The pull requests' paths, below.
+      - id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: >-
+          .github/scripts/nightly-changed.sh integration-tests.yml
+          apps/erp/ apps/mes/ tests/ packages/ ci/checks/ package.json pnpm-lock.yaml
+          pnpm-workspace.yaml patches/ .nvmrc lingui.config.js scripts/generate-db-types.ts
+          scripts/generate-swagger-docs.ts scripts/lib/generate-db-types.ts
+          scripts/lib/swagger-schema.ts .github/workflows/integration-tests.yml
+          >> "$GITHUB_OUTPUT"
+
+  integration-tests:
+    name: Integration tests
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # What the migrations and the generators below write.
+      GENERATED: packages/database/src/types.ts packages/database/src/constants.ts packages/database/src/swagger-docs-schema.ts
+      # The base the pull request merges into; other runs take every file.
+      CHANGED: ${{ github.event_name == 'pull_request' && '--changed=HEAD^1' || '' }}
+    steps:
+      # This job runs the pull request's code, so the token is not left in
+      # .git/config for it to read.
+      # On a pull request HEAD is the pull request merged into its base;
+      # depth 2 keeps that base (HEAD^1), which `--changed` diffs against.
+      # The base branch fetched at depth 1 would have no merge base with HEAD.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # The test database's images (packages/dev/src/services/test-snapshot.ts):
+      # this run's own when an earlier run saved them, else the newest an
+      # earlier run of this pull request or main's nightly run saved. GitHub
+      # lets a run restore only what its own branch or its base saved. crbn
+      # test builds the images the restored ones lack, often only the last.
+      - name: Restore the database snapshot
+        id: snapshot
+        background: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/crbn-test-db.tar.zst
+          key: crbn-test-db-${{ hashFiles('packages/database/supabase/migrations/**', 'packages/database/src/authz/**', 'packages/database/src/event-system/**', 'packages/database/src/access/**', '!packages/database/src/**/*.test.ts', 'packages/dev/docker/init.sql', 'packages/dev/docker/shared-init.sql', 'packages/dev/docker/docker-compose.*.yml', 'packages/dev/src/services/test-snapshot.ts') }}
+          restore-keys: crbn-test-db-
+      - parallel:
+          - uses: pnpm/action-setup@v6
+          - uses: actions/setup-node@v7
+            with:
+              node-version-file: .nvmrc
+              package-manager-cache: false
+      - name: Wait for the database snapshot
+        wait: snapshot
+      # While the workspace installs. The file goes once loaded: one there at
+      # the end is images crbn test built, to save. One that does not load is a
+      # cache miss: crbn test builds the images it lacks.
+      - name: Load the database snapshot
+        id: load
+        background: true
+        run: |
+          set -o pipefail
+          tar="$RUNNER_TEMP/crbn-test-db.tar.zst"
+          [ -f "$tar" ] || exit 0
+          zstd -dc "$tar" | docker load -q ||
+            echo "::warning::The saved database snapshot did not load, so its images are built again."
+          rm "$tar"
+      - run: pnpm install --frozen-lockfile
+
+      # A deploy applies a migration dated before main's newest after it, and a
+      # new database before it, so the two can differ.
+      - name: Migrations come after main's
+        if: github.event_name == 'pull_request'
+        run: pnpm --silent --filter @carbon/checks migration-order HEAD^1
+
+      # A pull request that changes no migration, and nothing that writes or
+      # reads the files, cannot change them.
+      - name: Choose whether the generated files are checked
+        run: |
+          if [ -z "$CHANGED" ] || ! git diff --quiet HEAD^1 -- \
+            packages/database/supabase/migrations packages/dev pnpm-lock.yaml \
+            $GENERATED scripts/generate-db-types.ts scripts/generate-swagger-docs.ts \
+            scripts/lib .github/workflows/integration-tests.yml
+          then echo "CHECK_GENERATED=1" >> "$GITHUB_ENV"; fi
+
+      # A change that affects no test file does not build the database. The list
+      # goes to a file, not a pipe, so a vitest that fails fails the step.
+      - name: Choose the test files
+        working-directory: tests
+        run: |
+          pnpm exec vitest list --filesOnly $CHANGED > "$RUNNER_TEMP/test-files"
+          cat "$RUNNER_TEMP/test-files"
+          echo "TEST_FILES=$(wc -l < "$RUNNER_TEMP/test-files")" >> "$GITHUB_ENV"
+
+      # CI skips this during postinstall. Workflow tests call the ERP dispatcher,
+      # which reads the generated operation manifest when it loads.
+      - name: Generate the operation manifest
+        if: env.TEST_FILES != '0' || env.CHECK_GENERATED
+        run: pnpm run generate:mcp
+
+      - name: Wait for the snapshot's load
+        wait: load
+
+      # The tests a change reaches, then the SQL tests, on a stack of the run's
+      # own. With --generate it first writes the types and swagger from that
+      # database; the step after compares them with the committed ones.
+      - name: Integration tests
+        if: env.TEST_FILES != '0' || env.CHECK_GENERATED
+        env:
+          # Where crbn test writes the run's results, for the report below.
+          CARBON_TEST_REPORT_DIR: ${{ runner.temp }}/integration-results
+          # Where crbn test writes the database's images when it built one.
+          CARBON_TEST_SNAPSHOT_TAR: ${{ runner.temp }}/crbn-test-db.tar.zst
+        run: >-
+          packages/dev/bin/crbn test --integration
+          ${{ env.CHECK_GENERATED && '--generate' || '' }}
+          ${{ github.event_name == 'schedule' && '--all-triggers' || '' }}
+          -- $CHANGED
+
+      # One report of the Vitest tests and the SQL tests, laid out as the
+      # browser tests' is. The run's page has all of it, with every file and
+      # test; the Report job posts its summary (the counts and each failure)
+      # on the pull request, from a file.
+      - name: Make the report
+        if: ${{ !cancelled() }}
+        env:
+          CARBON_TEST_REPORT_DIR: ${{ runner.temp }}/integration-results
+          CARBON_TEST_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha || github.sha }}/tests
+        run: |
+          [ -e "$CARBON_TEST_REPORT_DIR/vitest.json" ] || exit 0
+          mkdir -p report
+          node packages/testing/src/integration-results.ts "$CARBON_TEST_REPORT_DIR" "$PWD/tests" > report/results.md
+          node packages/testing/src/integration-results.ts --summary "$CARBON_TEST_REPORT_DIR" "$PWD/tests" > report/comment.md
+          cat report/results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: integration-report
+          path: report
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # A run keeps the images it built, for the runs after it: main's for
+      # every pull request, a pull request's for itself. Saved when the tests
+      # fail too: the images do not depend on them.
+      - name: Did crbn test build the database
+        id: built
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f "$RUNNER_TEMP/crbn-test-db.tar.zst" ]; then echo "save=1" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && steps.built.outputs.save == '1' }}
+        with:
+          path: ${{ runner.temp }}/crbn-test-db.tar.zst
+          key: crbn-test-db-${{ hashFiles('packages/database/supabase/migrations/**', 'packages/database/src/authz/**', 'packages/database/src/event-system/**', 'packages/database/src/access/**', '!packages/database/src/**/*.test.ts', 'packages/dev/docker/init.sql', 'packages/dev/docker/shared-init.sql', 'packages/dev/docker/docker-compose.*.yml', 'packages/dev/src/services/test-snapshot.ts') }}
+
+      - name: Committed types and swagger match the migrations
+        if: ${{ !cancelled() && env.CHECK_GENERATED }}
+        run: |
+          if ! git diff --quiet -- $GENERATED || [ -n "$(git ls-files --others -- $GENERATED)" ]; then
+            git --no-pager diff --stat -- $GENERATED
+            git --no-pager diff -- $GENERATED | head -200
+            echo "::error::The committed database types or swagger schema do not match the migrations. Run crbn test --integration --generate, then pnpm generate:workflow-catalog, and commit what changed." >&2
+            exit 1
+          fi
+
+  # The run's state is one comment on the pull request, edited by each run:
+  # running, then the report. These two jobs run none of the pull request's
+  # code, so they may write to it; the tests' job, which runs it, may not. A
+  # fork's pull request gets a read-only token, so it has the run's page alone.
+  start:
+    name: Start
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    outputs:
+      comment: ${{ steps.say.outputs.comment }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Say the run started
+        id: say
+        run: |
+          run_url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          body=$(printf '<!-- integration-tests -->\n### ⏳ Integration tests running\nOn `%s`, for the tests the change reaches. [Follow the run](%s).\n' \
+            "${SHA:0:10}" "$run_url")
+          # One comment per pull request, found by its first line and edited.
+          id=$(gh api "repos/$GH_REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- integration-tests -->")) | .id' | tail -1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$id" -f body="$body" > /dev/null
+          else
+            id=$(gh api --method POST "repos/$GH_REPO/issues/$PR/comments" -f body="$body" --jq .id)
+          fi
+          echo "comment=$id" >> "$GITHUB_OUTPUT"
+
+  report:
+    name: Report
+    needs: [start, integration-tests]
+    if: ${{ !cancelled() && needs.start.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      COMMENT: ${{ needs.start.outputs.comment }}
+      RESULT: ${{ needs.integration-tests.result }}
+    steps:
+      # The report the tests' job wrote: posted as text, never run.
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: integration-report
+          path: report
+      - name: Post the result
+        run: |
+          run_url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          if [ -s report/comment.md ]; then
+            result=$(cat report/comment.md)
+            # The job also holds the migrations' order and the generated
+            # files to the tests' database: it can fail with every test green.
+            if [ "$RESULT" != success ] && ! grep -q '^### 🔴' report/comment.md; then
+              result="$result"$'\n\n'"**The job failed outside the tests:** [read its log]($run_url)."
+            fi
+          elif [ "$RESULT" = success ]; then
+            result="### ⚪ Integration tests: none reached"$'\n'"No integration test reads what this change touches."
+          else
+            result="### 🔴 Integration tests did not run"$'\n'"The run ended before the tests: [read its log]($run_url)."
+          fi
+          body=$(printf '<!-- integration-tests -->\n%s\n\n<sub>On `%s`, for the tests the change reaches · [every test, on the run'"'"'s page](%s)</sub>\n' \
+            "$result" "${SHA:0:10}" "$run_url")
+          gh api --method PATCH "repos/$GH_REPO/issues/comments/$COMMENT" -f body="$body" > /dev/null

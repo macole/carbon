@@ -6,6 +6,7 @@ import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import {
   addSsoDomain,
   deactivateSsoConnection,
@@ -16,7 +17,7 @@ import {
   verifySsoDomain
 } from "@carbon/ee/sso.server";
 import { validationError, validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import {
@@ -26,17 +27,20 @@ import {
 import { getDatabaseClient } from "~/services/database.server";
 import { path } from "~/utils/path";
 
-// Action-only route — the SSO admin UI lives on the Security screen. A direct
-// GET (typed URL, stale bookmark) lands there instead of erroring.
+/**
+ * Action-only route — the SSO admin UI lives on the Security screen. A direct
+ * GET (typed URL, stale bookmark) lands there instead of erroring.
+ */
 export async function loader() {
   throw redirect(path.to.security);
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await authorize(request, {
-    "settings.security": "Edit"
-  });
+  const { companyId, userId } = await authorize(
+    request,
+    Permissions.Settings.Security.Edit
+  );
 
   // Defense in depth on top of the ee module's self-gating: a non-Enterprise
   // deployment (or one without `sso` in AUTH_PROVIDERS) refuses the whole

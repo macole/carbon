@@ -5,8 +5,10 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { useDisclosure } from "@carbon/react";
-import { formatDate, redirect } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
+import { redirect } from "@carbon/utils/redirect";
 import {
   fromAbsolute,
   getLocalTimeZone,
@@ -97,9 +99,10 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, userId, api } = await authorize(request, {
-    "production.resourcePlanning": "View"
-  });
+  const { client, companyId, userId, api } = await authorize(
+    request,
+    Permissions.Production.ResourcePlanning.View
+  );
 
   const url = new URL(request.url);
   const searchParams = new URLSearchParams(url.search);
@@ -408,6 +411,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
             : Promise.resolve({ data: [], error: null }),
           getWorkCenterOutages(client, companyId, {
             workCenterIds: capacityWorkCenterIds,
+            now: now(timezone).toDate().getTime(),
             rangeEnd: spanEndMs
           }),
           view === "matrix"
@@ -880,6 +884,8 @@ export default function SchedulePeopleRoute() {
               absences={weekAbsences}
               employeeShiftId={employeeShiftId}
               employeeAbilityNames={employeeAbilityNames}
+              requiredAbilities={requiredAbilities}
+              employeeAbilities={employeeAbilities}
             />
           ) : (
             <PeopleBoard

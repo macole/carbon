@@ -5,9 +5,10 @@
 import { respond } from "@carbon/api/carbon.server";
 import { notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { asColor } from "@carbon/utils";
+import { asColor } from "@carbon/utils/color";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import { supplierStageValidator } from "~/modules/purchasing/purchasing.models";
@@ -18,15 +19,17 @@ export async function loader(args: LoaderFunctionArgs) {
   const { supplierStageId } = args.params;
   if (!supplierStageId) throw notFound("supplierStageId not found");
 
-  const { api } = await authorize(args.request, {
-    "purchasing.supplierStages": "View"
-  });
+  const { api } = await authorize(
+    args.request,
+    Permissions.Purchasing.SupplierStages.View
+  );
   const supplierStage = await api.purchasing.getSupplierStage({
     supplierStageId
   });
   if (!supplierStage.data) {
     return respond(args.request, supplierStage).redirect(
-      path.to.supplierStages
+      path.to.supplierStages,
+      { onError: path.to.supplierStages }
     );
   }
 

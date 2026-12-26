@@ -5,14 +5,18 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import SupplierLocations from "~/modules/purchasing/ui/Supplier/SupplierLocations";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "purchasing.suppliers": "View" });
+  const { api } = await authorize(
+    request,
+    Permissions.Purchasing.Suppliers.View
+  );
 
   const { supplierId } = params;
   if (!supplierId) throw new Error("Could not find supplierId");

@@ -4,6 +4,7 @@
 
 import type { Database } from "@carbon/database";
 import {
+  CUSTOM_FIELD_PREFIX,
   entityValue,
   isNull,
   listValue,
@@ -13,7 +14,8 @@ import {
   type RuntimeValue,
   type SearchCriterion,
   type SearchOutcome,
-  WORKFLOW_ENTITIES
+  WORKFLOW_ENTITIES,
+  type WorkflowCatalog
 } from "@carbon/ee/workflows";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { selectInCompany, withoutMembership } from "../company-scope";
@@ -58,27 +60,39 @@ function foundNothing(entity: string, returns: "one" | "list"): SearchOutcome {
   return { ok: true, value, matched: 0, dropped: 0 };
 }
 
-/** Runs one Lookup node's search as the workflow's owner. Operators mean exactly
- * what `runtime/compare.ts` says they mean, so the two can never disagree. */
-export async function runSearch(params: {
-  client: SupabaseClient<Database>;
-  companyId: string;
-  entity: string;
-  returns: "one" | "list";
-  criteria: SearchCriterion[];
-}): Promise<SearchOutcome> {
-  const { client, companyId, entity, returns, criteria } = params;
+/** One PostgREST filter a criterion became. */
+type SearchFilter =
+  | { field: string; method: "isNull" | "notNull" }
+  | {
+      field: string;
+      method: "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "ilike";
+      value: string | number | boolean;
+    };
 
+/** What a search reads, or the answer it gives without reading. Operators mean
+ * exactly what `runtime/compare.ts` says they mean, so the two can never disagree. */
+export function planSearch(
+  entity: string,
+  returns: "one" | "list",
+  criteria: SearchCriterion[],
+  catalog?: WorkflowCatalog
+):
+  | { answer: SearchOutcome }
+  | {
+      table: string;
+      columns: string;
+      filters: SearchFilter[];
+      customFieldIds: Set<string>;
+    } {
   const table = REGISTRY_ENTRIES[entity]?.table;
   const columns = selectedColumns(entity);
   if (table === undefined || columns === undefined) {
-    return { ok: false, error: `We no longer know what a ${entity} is.` };
+    return {
+      answer: { ok: false, error: `We no longer know what a ${entity} is.` }
+    };
   }
 
-  // The entity is only known at run time; typing it costs a 350-way instantiation.
-  const untyped = client as unknown as SupabaseClient;
-  let query = selectInCompany(untyped, table, columns, companyId);
-
+  const filters: SearchFilter[] = [];
   for (const criterion of criteria) {
     const { field, operator, value } = criterion;
 
@@ -87,66 +101,124 @@ export async function runSearch(params: {
     // before a catalog change was validated against a catalog that no longer exists.
     if (!(field in (WORKFLOW_ENTITIES[entity] ?? {}))) {
       return {
-        ok: false,
-        error: `We cannot search a ${entity} by "${field}".`
+        answer: {
+          ok: false,
+          error: `We cannot search a ${entity} by "${field}".`
+        }
       };
     }
 
     if (isNull(value)) {
       // Nothing is only ever equal or unequal to nothing; it is never ordered.
       if (operator === "eq") {
-        query = query.is(field, null);
+        filters.push({ field, method: "isNull" });
         continue;
       }
       if (operator === "neq") {
-        query = query.not(field, "is", null);
+        filters.push({ field, method: "notNull" });
         continue;
       }
-      return foundNothing(entity, returns);
+      return { answer: foundNothing(entity, returns) };
     }
 
     const scalar = scalarOf(value);
     if (scalar === undefined) {
       return {
-        ok: false,
-        error: `We cannot search "${field}" for that kind of value.`
+        answer: {
+          ok: false,
+          error: `We cannot search "${field}" for that kind of value.`
+        }
       };
     }
 
     switch (operator) {
       case "eq":
-        query = query.eq(field, scalar);
-        break;
       case "neq":
-        query = query.neq(field, scalar);
-        break;
       case "gt":
-        query = query.gt(field, scalar);
-        break;
       case "gte":
-        query = query.gte(field, scalar);
-        break;
       case "lt":
-        query = query.lt(field, scalar);
-        break;
       case "lte":
-        query = query.lte(field, scalar);
+        filters.push({ field, method: operator, value: scalar });
         break;
       // ilike, because these three ignore case and eq/neq do not.
       case "contains":
-        query = query.ilike(field, `%${scalar}%`);
+        filters.push({ field, method: "ilike", value: `%${scalar}%` });
         break;
       case "startsWith":
-        query = query.ilike(field, `${scalar}%`);
+        filters.push({ field, method: "ilike", value: `${scalar}%` });
         break;
       case "endsWith":
-        query = query.ilike(field, `%${scalar}`);
+        filters.push({ field, method: "ilike", value: `%${scalar}` });
         break;
       default:
         return {
-          ok: false,
-          error: `We cannot search by "${operator}".`
+          answer: { ok: false, error: `We cannot search by "${operator}".` }
         };
+    }
+  }
+  // A field id is a JSON key. Never splice it into the PostgREST selector.
+  const customFieldIds = new Set(
+    Object.keys(catalog?.getEntity(entity)?.properties ?? {})
+      .filter((key) => key.startsWith(CUSTOM_FIELD_PREFIX))
+      .map((key) => key.slice(CUSTOM_FIELD_PREFIX.length))
+  );
+  return {
+    table,
+    columns: customFieldIds.size ? `${columns}, customFields` : columns,
+    filters,
+    customFieldIds
+  };
+}
+
+/** Runs one Lookup node's search as the workflow's owner. */
+export async function runSearch(params: {
+  client: SupabaseClient<Database>;
+  companyId: string;
+  catalog?: WorkflowCatalog;
+  entity: string;
+  returns: "one" | "list";
+  criteria: SearchCriterion[];
+}): Promise<SearchOutcome> {
+  const { client, companyId, entity, returns, criteria } = params;
+
+  const plan = planSearch(entity, returns, criteria, params.catalog);
+  if ("answer" in plan) return plan.answer;
+  const { table, columns, filters, customFieldIds } = plan;
+
+  // The entity is only known at run time; typing it costs a 350-way instantiation.
+  const untyped = client as unknown as SupabaseClient;
+  let query = selectInCompany(untyped, table, columns, companyId);
+
+  for (const filter of filters) {
+    const { field } = filter;
+    switch (filter.method) {
+      case "isNull":
+        query = query.is(field, null);
+        break;
+      case "notNull":
+        query = query.not(field, "is", null);
+        break;
+      case "eq":
+        query = query.eq(field, filter.value);
+        break;
+      case "neq":
+        query = query.neq(field, filter.value);
+        break;
+      case "gt":
+        query = query.gt(field, filter.value);
+        break;
+      case "gte":
+        query = query.gte(field, filter.value);
+        break;
+      case "lt":
+        query = query.lt(field, filter.value);
+        break;
+      case "lte":
+        query = query.lte(field, filter.value);
+        break;
+      case "ilike":
+        query = query.ilike(field, String(filter.value));
+        break;
     }
   }
 
@@ -162,6 +234,14 @@ export async function runSearch(params: {
   const rows = (data ?? []) as unknown as Record<string, unknown>[];
   const found: RuntimeValue[] = [];
   for (const row of rows) {
+    // Only active fields in the owner's catalog may travel with a result.
+    if (row.customFields && typeof row.customFields === "object") {
+      row.customFields = Object.fromEntries(
+        Object.entries(row.customFields).filter(([id]) =>
+          customFieldIds.has(id)
+        )
+      );
+    }
     // The row rides along, so a later dot-path costs no second read.
     if (typeof row.id === "string")
       found.push(entityValue(entity, row.id, withoutMembership(table, row)));

@@ -5,8 +5,9 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
@@ -21,9 +22,10 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "people.payrollTotals": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.People.PayrollTotals.View
+  );
 
   // Payroll Totals feed the DCAA labor distribution: only with DCAA
   // timekeeping on.

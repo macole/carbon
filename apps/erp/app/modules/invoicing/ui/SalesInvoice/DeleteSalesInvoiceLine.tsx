@@ -2,13 +2,13 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { getItemReadableId } from "@carbon/utils";
+import { getItemReadableId } from "@carbon/utils/items";
 import { useLingui } from "@lingui/react/macro";
 import { useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
+import type { SalesInvoiceLine } from "~/modules/invoicing/types";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
-import type { SalesInvoiceLine } from "../../types";
 
 export default function DeleteSalesInvoiceLine({
   isOpen,

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Combobox,
   HStack,
@@ -30,16 +31,16 @@ import { Enumerable } from "~/components/Enumerable";
 import { useWorkCenters } from "~/components/Form/WorkCenters";
 import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUrlParams } from "~/hooks";
+import {
+  maintenanceDispatchPriority,
+  maintenanceDispatchStatuses,
+  maintenanceSource,
+  oeeImpact
+} from "~/modules/resources/resources.models";
+import type { MaintenanceDispatch } from "~/modules/resources/types";
 import { usePeople } from "~/stores";
 import type { ListItem } from "~/types";
 import { path } from "~/utils/path";
-import {
-  maintenanceDispatchPriority,
-  maintenanceDispatchStatus,
-  maintenanceSource,
-  oeeImpact
-} from "../../resources.models";
-import type { MaintenanceDispatch } from "../../types";
 import MaintenanceOeeImpact from "./MaintenanceOeeImpact";
 import MaintenancePriority from "./MaintenancePriority";
 import MaintenanceSource from "./MaintenanceSource";
@@ -156,7 +157,7 @@ const MaintenanceDispatchesTable = memo(
           header: t`Status`,
           cell: (item) => {
             const status =
-              item.getValue<(typeof maintenanceDispatchStatus)[number]>();
+              item.getValue<(typeof maintenanceDispatchStatuses)[number]>();
             return <MaintenanceStatus status={status} />;
           },
           meta: {
@@ -164,7 +165,7 @@ const MaintenanceDispatchesTable = memo(
             icon: <LuStar />,
             filter: {
               type: "static",
-              options: maintenanceDispatchStatus.map((status) => ({
+              options: maintenanceDispatchStatuses.map((status) => ({
                 value: status,
                 label: <MaintenanceStatus status={status} />
               }))
@@ -364,7 +365,7 @@ const MaintenanceDispatchesTable = memo(
             <MenuItem
               shortcut={MENU_ITEM_SHORTCUTS.delete}
               destructive
-              disabled={!permissions.has({ "resources.dispatches": "Full" })}
+              disabled={!permissions.has(Permissions.Resources.Dispatches.Full)}
               onClick={() => {
                 navigate(
                   `${path.to.deleteMaintenanceDispatch(row.id)}?${params.toString()}`
@@ -411,7 +412,7 @@ const MaintenanceDispatchesTable = memo(
                 }}
               />
             )}
-            {permissions.has({ "resources.dispatches": "Create" }) && (
+            {permissions.has(Permissions.Resources.Dispatches.Create) && (
               <New
                 label={t`Dispatch`}
                 to={`${path.to.newMaintenanceDispatch}?${params.toString()}`}

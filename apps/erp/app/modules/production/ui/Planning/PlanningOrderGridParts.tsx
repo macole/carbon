@@ -3,7 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { HStack, Skeleton } from "@carbon/react";
-import { formatDate, INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import type { PostgrestSingleResponse } from "@supabase/supabase-js";
@@ -55,9 +56,11 @@ export const QUANTITY_FIELD = {
   step: INPUT_STEP.quantity
 };
 
-// About eight orders tall. A part can have hundreds of open orders; past this
-// the grid scrolls inside itself and renders only the rows in view. That grid
-// lays its columns out fixed, so each column's `size` IS its width.
+/**
+ * About eight orders tall. A part can have hundreds of open orders; past this
+ * the grid scrolls inside itself and renders only the rows in view. That grid
+ * lays its columns out fixed, so each column's `size` IS its width.
+ */
 export const ORDER_GRID_MAX_HEIGHT = 400;
 
 export function SectionTitle({

@@ -2,7 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useMemo } from "react";
@@ -10,6 +11,7 @@ import { Link } from "react-router";
 import { Table } from "~/components";
 import { EditableNumber } from "~/components/Editable";
 import { Boolean, NumberControlled } from "~/components/Form";
+import Money from "~/components/Money";
 import {
   SetupSection,
   setupGridHeight,
@@ -17,10 +19,9 @@ import {
   useCellSave
 } from "~/components/Setup";
 import { useCurrencyDecimals, usePermissions } from "~/hooks";
+import type { LeasePolicy } from "~/modules/sales/sales.utils";
 import { path } from "~/utils/path";
-import type { LeasePolicy } from "../../sales.utils";
 import { LeaseClassificationPreview } from "./RentalLeaseClassification";
-import RentalMoney from "./RentalMoney";
 import { type RentalTerm, useRentalTermSave } from "./RentalSetupSteps";
 import type {
   RentalAgreement,
@@ -63,7 +64,7 @@ const RentalAgreementAccounting = ({
   const { save } = useRentalTermSave(id);
   const isDisabled =
     rentalAgreement.status !== "Draft" ||
-    !permissions.has({ "sales.rentalAgreements": "Edit" });
+    !permissions.has(Permissions.Sales.RentalAgreements.Edit);
   const hasEndDate = !!rentalAgreement.endDate;
   const hasPurchaseOption = (rentalAgreement.purchaseOptionAmount ?? 0) > 0;
 
@@ -302,7 +303,7 @@ function RentalUnitInputsGrid({
       value === null ? (
         <span className="text-muted-foreground">—</span>
       ) : (
-        <RentalMoney value={value} currencyCode={currencyCode} />
+        <Money value={value} currency={currencyCode} />
       ),
     [currencyCode]
   );

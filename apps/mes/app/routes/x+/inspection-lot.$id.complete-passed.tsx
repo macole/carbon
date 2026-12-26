@@ -6,27 +6,28 @@ import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { inspectionCompletePassedValidator } from "~/services/models";
+import { inspectionCompletePassedValidator } from "#/services/models";
 import {
   abilityBlockRefusal,
   returnPickedRemainders
-} from "~/services/operations.service";
+} from "#/services/operations.service";
 import {
   checkRequiredScans,
   checkStrictBackflush,
   getInspectionOutcomeState,
   postBulkCompletion,
   postSerialCompletions
-} from "~/services/quality.server";
+} from "#/services/quality.server";
 import {
   canPostPassedSamples,
   getPostableInspectionUnits
-} from "~/utils/inspectionOutcome";
-import { readOrigin, withOrigin } from "~/utils/origin";
-import { path } from "~/utils/path";
+} from "#/utils/inspectionOutcome";
+import { readOrigin, withOrigin } from "#/utils/origin";
+import { path } from "#/utils/path";
 
 // Completions posted here insert productionQuantity rows, whose SQL interceptor
 // can auto-flip the operation to 'Done' (and complete the job) inside the DB —
@@ -46,15 +47,18 @@ async function sweepIfOperationDone(
   await returnPickedRemainders(serviceRole, args);
 }
 
-// Progressive completion while the lot stays open: any unit that passed
-// inspection can move on immediately, without waiting for the disposition.
-// Explicit (a button, not auto-on-pass) so a verdict typo doesn't need a
-// compensating transaction — un-posted verdicts stay editable.
+/**
+ * Progressive completion while the lot stays open: any unit that passed
+ * inspection can move on immediately, without waiting for the disposition.
+ * Explicit (a button, not auto-on-pass) so a verdict typo doesn't need a
+ * compensating transaction — un-posted verdicts stay editable.
+ */
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "quality.inspections": "Edit"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Quality.Inspections.Edit
+  );
   const { id } = params;
   if (!id) throw new Error("id is required");
 
@@ -134,7 +138,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
       jobOperationId: state.jobOperationId,
       quantity: candidates.length,
       companyId,
-      userId
+      userId,
+      client
     });
     if (backflushCheck.error) {
       return fail(backflushCheck.error, backflushCheck.message!);
@@ -146,6 +151,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       workCenterId: state.operation.workCenterId,
       inspectionId: id,
       eventIds,
+      client,
       companyId,
       userId
     });
@@ -195,7 +201,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
     jobOperationId: state.jobOperationId,
     quantity,
     companyId,
-    userId
+    userId,
+    client
   });
   if (backflushCheck.error) {
     return fail(backflushCheck.error, backflushCheck.message!);

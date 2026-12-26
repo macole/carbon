@@ -10,8 +10,8 @@ import type {
   ShouldRevalidateFunction
 } from "react-router";
 import { Outlet, useLoaderData } from "react-router";
-import { userMiddleware } from "~/middleware/user";
-import { path } from "~/utils/path";
+import { userMiddleware } from "#/middleware/user";
+import { path } from "#/utils/path";
 
 /**
  * Layout for the wall-mounted work center displays.
@@ -30,8 +30,10 @@ import { path } from "~/utils/path";
  */
 export const middleware: MiddlewareFunction[] = [userMiddleware];
 
-// The refreshed session reaches the client through this loader, and the
-// refresh asks for no other loader to re-run.
+/**
+ * The refreshed session reaches the client through this loader, and the
+ * refresh asks for no other loader to re-run.
+ */
 export const shouldRevalidate: ShouldRevalidateFunction = ({
   formAction,
   defaultShouldRevalidate
@@ -45,12 +47,15 @@ export async function loader({ request }: LoaderFunctionArgs) {
   // still refreshes the token when it is expiring, and `CarbonProvider` (below)
   // renews it client-side — so the cheap revalidation keeps `expiresAt` fresh
   // and the session refreshes silently rather than reloading the page.
-  const { accessToken, expiresAt, expiresIn } = await requireAuthSession(
-    request,
-    { verify: false }
-  );
+  const { expiresAt, expiresIn } = await requireAuthSession(request, {
+    verify: false
+  });
 
-  return { session: { accessToken, expiresAt, expiresIn } };
+  // The boards read through their loaders, never the browser's client, and a
+  // refresh goes by `expiresAt` alone: the browser gets no token. A wall
+  // display is often a console terminal, whose token is the station
+  // account's, and nobody watches a screen nobody touches.
+  return { session: { accessToken: "", expiresAt, expiresIn } };
 }
 
 export default function DisplayLayout() {

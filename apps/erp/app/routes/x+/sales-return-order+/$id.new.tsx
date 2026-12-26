@@ -5,7 +5,7 @@
 import { respond } from "@carbon/api/carbon.server";
 import { authorize } from "@carbon/auth/auth.server";
 import { validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { salesReturnOrderLineFormValidator } from "~/modules/sales/sales.models";
 import { setCustomFields } from "~/utils/form";
@@ -25,7 +25,9 @@ export async function action(args: ActionFunctionArgs) {
     ...input.data,
     // The URL order, not the form's copy.
     salesReturnOrderId: orderId,
-    customFields: input.formData ? setCustomFields(input.formData) : undefined
+    customFields: input.formData
+      ? setCustomFields(input.formData, { isCreate: true })
+      : undefined
   });
   if (!result.data) {
     return respond(args.request, result).redirect(

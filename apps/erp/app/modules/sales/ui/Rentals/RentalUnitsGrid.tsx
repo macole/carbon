@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { MultiSelect, Select, ValidatedForm } from "@carbon/form";
 import {
   Alert,
@@ -20,7 +21,7 @@ import {
   ModalTitle,
   useDisclosure
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useEffect, useMemo, useRef } from "react";
@@ -30,18 +31,18 @@ import { Table } from "~/components";
 import { EditableList, EditableNumber } from "~/components/Editable";
 import { Submit } from "~/components/Form";
 import { ConfirmDelete } from "~/components/Modals";
+import Money from "~/components/Money";
 import {
   rowMenuColumn,
   setupGridHeight,
   useCellSave
 } from "~/components/Setup";
 import { useCurrencyDecimals, useDrawerItem, usePermissions } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   rentalAgreementLinesAddValidator,
   rentalRateUnits
-} from "../../sales.models";
-import RentalMoney from "./RentalMoney";
+} from "~/modules/sales/sales.models";
+import { path } from "~/utils/path";
 import type {
   RentableFleetAsset,
   RentalAgreement,
@@ -82,7 +83,7 @@ const RentalUnitsGrid = ({
   const agreementId = rentalAgreement.id!;
   const currencyCode = rentalAgreement.currencyCode ?? "";
   const currencyDecimals = useCurrencyDecimals(currencyCode);
-  const canEdit = permissions.has({ "sales.rentalAgreements": "Edit" });
+  const canEdit = permissions.has(Permissions.Sales.RentalAgreements.Edit);
 
   const addUnits = useDisclosure();
   const {
@@ -162,11 +163,7 @@ const RentalUnitsGrid = ({
         header: t`Rate`,
         cell: ({ row }) =>
           row.original.rate > 0 ? (
-            <RentalMoney
-              value={row.original.rate}
-              currencyCode={currencyCode}
-              rate
-            />
+            <Money value={row.original.rate} currency={currencyCode} rate />
           ) : (
             <span className="text-red-500">
               <Trans>No rate</Trans>
@@ -203,7 +200,7 @@ const RentalUnitsGrid = ({
         <MenuItem
           shortcut={MENU_ITEM_SHORTCUTS.delete}
           destructive
-          disabled={!permissions.has({ "sales.rentalAgreements": "Full" })}
+          disabled={!permissions.has(Permissions.Sales.RentalAgreements.Full)}
           onClick={() => openDelete(line)}
         >
           <MenuIcon icon={<LuTrash />} />
@@ -219,7 +216,7 @@ const RentalUnitsGrid = ({
     [columns, renderRowMenu, t]
   );
 
-  const canAdd = permissions.has({ "sales.rentalAgreements": "Create" });
+  const canAdd = permissions.has(Permissions.Sales.RentalAgreements.Create);
 
   return (
     <div className="flex w-full flex-col gap-4">

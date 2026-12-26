@@ -6,13 +6,15 @@ import {
   CarbonEdition,
   CarbonProvider,
   CONTROLLED_ENVIRONMENT,
-  getMESUrl,
   ITAR_RIDER_PDF_PATH,
   isAuthProviderEnabled,
   SESSION_HEARTBEAT_MS,
   SESSION_IDLE_LOCK_MS
 } from "@carbon/auth";
-import { getCarbonForRequest } from "@carbon/auth/client.server";
+import {
+  getCarbonForRequest,
+  getCarbonServiceRole
+} from "@carbon/auth/client.server";
 import { getCompanyId, setCompanyId } from "@carbon/auth/company.server";
 import { userHasVerifiedTotpFactor } from "@carbon/auth/mfa.server";
 import {
@@ -21,6 +23,7 @@ import {
   updateCompanySession
 } from "@carbon/auth/session.server";
 import { getUserClaims } from "@carbon/auth/users.server";
+import { Permissions } from "@carbon/database/access";
 import { withEmailDelivery } from "@carbon/ee";
 import { isApprovalRequired } from "@carbon/ee/approvals.server";
 import { isAuditLogEnabled } from "@carbon/ee/audit.server";
@@ -31,6 +34,7 @@ import { SERVER_MAIL_CONFIGURED } from "@carbon/lib/email.server";
 import { getLogger } from "@carbon/logger";
 import { getImplementationCheckStates } from "@carbon/onboarding/server";
 import type { PrintingSettings } from "@carbon/printing";
+import { getPrinterChoices } from "@carbon/printing";
 import { PrintingProvider } from "@carbon/printing/ui";
 import { RouteRealtime, useLoaderQuery } from "@carbon/query";
 import { RefreshRate, setClientCompanyId } from "@carbon/query/cache";
@@ -45,23 +49,24 @@ import {
   useKeyboardWedge,
   useMode,
   useNProgress,
+  useRouteData,
   useThemeStyle,
   useViewport
 } from "@carbon/react";
+import { RouteErrorBoundary } from "@carbon/react/ErrorBoundary";
 import { getStripeCustomerByCompanyId } from "@carbon/stripe/stripe.server";
+import { requiresItarEntityCertification } from "@carbon/utils/const";
+import { formatDate } from "@carbon/utils/date";
+import { redirect } from "@carbon/utils/redirect";
 import {
   deferRootActionPost,
-  Edition,
-  formatDate,
-  redirect,
-  redirectExternal,
-  requiresItarEntityCertification,
   SHELL_MAX_AGE_MS
-} from "@carbon/utils";
+} from "@carbon/utils/revalidate";
+import { Edition } from "@carbon/utils/types";
 import { useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import posthog from "posthog-js";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { Suspense, useEffect } from "react";
 import type {
   LoaderFunctionArgs,
@@ -71,7 +76,9 @@ import type {
 import { Await, data, Outlet, useLoaderData } from "react-router";
 import { RealtimeDataProvider } from "~/components";
 import ChangelogPanel from "~/components/ChangelogPanel";
+import ConsoleTerminal from "~/components/ConsoleTerminal";
 import {
+  CollapsibleSidebarProvider,
   ModuleSidebarLayout,
   PrimaryNavigation,
   Topbar
@@ -97,6 +104,7 @@ import {
   employeeCompaniesOf,
   getEmployeeCompanies
 } from "~/modules/settings/settings.service";
+import { integrationsForShell } from "~/modules/settings/settings.utils";
 import {
   getAppShell,
   getCustomFieldsSchemas,
@@ -153,10 +161,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const { accessToken, companyId, email, expiresAt, expiresIn, userId } =
     authSession;
 
-  // Block ERP access when console mode is active on this terminal.
-  // Console terminals should only access the MES app.
+  // A console terminal works only in the MES, in any company: the shell shows
+  // a page linking there.
   if (authSession.console) {
-    throw redirectExternal(getMESUrl());
+    return data({ consoleTerminal: true as const });
   }
 
   // const { computeRegion, proxyRegion } = parseVercelId(
@@ -222,16 +230,48 @@ export async function loader({ request }: LoaderFunctionArgs) {
     return null;
   });
 
+  // Which integrations are set up, past RLS: see `integrationsForShell`.
+  const installedIntegrations = getCarbonServiceRole()
+    .from("companyIntegration")
+    .select("*")
+    .eq("companyId", companyId)
+    .then(({ data, error }) => {
+      if (error) {
+        log.error("Failed to read the company's integrations", {
+          companyId,
+          error
+        });
+      }
+      return data;
+    });
+
   // Parallelize all requests
-  const [shell, stripeCustomer, plan, customFields, claims, itarCertification] =
-    await Promise.all([
-      shellPromise,
-      getStripeCustomerByCompanyId(companyId, userId),
-      getPlan(client, companyId),
-      getCustomFieldsSchemas(client, { companyId }),
-      getUserClaims(userId, companyId),
-      itarCertificationPromise
-    ]);
+  const [
+    shell,
+    stripeCustomer,
+    plan,
+    customFields,
+    claims,
+    itarCertification,
+    printerRoutes,
+    installed
+  ] = await Promise.all([
+    shellPromise,
+    getStripeCustomerByCompanyId(companyId, userId),
+    getPlan(companyId),
+    getCustomFieldsSchemas(client, { companyId }),
+    getUserClaims(userId, companyId),
+    itarCertificationPromise,
+    // As the system, as the MES reads them: printing a label needs no Settings access, and no URL leaves the server.
+    getPrinterChoices(getCarbonServiceRole(), companyId),
+    installedIntegrations
+  ]);
+  if (printerRoutes.error) {
+    log.warning("Failed to read printer routes", {
+      companyId,
+      error: printerRoutes.error
+    });
+  }
 
   // The same shapes the nine separate reads returned, so what follows reads as
   // it did. A failed shell read fails each of them, as each could before.
@@ -243,10 +283,19 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const integrations = read(shell.data?.companyIntegrations);
   // Whether documents can be emailed, settled once for every
   // `integrations.has("email")` (withEmailDelivery).
-  const companyIntegrations = withEmailDelivery(
-    integrations.data ?? [],
-    companyId,
-    SERVER_MAIL_CONFIGURED
+  // Email's state comes from the full row (its provider and account), so it
+  // is settled before a row the user can't read loses its settings. Without
+  // the system read, the user's own rows are all there is, as before.
+  const readableIntegrationIds = new Set(
+    (integrations.data ?? []).map((integration) => integration.id)
+  );
+  const companyIntegrations = integrationsForShell(
+    withEmailDelivery(
+      installed ?? integrations.data ?? [],
+      companyId,
+      SERVER_MAIL_CONFIGURED
+    ),
+    readableIntegrationIds
   );
   const companySettings = read(shell.data?.companySettings ?? undefined);
   const savedViews = read(shell.data?.savedViews);
@@ -254,7 +303,6 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const groups = { data: shell.data?.groups ?? [], error: shell.error };
   const defaults = read(shell.data?.defaults ?? undefined);
   const modulePreferences = read(shell.data?.modulePreferences);
-  const printerRoutes = read(shell.data?.printerRoutes);
 
   // A failed read is the database or the API being briefly away — a deploy
   // restarts them — not a reason to end the session. Signing out on it sent
@@ -399,9 +447,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
       required: mfaRequired && !mfaEnrolled,
       controlledEnvironment: CONTROLLED_ENVIRONMENT
     },
-    // Session lock/termination (NIST 3.1.10/3.1.11) — client idle UX config. The
-    // ERP shell already redirected any console session to MES above, so no console
-    // exemption is needed here. Server enforcement lives in requireAuthSession.
+    // Session lock/termination (NIST 3.1.10/3.1.11) — client idle UX config; console
+    // sessions returned above. Server enforcement lives in requireAuthSession.
     sessionTimeout: {
       enabled: CONTROLLED_ENVIRONMENT,
       idleMs: SESSION_IDLE_LOCK_MS,
@@ -417,8 +464,44 @@ export async function loader({ request }: LoaderFunctionArgs) {
   });
 }
 
+type LoaderData = ReturnType<typeof useLoaderData<typeof loader>>;
+type ShellData = Exclude<LoaderData, { consoleTerminal: true }>;
+
+const consoleTerminalPage = (
+  <ConsoleTerminal mesUrl={MES_URL} logoutAction={path.to.logout} />
+);
+
+/**
+ * A page that throws past its module's boundary renders inside the shell, so the
+ * sidebar stays; a console terminal shows the terminal page instead.
+ */
+export function ErrorBoundary() {
+  const shell = useRouteData<LoaderData>(path.to.authenticatedRoot);
+  if (shell && "consoleTerminal" in shell) return consoleTerminalPage;
+  if (!shell) return <RouteErrorBoundary />;
+  return <AppShell loaderData={shell} page={<RouteErrorBoundary />} />;
+}
+
 export default function AuthenticatedRoute() {
   const loaderData = useLoaderData<typeof loader>();
+  if ("consoleTerminal" in loaderData) return consoleTerminalPage;
+  return (
+    <AppShell
+      loaderData={loaderData}
+      // Remount on a company switch, or a form keeps the previous company's
+      // values and saves them to the new one.
+      page={<Outlet key={loaderData.company?.companyId} />}
+    />
+  );
+}
+
+function AppShell({
+  loaderData,
+  page
+}: {
+  loaderData: ShellData;
+  page: ReactNode;
+}) {
   const { isPhone } = useViewport();
   const {
     company,
@@ -433,24 +516,11 @@ export default function AuthenticatedRoute() {
   } = loaderData;
   // During render, not in an effect: clientLoaders and the first child read it.
   setClientCompanyId(company?.id ?? null, user?.id ?? null);
-  const { t } = useLingui();
   // Not data a save or a realtime change touches, so it refreshes on its own.
   const systemStatus = useLoaderQuery<typeof systemStatusLoader>(
     path.to.api.systemStatus,
     { invalidate: false, refetchInterval: RefreshRate.Low }
   );
-  const { locale } = useLocale();
-  const moveDate = systemStatus.data?.accountMoveDate;
-  // The account move outranks the deployment-wide announcement, and cannot
-  // be dismissed: it stays until the date is cleared on the company.
-  const announcement = moveDate
-    ? {
-        id: `account-move:${moveDate}`,
-        severity: "warning" as const,
-        message: t`🚨 Heads up: on ${formatDate(moveDate, { dateStyle: "long" }, locale)} your account will be moved to erp.try.carbon.ms`,
-        dismissible: false
-      }
-    : systemStatus.data?.announcement;
   useEffect(() => {
     shellLoadedAt = Date.now();
   }, [loaderData]);
@@ -524,7 +594,7 @@ export default function AuthenticatedRoute() {
     (entityBlocking || !itarCertification.userCertified)
   ) {
     if (entityBlocking) {
-      itarScreen = permissions.has({ "users.accounts": "Edit" }) ? (
+      itarScreen = permissions.has(Permissions.Users.Accounts.Edit) ? (
         <ItarEntityCertification
           companyName={companyName ?? "your company"}
           riderPdfPath={ITAR_RIDER_PDF_PATH}
@@ -603,30 +673,28 @@ export default function AuthenticatedRoute() {
                           Mounted only on phones so their hooks
                           (notifications, sheets) never run on desktop. */}
                       {isPhone && <MobileAppBar />}
-                      <Topbar />
-                      <AnnouncementBar
-                        announcement={announcement}
-                        userId={user?.id ?? ""}
-                        dismissLabel={t`Dismiss`}
-                        defaultLinkLabel={t`Learn more`}
-                      />
-                      <main className="flex-1 overflow-y-auto scrollbar-hide relative">
-                        <ModuleSidebarLayout>
-                          {/* A company switch stays on the same page. Without the key the page
-                              keeps its state, so a form still held the previous company's
-                              values and saving wrote them to the new one. */}
-                          <Outlet key={companyId} />
-                        </ModuleSidebarLayout>
-                        {/* Room to scroll a page's end out from under the
-                            floating dock. A spacer, not padding: padding would
-                            shrink h-full pages and end them above the dock. */}
-                        {isPhone && (
-                          <div
-                            aria-hidden
-                            className="h-[var(--dock-height,0px)] md:hidden"
-                          />
-                        )}
-                      </main>
+                      {/* Wraps the top bar too, so its toggle can reopen the
+                          module sidebar from any page, not only from a table. */}
+                      <CollapsibleSidebarProvider>
+                        <Topbar />
+                        <ShellAnnouncement
+                          moveDate={systemStatus.data?.accountMoveDate}
+                          announcement={systemStatus.data?.announcement}
+                          userId={user?.id ?? ""}
+                        />
+                        <main className="flex-1 overflow-y-auto scrollbar-hide relative">
+                          <ModuleSidebarLayout>{page}</ModuleSidebarLayout>
+                          {/* Room to scroll a page's end out from under the
+                              floating dock. A spacer, not padding: padding would
+                              shrink h-full pages and end them above the dock. */}
+                          {isPhone && (
+                            <div
+                              aria-hidden
+                              className="h-[var(--dock-height,0px)] md:hidden"
+                            />
+                          )}
+                        </main>
+                      </CollapsibleSidebarProvider>
                       {isPhone && (
                         <MobileBottomChrome>
                           <MobileDock />
@@ -673,5 +741,41 @@ export default function AuthenticatedRoute() {
         </CarbonProvider>
       )}
     </div>
+  );
+}
+
+// Its own component, not part of the layout: react-aria's useLocale reads
+// useIsSSR, which re-renders synchronously right after hydration. In the layout
+// that re-render reached every Suspense boundary still hydrating below it and
+// threw "This Suspense boundary received an update before it finished
+// hydrating" on every page load.
+function ShellAnnouncement({
+  moveDate,
+  announcement,
+  userId
+}: {
+  moveDate: string | null | undefined;
+  announcement: ComponentProps<typeof AnnouncementBar>["announcement"];
+  userId: string;
+}) {
+  const { t } = useLingui();
+  const { locale } = useLocale();
+  // The account move outranks the deployment-wide announcement, and cannot
+  // be dismissed: it stays until the date is cleared on the company.
+  const shown = moveDate
+    ? {
+        id: `account-move:${moveDate}`,
+        severity: "warning" as const,
+        message: t`🚨 Heads up: on ${formatDate(moveDate, { dateStyle: "long" }, locale)} your account will be moved to erp.try.carbon.ms`,
+        dismissible: false
+      }
+    : announcement;
+  return (
+    <AnnouncementBar
+      announcement={shown}
+      userId={userId}
+      dismissLabel={t`Dismiss`}
+      defaultLinkLabel={t`Learn more`}
+    />
   );
 }

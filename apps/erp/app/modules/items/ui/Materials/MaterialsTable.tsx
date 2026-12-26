@@ -26,8 +26,9 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { distinctItemText } from "@carbon/utils";
+import { distinctItemText } from "@carbon/utils/items";
 
+import { Permissions } from "@carbon/database/access";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -77,11 +78,12 @@ import { useFilters } from "~/components/Table/components/Filter/useFilters";
 import { usePermissions } from "~/hooks";
 import { useBulkFormAction } from "~/hooks/useBulkAction";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
+import { itemTrackingTypes } from "~/modules/items/items.models";
+import type { MaterialListItem } from "~/modules/items/types";
+import { ITEM_LIST_EXPORT_VALUES } from "~/modules/items/ui/item-list-export";
 import { methodType } from "~/modules/shared/shared.models";
 import { usePeople, useSuppliers } from "~/stores";
 import { path } from "~/utils/path";
-import { itemTrackingTypes } from "../../items.models";
-import type { MaterialListItem } from "../../types";
 
 type MaterialsTableProps = {
   data: MaterialListItem[];
@@ -167,13 +169,13 @@ const MaterialsTable = memo((props: MaterialsTableProps) => {
           icon: <LuBookMarked />,
           // The accessor is the raw item id — export the readable id
           // the cell shows instead of a UUID.
-          exportValue: (row) => row.readableIdWithRevision ?? null
+          exportValue: ITEM_LIST_EXPORT_VALUES.id
         }
       },
       exportOnlyColumn<MaterialListItem>({
         id: "itemName",
         header: t`Item Name`,
-        value: (row) => row.name ?? null
+        value: ITEM_LIST_EXPORT_VALUES.itemName
       }),
       {
         accessorKey: "description",
@@ -735,7 +737,7 @@ const MaterialsTable = memo((props: MaterialsTableProps) => {
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
-            disabled={!permissions.has({ "parts.materials": "Full" })}
+            disabled={!permissions.has(Permissions.Parts.Materials.Full)}
             onClick={() => {
               setSelectedItem(row);
               deleteItemModal.onOpen();
@@ -774,9 +776,9 @@ const MaterialsTable = memo((props: MaterialsTableProps) => {
           }
         ]}
         primaryAction={
-          permissions.has({ "parts.materials": "Create" }) && (
+          permissions.has(Permissions.Parts.Materials.Create) && (
             <div className="flex items-center gap-2">
-              {permissions.has({ "parts.itemGroups": "View" }) && (
+              {permissions.has(Permissions.Parts.ItemGroups.View) && (
                 <Button
                   variant="secondary"
                   leftIcon={<LuGroup />}

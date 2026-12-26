@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -15,6 +16,7 @@ import {
   useRouteDialog,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import { Hidden, Input, Submit, Users } from "~/components/Form";
@@ -35,8 +37,8 @@ const GroupForm = ({ initialValues }: GroupFormProps) => {
   const isEditing = !!initialValues.id;
 
   const isDisabled = isEditing
-    ? !permissions.has({ "users.groups": "Edit" })
-    : !permissions.has({ "users.groups": "Create" });
+    ? !permissions.has(Permissions.Users.Groups.Edit)
+    : !permissions.has(Permissions.Users.Groups.Create);
 
   return (
     <Drawer
@@ -47,6 +49,7 @@ const GroupForm = ({ initialValues }: GroupFormProps) => {
     >
       <DrawerContent>
         <ValidatedForm
+          data-testid={getTestId("form", "group")}
           validator={groupValidator}
           method="post"
           action={

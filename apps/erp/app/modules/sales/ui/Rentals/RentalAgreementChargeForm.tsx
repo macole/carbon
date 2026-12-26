@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -15,7 +16,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { useFetcher } from "react-router";
@@ -32,7 +33,7 @@ import {
 } from "~/components/Form";
 import { useTaxCodeRateOn } from "~/components/Form/RecoverableTax";
 import { useCurrencyDecimals, usePermissions } from "~/hooks";
-import { rentalAgreementChargeValidator } from "../../sales.models";
+import { rentalAgreementChargeValidator } from "~/modules/sales/sales.models";
 
 type RentalAgreementChargeFormProps = {
   initialValues: z.infer<typeof rentalAgreementChargeValidator>;
@@ -145,7 +146,7 @@ const RentalAgreementChargeForm = ({
               <HStack>
                 <Submit
                   isDisabled={
-                    !permissions.has({ "sales.rentalAgreements": "Create" })
+                    !permissions.has(Permissions.Sales.RentalAgreements.Create)
                   }
                 >
                   <Trans>Save</Trans>

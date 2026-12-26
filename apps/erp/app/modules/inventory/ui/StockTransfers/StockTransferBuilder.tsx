@@ -3,6 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { Result } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
+import { RoundingMode, round } from "@carbon/database/precision";
 import { useRuleViolations } from "@carbon/ee/rules";
 import {
   Badge,
@@ -28,7 +30,7 @@ import {
   useViewport,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP, RoundingMode, round } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import {
   createContext,
@@ -56,6 +58,11 @@ import StorageUnit from "~/components/Form/StorageUnit";
 import { PhoneActionBar } from "~/components/Layout/Mobile/ChromeSlots";
 import { useDrawerItem, usePermissions, useQuantityFormatter } from "~/hooks";
 import { useNonNettableStorageUnits } from "~/hooks/useNonNettableStorageUnits";
+import { isSameStorageUnit } from "~/modules/inventory/inventory.models";
+import {
+  AssignBatchModal,
+  type ExistingBatch
+} from "~/modules/inventory/ui/Inventory/AssignBatchModal";
 import type { StockTransferWizardLine } from "~/stores";
 import {
   addTransferLine,
@@ -67,11 +74,6 @@ import {
   useStockTransferWizard
 } from "~/stores";
 import { path } from "~/utils/path";
-import { isSameStorageUnit } from "../../inventory.models";
-import {
-  AssignBatchModal,
-  type ExistingBatch
-} from "../Inventory/AssignBatchModal";
 import type {
   StockFilterDefinition,
   StockFilterOption,
@@ -1084,7 +1086,9 @@ function UnnumberedStock({
           ) : (
             <Button
               size="sm"
-              isDisabled={!permissions.has({ "inventory.quantities": "Edit" })}
+              isDisabled={
+                !permissions.has(Permissions.Inventory.Quantities.Edit)
+              }
               onClick={() => {
                 setOpen(false);
                 onAssignBatch();
@@ -1706,7 +1710,7 @@ function WizardFooter({
           {content}
         </div>
       )}
-      <createRules.ViolationModal />
+      {createRules.violationModal}
     </>
   );
 }

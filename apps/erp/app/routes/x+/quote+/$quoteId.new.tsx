@@ -6,7 +6,7 @@ import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { quoteLineValidator } from "~/modules/sales/sales.models";
 import { setCustomFields } from "~/utils/form";
@@ -29,7 +29,7 @@ export async function action(args: ActionFunctionArgs) {
       : undefined,
     // The URL quote, not the form's copy.
     quoteId,
-    customFields: setCustomFields(formData),
+    customFields: setCustomFields(formData, { isCreate: true }),
     acknowledged: formData.get("acknowledged") === "true"
   });
   // An error is toasted; the violation modal reads `violations`.

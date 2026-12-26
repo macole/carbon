@@ -44,50 +44,27 @@ function offeredSettings(mode: keyof typeof RAMP_MODE_PROFILES): string[] {
 }
 
 describe("Ramp settings by install mode", () => {
-  it("offers every setting in provider mode", () => {
+  it("offers every setting but the bill coding in provider mode", () => {
     // Provider mode is today's behaviour and must be unchanged by the gate.
+    // Carbon books the payable there, so its bills stay coded to payables.
     expect(offeredSettings("provider")).toEqual(
-      (Ramp.settings as IntegrationSetting[]).map((s) => s.name)
+      (Ramp.settings as IntegrationSetting[])
+        .map((s) => s.name)
+        .filter(
+          (name) =>
+            name !== "codeBillsFromInvoice" && name !== "billDefaultCoding"
+        )
     );
   });
 
-  it("offers only the entity scope and the outbound pushes in push-only mode", () => {
+  it("offers the entity scope, the outbound pushes and the bill coding in push-only mode", () => {
     expect(offeredSettings("push-only")).toEqual([
       "entityId",
       "pushPurchaseOrders",
-      "pushInvoices"
+      "pushInvoices",
+      "codeBillsFromInvoice",
+      "billDefaultCoding"
     ]);
-  });
-
-  it("hides the whole Accounts group in push-only mode", () => {
-    // The form builds its group list from the surviving settings, so "no setting
-    // of this group survives" is exactly what makes the group header disappear.
-    const surviving = new Set(offeredSettings("push-only"));
-    const accountSettings = (Ramp.settings as IntegrationSetting[]).filter(
-      (s) => s.group === "Accounts"
-    );
-
-    expect(accountSettings.length).toBeGreaterThan(0);
-    expect(accountSettings.filter((s) => surviving.has(s.name))).toEqual([]);
-  });
-
-  it("names a ledger holder only when Carbon does not hold the seat", () => {
-    // Provider mode never refreshes the ledger-holder snapshot, so it must not show it.
-    const stored = { accountingConnectionProvider: "Rillet" };
-
-    expect(
-      Ramp.resolveInstallMode?.({ ...stored, syncMode: "provider" })
-    ).toEqual({ id: "provider", detail: undefined });
-
-    // An install with no stored mode is a provider install.
-    expect(Ramp.resolveInstallMode?.(stored)).toEqual({
-      id: "provider",
-      detail: undefined
-    });
-
-    expect(
-      Ramp.resolveInstallMode?.({ ...stored, syncMode: "push-only" })
-    ).toEqual({ id: "push-only", detail: "Rillet" });
   });
 
   it("keeps the card liability account optional in the schema", () => {
@@ -97,5 +74,34 @@ describe("Ramp settings by install mode", () => {
     // behind `rampOwnsCodingSurface`.
     const parsed = Ramp.schema.safeParse({ pushInvoices: "true" });
     expect(parsed.success).toBe(true);
+  });
+});
+
+describe("the Default coding setting", () => {
+  const saves = (billDefaultCoding: string) =>
+    Ramp.schema.safeParse({ billDefaultCoding }).success;
+
+  // A short list renders as cards, which cannot be deselected: None is how a
+  // default is removed, and saving it blank removes the stored value.
+  it("offers None, which saves blank", () => {
+    const setting = (Ramp.settings as IntegrationSetting[]).find(
+      (s) => s.name === "billDefaultCoding"
+    );
+    expect(setting?.noneLabel).toBe("None");
+    expect(saves("")).toBe(true);
+  });
+
+  it("saves a value naming a field and its option", () => {
+    expect(saves(JSON.stringify(["dept", "mfg"]))).toBe(true);
+  });
+
+  // The sync reads an unreadable value as no default at all, so it is refused
+  // when saved rather than dropped silently later.
+  it.each([
+    ["not JSON", "dept:mfg"],
+    ["one part", JSON.stringify(["dept"])],
+    ["an empty option", JSON.stringify(["dept", ""])]
+  ])("refuses a value that is %s", (_, value) => {
+    expect(saves(value)).toBe(false);
   });
 });

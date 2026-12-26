@@ -30,7 +30,7 @@ import {
   ToggleGroup,
   ToggleGroupItem
 } from "@carbon/react";
-import { getTimezones } from "@carbon/utils";
+import { getTimezones } from "@carbon/utils/geo";
 import { getLocalTimeZone } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMemo, useState } from "react";
@@ -41,9 +41,12 @@ import {
   useWorkflowCatalog,
   useWorkflowEventLabel,
   useWorkflowLabel
-} from "../../catalog";
-import { useBuilderStore } from "../../context";
-import { FormStack, Section } from "../layout";
+} from "~/modules/workflows/ui/Builder/catalog";
+import {
+  FormStack,
+  Section
+} from "~/modules/workflows/ui/Builder/config/layout";
+import { useBuilderStore } from "~/modules/workflows/ui/Builder/context";
 import type { NodeFormProps } from "./index";
 
 const WEEKDAY_ABBR = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];

@@ -10,8 +10,10 @@ import {
 import {
   BaseEntitySyncer,
   type BatchSyncResult,
+  getPushedVersion,
   type SyncResult,
-  toSyncResultError
+  toSyncResultError,
+  stopsBatch
 } from "./types";
 import { withTriggersDisabled } from "./utils";
 
@@ -42,13 +44,13 @@ export abstract class ChargeSyncerBase<
     return "Card charge";
   }
   protected abstract deleteRemote(remoteId: string): Promise<void>;
-  protected abstract upsertRemote(
+  protected abstract override upsertRemote(
     data: Omit<TRemote, TOmit>,
     localId: string,
     existingRemoteId?: string | null
   ): Promise<string>;
 
-  async pushToAccounting(entityId: string): Promise<SyncResult> {
+  override async pushToAccounting(entityId: string): Promise<SyncResult> {
     if (!this.config.enabled)
       return {
         status: "skipped",
@@ -65,7 +67,7 @@ export abstract class ChargeSyncerBase<
           this.provider.id
         )
       ]);
-      return this.pushLoadedToAccounting(entityId, localEntity, mapping);
+      return await this.pushLoadedToAccounting(entityId, localEntity, mapping);
     } catch (error) {
       return this.failedPush(entityId, error);
     }
@@ -152,7 +154,13 @@ export abstract class ChargeSyncerBase<
         mapping?.externalId ?? null
       );
       await withTriggersDisabled(this.database, (tx) =>
-        this.linkEntities(tx, entityId, remoteId)
+        this.linkEntities(
+          tx,
+          entityId,
+          remoteId,
+          undefined,
+          getPushedVersion(localEntity)
+        )
       );
       return {
         status: "success",
@@ -166,6 +174,7 @@ export abstract class ChargeSyncerBase<
   }
 
   private failedPush(entityId: string, error: unknown): SyncResult {
+    if (stopsBatch(error)) throw error;
     return {
       status: "error",
       action: "none",
@@ -174,8 +183,11 @@ export abstract class ChargeSyncerBase<
     };
   }
 
-  async pushBatchToAccounting(entityIds: string[]): Promise<BatchSyncResult> {
+  override async pushBatchToAccounting(
+    entityIds: string[]
+  ): Promise<BatchSyncResult> {
     const results: SyncResult[] = [];
+    let stoppedBy: unknown;
     // Tally per UNIQUE entity: a caller passing duplicate ids must not
     // double-count success/skipped/error. The no-duplicate case is unchanged.
     const ids = [...new Set(entityIds)];
@@ -211,14 +223,16 @@ export abstract class ChargeSyncerBase<
           results.push(result);
         }
       } catch (error) {
-        results.push(...ids.map((id) => this.failedPush(id, error)));
+        if (stopsBatch(error)) stoppedBy = error;
+        else results.push(...ids.map((id) => this.failedPush(id, error)));
       }
     }
     return {
       results,
       successCount: results.filter((r) => r.status === "success").length,
       errorCount: results.filter((r) => r.status === "error").length,
-      skippedCount: results.filter((r) => r.status === "skipped").length
+      skippedCount: results.filter((r) => r.status === "skipped").length,
+      ...(stoppedBy !== undefined ? { stoppedBy } : {})
     };
   }
 }

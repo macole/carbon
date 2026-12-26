@@ -3,8 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { getLogger } from "@carbon/logger";
-import type { GeneratedAvatarStyle } from "@carbon/utils";
-import { parseGeneratedAvatar } from "@carbon/utils";
+import type { GeneratedAvatarStyle } from "@carbon/utils/avatar";
+import { parseGeneratedAvatar } from "@carbon/utils/avatar";
 import type { Style } from "@dicebear/core";
 import { useEffect, useSyncExternalStore } from "react";
 
@@ -196,14 +196,6 @@ export function loadGeneratedAvatarStyle(
   return load;
 }
 
-/**
- * The SVG data URI for a generated-avatar value (`dicebear:<style>:<seed>`),
- * or `undefined` when the value is not one, or its style has not loaded yet.
- */
-export function generatedAvatarDataUri(value: string): string | undefined {
-  return renderReadyState(value)?.src;
-}
-
 const LOADING: GeneratedAvatarState = { status: "loading" };
 const FAILED: GeneratedAvatarState = { status: "failed" };
 
@@ -231,7 +223,7 @@ export function useGeneratedAvatar(
 
   const style = value ? parseGeneratedAvatar(value)?.style : undefined;
   useEffect(() => {
-    if (style) loadGeneratedAvatarStyle(style);
+    if (style) void loadGeneratedAvatarStyle(style);
   }, [style]);
 
   return state;

@@ -5,7 +5,9 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { datetime, redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { z } from "zod";
 import {
@@ -41,9 +43,10 @@ const rowsValidator = z.array(
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "invoicing.payments": "Edit"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Invoicing.Payments.Edit
+  );
 
   const { paymentId } = params;
   if (!paymentId) throw redirect(path.to.payments);

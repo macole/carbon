@@ -5,6 +5,7 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -23,7 +24,7 @@ import {
   TabsTrigger,
   useDisclosure
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback } from "react";
@@ -53,7 +54,7 @@ export const shouldRevalidate = revalidateIgnoringTabDisplay;
 export async function loader({ request }: LoaderFunctionArgs) {
   const { api } = await authorize(
     request,
-    { "people.departments": "View" },
+    Permissions.People.Departments.View,
     { bypassRls: true }
   );
 

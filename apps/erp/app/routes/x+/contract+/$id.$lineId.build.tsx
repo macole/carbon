@@ -5,7 +5,7 @@
 import { assertIsPost } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { contractLineBuildValidator } from "~/modules/sales/sales.models";
 import { path } from "~/utils/path";
@@ -13,7 +13,7 @@ import { path } from "~/utils/path";
 export type ContractLineBuildResult = { error: { message: string } };
 
 /**
- * Build: a job for a part CLIN (spec section 10.2), charged to the task the
+ * Build: a job for a part CLIN, charged to the task the
  * user picks under the line's project and linked to the CLIN
  * (`sales.buildContractLineJob`). The action redirects to the job.
  */

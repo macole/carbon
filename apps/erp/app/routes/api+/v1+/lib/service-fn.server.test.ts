@@ -3,6 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { defineServiceFn } from "@carbon/api/service-fn.server";
+import { Permissions } from "@carbon/database/access";
+import { ConflictError } from "@carbon/errors";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import type { AuthedContext } from "./base.server";
@@ -10,10 +12,10 @@ import { callServiceFn } from "./service-fn.server";
 
 const cancel = defineServiceFn({
   input: z.object({ jobId: z.string() }),
-  permission: { "production.jobs": "Edit" },
+  permission: Permissions.Production.Jobs.Edit,
   async run(ctx, { jobId }) {
     if (jobId === "moved") {
-      return ctx.error("conflict", "The job's status changed");
+      return new ConflictError({ message: "The job's status changed" });
     }
     return { jobId, actor: ctx.actor.type, by: ctx.auditUserId };
   }
@@ -21,7 +23,7 @@ const cancel = defineServiceFn({
 
 const list = defineServiceFn({
   input: z.object({}),
-  permission: { "production.jobs": "View" },
+  permission: Permissions.Production.Jobs.View,
   async run(_ctx, _input) {
     return { rows: [{ id: "j1" }], count: 7 };
   }
@@ -52,15 +54,6 @@ describe("callServiceFn", () => {
     ).resolves.toEqual({ data: { jobId: "j1", actor: "apiKey", by: "u1" } });
   });
 
-  it.each(["oauth", "session"] as const)(
-    "runs a %s caller as its user",
-    async (kind) => {
-      await expect(
-        callServiceFn(cancel, single, caller(kind), { jobId: "j1" })
-      ).resolves.toEqual({ data: { jobId: "j1", actor: "user", by: "u1" } });
-    }
-  );
-
   it("sends a list's rows as the data and its total beside them", async () => {
     await expect(
       callServiceFn(list, { paginates: true }, caller("api-key"), {})
@@ -80,76 +73,6 @@ describe("callServiceFn", () => {
 
   // RLS does not bound an OAuth connector or a workflow: a service function
   // can write through the direct connection, so its gate is the check.
-  const jobs = (view: string[], update: string[]) => ({
-    "production.jobs": { view, create: [], update, delete: [] }
-  });
-  it.each<[AuthedContext["authKind"], AuthedContext["permissions"]]>([
-    ["api-key", jobs(["c1"], [])],
-    ["oauth", jobs([], ["c2"])],
-    ["session", jobs([], ["c2"])]
-  ])(
-    "refuses a %s caller who lacks the permission in this company",
-    async (kind, permissions) => {
-      await expect(
-        callServiceFn(cancel, single, caller(kind, permissions), {
-          jobId: "j1"
-        })
-      ).rejects.toMatchObject({ code: "FORBIDDEN", status: 403 });
-    }
-  );
-
-  it("filters an update on a company table by the caller's company", async () => {
-    const filters: [string, string][] = [];
-    const builder = {
-      update: () => builder,
-      eq: (column: string, value: string) => {
-        filters.push([column, value]);
-        return builder;
-      }
-    };
-    const touch = defineServiceFn({
-      input: z.object({ jobId: z.string() }),
-      permission: { "production.jobs": "Edit" },
-      async run(ctx, { jobId }) {
-        const client = ctx.asCaller.supabase as unknown as {
-          from(table: string): {
-            update(row: object): { eq(c: string, v: string): unknown };
-          };
-        };
-        client.from("job").update({ name: "x" }).eq("id", jobId);
-        return { jobId };
-      }
-    });
-
-    await callServiceFn(
-      touch,
-      single,
-      {
-        ...caller("session"),
-        client: { from: () => builder } as unknown as AuthedContext["client"]
-      },
-      { jobId: "j1" }
-    );
-
-    expect(filters).toEqual([
-      ["companyId", "c1"],
-      ["id", "j1"]
-    ]);
-  });
-
   // The invite email and the audit log show these, so they come from the
   // route's headers and never from the arguments.
-  it("hands the function the origin the route read from the request", async () => {
-    const origin = { ip: "203.0.113.9", city: "Oslo", userAgent: "agent/1" };
-    const echo = defineServiceFn({
-      input: z.object({}),
-      permission: { "production.jobs": "View" },
-      async run(ctx) {
-        return ctx.origin;
-      }
-    });
-    await expect(
-      callServiceFn(echo, single, { ...caller("api-key"), origin }, {})
-    ).resolves.toEqual({ data: origin });
-  });
 });

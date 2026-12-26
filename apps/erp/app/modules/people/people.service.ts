@@ -6,7 +6,10 @@ import type { ServiceContext } from "@carbon/api/service-fn.server";
 import type { Database, Json } from "@carbon/database";
 import { getCompanyTimeZone } from "@carbon/database";
 import type { Kysely, KyselyDatabase } from "@carbon/database/client";
-import { datetime, requireAffected, searchFilter } from "@carbon/utils";
+import { InternalError, RuleError } from "@carbon/errors";
+import { datetime } from "@carbon/utils/datetime";
+import { requireAffected } from "@carbon/utils/require-affected";
+import { searchFilter } from "@carbon/utils/supabase";
 import { getDayOfWeek, parseAbsolute, today } from "@internationalized/date";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { z } from "zod";
@@ -122,7 +125,7 @@ export const ATTRIBUTE_CATEGORIES_PAGING: Paging = {
 export async function getAttributeCategories(
   client: SupabaseClient<Database>,
   companyId: string,
-  args?: { search: string | null } & GenericQueryFilters
+  args?: { search?: string | null } & GenericQueryFilters
 ) {
   let query = client
     .from("userAttributeCategory")
@@ -180,7 +183,7 @@ export async function getDepartment(
 export async function getDepartments(
   client: SupabaseClient<Database>,
   companyId: string,
-  args?: GenericQueryFilters & { search: string | null }
+  args?: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("department")
@@ -264,7 +267,7 @@ export const HOLIDAYS_PAGING: Paging = {
 export async function getHolidays(
   client: SupabaseClient<Database>,
   companyId: string,
-  args?: GenericQueryFilters & { search: string | null }
+  args?: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("holiday")
@@ -314,7 +317,7 @@ export async function getPeople(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   const employees = await getEmployees(client, companyId, args);
@@ -388,7 +391,7 @@ export async function getContacts(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -435,7 +438,7 @@ export const SHIFTS_PAGING: Paging = {
 export async function getShifts(
   client: SupabaseClient<Database>,
   companyId: string,
-  args: GenericQueryFilters & { search: string | null }
+  args: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("shifts")
@@ -651,7 +654,7 @@ export async function updateEmployeeJob(
   employeeJob: z.infer<typeof employeeJobValidator> & {
     companyId: string;
     updatedBy: string;
-    customFields?: Json;
+    customFields?: NonNullable<Json>;
   }
 ) {
   // One Kysely transaction: the employeeJob update and the employeeShift
@@ -804,12 +807,12 @@ export async function upsertDepartment(
     | (Omit<z.infer<typeof departmentValidator>, "id"> & {
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof departmentValidator>, "id"> & {
         id: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("id" in department) {
@@ -827,12 +830,12 @@ export async function upsertHoliday(
     | (Omit<z.infer<typeof holidayValidator>, "id"> & {
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof holidayValidator>, "id"> & {
         id: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in holiday) {
@@ -848,13 +851,13 @@ export async function upsertShift(
     | (Omit<z.infer<typeof shiftValidator>, "id"> & {
         createdBy: string;
         companyId: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof shiftValidator>, "id"> & {
         id: string;
         companyId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in shift) {
@@ -1077,7 +1080,7 @@ export const TIMECARD_ENTRIES_PAGING: Paging = {
 export async function getTimecardEntries(
   client: SupabaseClient<Database>,
   companyId: string,
-  args: GenericQueryFilters & { search: string | null }
+  args: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("timeCardEntries")
@@ -1182,6 +1185,6 @@ export function timeCardError(
   message: string
 ) {
   return "code" in error
-    ? ctx.error("internal", message, error)
-    : ctx.error("rule", error.message);
+    ? new InternalError({ message: message, cause: error })
+    : new RuleError({ message: error.message });
 }

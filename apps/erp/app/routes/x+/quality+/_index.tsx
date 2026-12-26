@@ -3,7 +3,12 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
-import { anyOf, holdsGate, pagesOf } from "@carbon/database/access";
+import {
+  anyOf,
+  holdsGate,
+  pagesOf,
+  Permissions
+} from "@carbon/database/access";
 import { useLoaderQuery } from "@carbon/query";
 import {
   Badge,
@@ -39,7 +44,7 @@ import {
   ChartTooltip,
   ChartTooltipContent
 } from "@carbon/react/Chart";
-import { formatDate } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
 import { today } from "@internationalized/date";
 import { msg, plural } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
@@ -169,11 +174,14 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
   // RLS reads the whole module, so each section checks its own page.
   const can = {
-    issues: holdsGate(permissions, { "quality.issues": "View" }, companyId),
+    issues: holdsGate(permissions, Permissions.Quality.Issues.View, companyId),
     // Action tasks belong to Issues; the Actions page lists the same rows.
     actions: holdsGate(
       permissions,
-      { anyOf: [{ "quality.actions": "View" }, { "quality.issues": "View" }] },
+      Permissions.some(
+        Permissions.Quality.Actions.View,
+        Permissions.Quality.Issues.View
+      ),
       companyId
     )
   };

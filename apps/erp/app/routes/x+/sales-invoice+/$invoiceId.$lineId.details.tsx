@@ -5,10 +5,13 @@
 import { dataOrThrow } from "@carbon/api/carbon.server";
 import { notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import { validator } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
 import { RecordOutlet } from "@carbon/react";
-import { getItemReadableId, redirect, round } from "@carbon/utils";
+import { getItemReadableId } from "@carbon/utils/items";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
@@ -30,9 +33,10 @@ import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "invoicing.salesInvoices": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Invoicing.SalesInvoices.View
+  );
 
   const { lineId } = params;
   if (!lineId) throw notFound("lineId not found");

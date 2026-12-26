@@ -2,6 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import { quoteStatus } from "@carbon/database/lifecycle";
 import { getQuoteDisplayId } from "@carbon/documents/utils";
 import {
   Button,
@@ -58,16 +60,16 @@ import { RecordAction, RecordHeader } from "~/components/Layout/RecordHeader";
 import ConfirmDelete from "~/components/Modals/ConfirmDelete";
 import { usePermissions, useRouteData, useUser } from "~/hooks";
 import { useCompanySettings } from "~/hooks/useCompanySettings";
-import { quoteToSalesOrderPermission } from "~/modules/shared/shared.utils";
-import { path } from "~/utils/path";
-import { isQuoteLocked } from "../../sales.models";
+import { isQuoteLocked } from "~/modules/sales/sales.models";
 import type {
   Opportunity,
   Quotation,
   QuotationLine,
   QuotationPrice,
   QuotationShipment
-} from "../../types";
+} from "~/modules/sales/types";
+import { quoteToSalesOrderPermission } from "~/modules/shared/shared.utils";
+import { path } from "~/utils/path";
 import QuoteFinalizeModal from "./QuoteFinalizeModal";
 import QuoteStatus from "./QuoteStatus";
 import QuoteToOrderDrawer from "./QuoteToOrderDrawer";
@@ -127,11 +129,15 @@ const QuoteHeader = () => {
     routeData?.quote?.status === "Sent" ? "secondary" : "overflow";
   const isExpired = routeData?.quote?.status === "Expired";
   const { isPhone } = useViewport();
+  const nextStatuses: readonly NonNullable<Quotation["status"]>[] = routeData
+    ?.quote?.status
+    ? quoteStatus.next(routeData.quote.status)
+    : [];
   const isReopenDisabled =
-    isDraft ||
+    !nextStatuses.includes("Draft") ||
     (routeData?.opportunity?.salesOrders.length ?? 0) > 0 ||
     statusFetcher.state !== "idle" ||
-    !permissions.has({ "sales.quotes": "Edit" });
+    !permissions.has(Permissions.Sales.Quotes.Edit);
   const reopen = () => {
     statusFetcher.submit(
       { status: "Draft" },
@@ -171,7 +177,7 @@ const QuoteHeader = () => {
       <DropdownMenuItem
         shortcut={MENU_ITEM_SHORTCUTS.delete}
         disabled={
-          !permissions.has({ "sales.quotes": "Full" }) ||
+          !permissions.has(Permissions.Sales.Quotes.Full) ||
           !permissions.is("employee") ||
           isQuoteLocked(routeData?.quote?.status)
         }
@@ -271,7 +277,7 @@ const QuoteHeader = () => {
                 onClick={finalizeModal.onOpen}
                 isDisabled={
                   routeData?.quote?.status !== "Draft" ||
-                  !permissions.has({ "sales.quotes": "Edit" }) ||
+                  !permissions.has(Permissions.Sales.Quotes.Edit) ||
                   !eligibleLines?.length
                 }
                 variant={isDraft ? "primary" : "secondary"}
@@ -305,7 +311,7 @@ const QuoteHeader = () => {
                   isDisabled={
                     routeData?.quote?.status !== "Sent" ||
                     statusFetcher.state !== "idle" ||
-                    !permissions.has({ "sales.quotes": "Edit" })
+                    !permissions.has(Permissions.Sales.Quotes.Edit)
                   }
                   isLoading={
                     statusFetcher.state !== "idle" &&
@@ -334,7 +340,7 @@ const QuoteHeader = () => {
                   <Button
                     isDisabled={
                       statusFetcher.state !== "idle" ||
-                      !permissions.has({ "sales.quotes": "Edit" })
+                      !permissions.has(Permissions.Sales.Quotes.Edit)
                     }
                     isLoading={
                       statusFetcher.state !== "idle" &&

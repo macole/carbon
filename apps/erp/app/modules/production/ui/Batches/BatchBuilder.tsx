@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { RoundingMode, round } from "@carbon/database/precision";
 import { useAction, useLoaderQuery } from "@carbon/query";
 import {
   Badge,
@@ -41,14 +42,12 @@ import {
 import {
   type BatchRuleDimension,
   type BatchRules,
-  type BatchType,
-  distinctItemText,
-  formatDate,
-  formatDurationMilliseconds,
-  RoundingMode,
-  resolveBatchRules,
-  round
-} from "@carbon/utils";
+  resolveBatchRules
+} from "@carbon/utils/batch-compatibility";
+import type { BatchType } from "@carbon/utils/batch-duration";
+import { formatDate } from "@carbon/utils/date";
+import { formatDurationMilliseconds } from "@carbon/utils/duration";
+import { distinctItemText } from "@carbon/utils/items";
 import {
   type CalendarDate,
   getLocalTimeZone,
@@ -80,11 +79,11 @@ import DateRangeFields, {
   type DateRangeValue
 } from "~/components/DateRangeFields";
 import { EnumerableGroup } from "~/components/EnumerableGroup";
+import type { jobStatus } from "~/modules/production/production.models";
+import type { BatchCandidate } from "~/modules/production/types";
+import JobStatus from "~/modules/production/ui/Jobs/JobStatus";
 import type { action as batchingAction } from "~/routes/x+/priority+/batching.update";
 import { path } from "~/utils/path";
-import type { jobStatus } from "../../production.models";
-import type { BatchCandidate } from "../../types";
-import JobStatus from "../Jobs/JobStatus";
 import {
   type BatchAddTarget,
   batchPlanBreakdown,
@@ -1256,6 +1255,7 @@ function ScopeBar({
             value={locationId}
             options={locationOptions}
             onChange={onLocationChange}
+            aria-label={t`Location`}
             placeholder={t`Location`}
           />
         </div>
@@ -1265,6 +1265,7 @@ function ScopeBar({
             value={processId ?? ""}
             options={processOptions}
             onChange={onProcessChange}
+            aria-label={t`Batchable process`}
             placeholder={t`Batchable process`}
           />
         </div>
@@ -1878,7 +1879,7 @@ function CandidateTable({
               type="Part"
               size="sm"
             />
-            <VStack spacing={0} className="min-w-0">
+            <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
               <span className="text-sm truncate">
                 {row.original.itemReadableId}
               </span>
@@ -2214,7 +2215,7 @@ function CandidateGroup({
                   type="Part"
                   size="sm"
                 />
-                <VStack spacing={0} className="min-w-0 flex-1">
+                <VStack spacing={0} className="min-w-0 flex-1 [&>*]:max-w-full">
                   <HStack spacing={2} className="items-baseline">
                     <span className="text-sm font-medium">
                       {c.jobReadableId}
@@ -2527,7 +2528,7 @@ function ReviewPanel({
                     : "opacity-60"
                 )}
               >
-                <VStack spacing={0} className="min-w-0">
+                <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
                   <span className="text-sm font-medium truncate">
                     {m.jobReadableId}
                   </span>
@@ -2559,7 +2560,7 @@ function ReviewPanel({
                   type="Part"
                   size="sm"
                 />
-                <VStack spacing={0} className="min-w-0">
+                <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
                   <span className="text-sm font-medium truncate">
                     {c.jobReadableId}
                   </span>

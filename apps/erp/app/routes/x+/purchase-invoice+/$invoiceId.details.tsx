@@ -5,9 +5,10 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { FileObject } from "@supabase/storage-js";
 import { useRef } from "react";
@@ -31,6 +32,7 @@ import type {
 } from "~/modules/invoicing/types";
 import {
   InvoicePaymentsPanel,
+  PaymentRequests,
   PurchaseInvoiceSummary
 } from "~/modules/invoicing/ui";
 import { PurchaseInvoiceDeliveryForm } from "~/modules/invoicing/ui/PurchaseInvoice";
@@ -45,18 +47,22 @@ import { requireUnlocked } from "~/utils/lockedGuard.server";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "invoicing.purchaseInvoices": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Invoicing.PurchaseInvoices.View
+  );
 
   const { invoiceId } = params;
   if (!invoiceId) throw new Error("Could not find invoiceId");
 
-  const [invoice, applications] = await Promise.all([
+  const [invoice, applications, paymentRequests] = await Promise.all([
     api.invoicing.getPurchaseInvoice({ purchaseInvoiceId: invoiceId }),
     api.invoicing.getInvoiceSettlementsForInvoice({
       side: "purchase",
       invoiceId
+    }),
+    api.invoicing.getPaymentRequestsForDocument({
+      purchaseInvoiceId: invoiceId
     })
   ]);
   if (invoice.error) {
@@ -71,7 +77,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   return {
     internalNotes: (invoice.data?.internalNotes ?? {}) as JSONContent,
-    paymentApplications: applications.data ?? []
+    paymentApplications: applications.data ?? [],
+    paymentRequests: paymentRequests.data ?? null
   };
 }
 
@@ -82,9 +89,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!id) throw new Error("Could not find invoiceId");
 
   // Check if PI is locked
-  const { client: viewClient } = await authorize(request, {
-    "invoicing.purchaseInvoices": "View"
-  });
+  const { client: viewClient } = await authorize(
+    request,
+    Permissions.Invoicing.PurchaseInvoices.View
+  );
 
   const purchaseInvoice = await getPurchaseInvoice(viewClient, id);
   if (purchaseInvoice.error) {
@@ -104,9 +112,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
     message: "Cannot modify a confirmed purchase invoice."
   });
 
-  const { client, userId } = await authorize(request, {
-    "invoicing.purchaseInvoices": "Edit"
-  });
+  const { client, userId } = await authorize(
+    request,
+    Permissions.Invoicing.PurchaseInvoices.Edit
+  );
 
   const formData = await request.formData();
   const validation = await validator(purchaseInvoiceValidator).validate(
@@ -120,24 +129,28 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const { invoiceId, ...d } = validation.data;
   if (!invoiceId) throw new Error("Could not find invoiceId");
 
-  const result = await updatePurchaseInvoice(client, {
-    id,
-    invoiceId,
-    supplierId: d.supplierId,
-    supplierReference: d.supplierReference || null,
-    paymentTermId: d.paymentTermId || null,
-    currencyCode: d.currencyCode,
-    locationId: d.locationId,
-    invoiceSupplierId: d.invoiceSupplierId || null,
-    invoiceSupplierContactId: d.invoiceSupplierContactId || null,
-    invoiceSupplierLocationId: d.invoiceSupplierLocationId || null,
-    dateIssued: d.dateIssued || null,
-    dateDue: d.dateDue || null,
-    exchangeRate: d.exchangeRate,
-    exchangeRateUpdatedAt: d.exchangeRateUpdatedAt,
-    customFields: setCustomFields(formData),
-    updatedBy: userId
-  });
+  const result = await updatePurchaseInvoice(
+    client,
+    {
+      id,
+      invoiceId,
+      supplierId: d.supplierId,
+      supplierReference: d.supplierReference || null,
+      paymentTermId: d.paymentTermId || null,
+      currencyCode: d.currencyCode,
+      locationId: d.locationId,
+      invoiceSupplierId: d.invoiceSupplierId || null,
+      invoiceSupplierContactId: d.invoiceSupplierContactId || null,
+      invoiceSupplierLocationId: d.invoiceSupplierLocationId || null,
+      dateIssued: d.dateIssued || null,
+      dateDue: d.dateDue || null,
+      exchangeRate: d.exchangeRate,
+      exchangeRateUpdatedAt: d.exchangeRateUpdatedAt,
+      customFields: setCustomFields(formData),
+      updatedBy: userId
+    },
+    { draftOnly: true }
+  );
   if (result.error) {
     throw redirect(
       path.to.purchaseInvoice(id),
@@ -156,7 +169,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
 export default function PurchaseInvoiceBasicRoute() {
   const { t } = useLingui();
-  const { internalNotes, paymentApplications } = useLoaderData<typeof loader>();
+  const { internalNotes, paymentApplications, paymentRequests } =
+    useLoaderData<typeof loader>();
   const { invoiceId } = useParams();
   if (!invoiceId) throw new Error("invoiceId not found");
 
@@ -210,6 +224,15 @@ export default function PurchaseInvoiceBasicRoute() {
   return (
     <Fragment key={invoiceId}>
       <PurchaseInvoiceSummary onEditShippingCost={handleEditShippingCost} />
+      {paymentRequests && purchaseInvoice.status !== "Voided" && (
+        <PaymentRequests
+          data={paymentRequests}
+          target={{ purchaseInvoiceId: invoiceId }}
+          currencyCode={
+            purchaseInvoice.currencyCode ?? company.baseCurrencyCode
+          }
+        />
+      )}
       <InvoicePaymentsPanel rows={paymentApplications} />
       <SupplierInteractionNotes
         key={`notes-${initialValues.id}`}

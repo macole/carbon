@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   Button,
@@ -201,7 +202,6 @@ export default function RiskRegisterCard({
           }}
           title={t`Delete Risk`}
           text={t`Are you sure you want to delete this risk?`}
-          // @ts-expect-error TS2345 - TODO: fix type
           action={path.to.deleteRisk(selectedRisk.id)}
         />
       )}
@@ -251,7 +251,7 @@ function RiskRegisterCardItem({
             size="sm"
             onClick={() => handleEdit(risk)}
           />
-          {permissions.has({ "quality.risks": "Full" }) && (
+          {permissions.has(Permissions.Quality.Risks.Full) && (
             <IconButton
               aria-label={t`Delete`}
               icon={<LuTrash2 className="h-4 w-4" />}
@@ -266,7 +266,6 @@ function RiskRegisterCardItem({
         <div>
           <Assignee
             table="riskRegister"
-            // @ts-expect-error TS2322 - TODO: fix type
             id={risk.id}
             size="sm"
             value={risk.assignee ?? undefined}

@@ -26,6 +26,7 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import {
   getLocalTimeZone,
   toCalendarDateTime,
@@ -100,6 +101,7 @@ const ApiKeyForm = ({
       >
         <ModalContent size="xlarge">
           <ValidatedForm
+            data-testid={getTestId("form", "apiKey")}
             validator={apiKeyValidator}
             method="post"
             action={
@@ -119,6 +121,7 @@ const ApiKeyForm = ({
             </ModalHeader>
             <ModalBody>
               <Hidden name="id" />
+              <Hidden name="expectedVersion" />
               <Hidden name="grants" value={JSON.stringify(grants)} />
               <VStack spacing={4}>
                 <Input name="name" label={t`Name`} />

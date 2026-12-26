@@ -6,10 +6,10 @@ import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { ITEM_PAGES } from "@carbon/database/access";
+import { ITEM_PAGES, Permissions } from "@carbon/database/access";
 import { getLogger } from "@carbon/logger";
 import { RecordOutlet, VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import { Suspense } from "react";
@@ -56,7 +56,7 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
 export async function loader({ request, params }: LoaderFunctionArgs) {
   const { companyId, client, api } = await authorize(
     request,
-    { "quality.issues": "View" },
+    Permissions.Quality.Issues.View,
     { bypassRls: true }
   );
 

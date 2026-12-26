@@ -3,7 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { HStack } from "@carbon/react";
-import { formatDateTime, formatDurationMilliseconds } from "@carbon/utils";
+import { formatDateTime } from "@carbon/utils/date";
+import { formatDurationMilliseconds } from "@carbon/utils/duration";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useMemo, useRef } from "react";
@@ -17,9 +18,9 @@ import {
 } from "react-icons/lu";
 import { EmployeeAvatar, Hyperlink, Table } from "~/components";
 import type { InfiniteOptions } from "~/components/Table";
+import { useWorkflowEventLabel } from "~/modules/workflows/ui/Builder/catalog";
+import type { WorkflowRun } from "~/modules/workflows/workflows.service";
 import { path } from "~/utils/path";
-import type { WorkflowRun } from "../../workflows.service";
-import { useWorkflowEventLabel } from "../Builder/catalog";
 import { EntityRecordLink } from "./EntityRecordLink";
 import { RunsLiveUpdates } from "./RunLiveUpdates";
 import { RunStatus, TestRunBadge } from "./RunStatus";

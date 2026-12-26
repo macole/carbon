@@ -3,7 +3,11 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { Database } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
+import type { MachineOccupant } from "@carbon/lib/production/occupancy";
+import { occupantFromRow } from "@carbon/lib/production/occupancy";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { maintenanceDispatchStatuses } from "~/modules/resources/resources.models";
 import {
   ABILITIES_PAGING,
   CONTRACTORS_PAGING,
@@ -19,6 +23,7 @@ import {
   getProcesses,
   getSuggestions,
   getTrainings,
+  getWorkCenterOccupancy,
   getWorkCenters,
   LOCATIONS_PAGING,
   MAINTENANCE_DISPATCHES_PAGING,
@@ -32,7 +37,11 @@ import type {
   MaintenanceDispatch,
   MaintenanceDispatchByLocation
 } from "~/modules/resources/types";
-import type { ListDefinition, ListQueryResult } from "./index.server";
+import type {
+  ListDefinition,
+  ListQueryResult,
+  ListRowsContext
+} from "./index.server";
 import { searchList } from "./index.server";
 
 /**
@@ -52,28 +61,28 @@ export async function resolveMaintenanceLocationId(
 
 export const abilitiesList = searchList({
   key: "abilities",
-  gate: { "resources.abilities": "View" },
+  gate: Permissions.Resources.Abilities.View,
   paging: ABILITIES_PAGING,
   service: getAbilities
 });
 
 export const failureModesList = searchList({
   key: "failure-modes",
-  gate: { "resources.failureModes": "View" },
+  gate: Permissions.Resources.FailureModes.View,
   paging: FAILURE_MODES_PAGING,
   service: getFailureModes
 });
 
 export const locationsList = searchList({
   key: "locations",
-  gate: { "resources.locations": "View" },
+  gate: Permissions.Resources.Locations.View,
   paging: LOCATIONS_PAGING,
   service: getLocations
 });
 
 export const maintenanceDispatchesList = {
   key: "maintenance-dispatches",
-  gate: { "resources.dispatches": "View" },
+  gate: Permissions.Resources.Dispatches.View,
   ...MAINTENANCE_DISPATCHES_PAGING,
   query: async (
     client,
@@ -84,7 +93,10 @@ export const maintenanceDispatchesList = {
   > => {
     const args = {
       search: params.get("search"),
-      status: params.get("status") ?? undefined,
+      // An unknown status filters nothing, as before it was applied.
+      status: maintenanceDispatchStatuses.find(
+        (status) => status === params.get("status")
+      ),
       limit,
       cursor,
       exactCount,
@@ -112,7 +124,7 @@ export const maintenanceDispatchesList = {
 
 export const maintenanceSchedulesList = {
   key: "maintenance-schedules",
-  gate: { "resources.schedules": "View" },
+  gate: Permissions.Resources.Schedules.View,
   ...MAINTENANCE_SCHEDULES_PAGING,
   query: async (
     client,
@@ -138,40 +150,81 @@ export const maintenanceSchedulesList = {
 
 export const processesList = searchList({
   key: "processes",
-  gate: { "resources.processes": "View" },
+  gate: Permissions.Resources.Processes.View,
   paging: PROCESSES_PAGING,
-  service: getProcesses
+  service: getProcesses,
+  exportNames: { workCenters: "workCenter" },
+  exportValues: {
+    suppliers: (row) =>
+      ((row.suppliers ?? []) as { name?: string | null }[])
+        .map((supplier) => supplier.name)
+        .filter(Boolean)
+        .join(", ")
+  }
 });
 
 export const suggestionsList = searchList({
   key: "suggestions",
-  gate: { "resources.suggestions": "View" },
+  gate: Permissions.Resources.Suggestions.View,
   paging: SUGGESTIONS_PAGING,
-  service: getSuggestions
+  service: getSuggestions,
+  exportValues: { employee: (row) => row.employeeName }
 });
 
 export const trainingsList = searchList({
   key: "trainings",
-  gate: { "resources.training": "View" },
+  gate: Permissions.Resources.Training.View,
   paging: TRAININGS_PAGING,
   service: getTrainings
 });
 
+/** Each work center with the open Machine time on it, for the Status column. */
+async function withWorkCenterOccupancy<T extends { id: string | null }>(
+  rows: T[],
+  { client, companyId }: ListRowsContext
+): Promise<(T & { occupants: MachineOccupant[] })[]> {
+  const workCenterIds = rows.flatMap((row) => (row.id ? [row.id] : []));
+  if (!workCenterIds.length)
+    return rows.map((row) => ({ ...row, occupants: [] }));
+
+  const { data, error } = await getWorkCenterOccupancy(
+    client,
+    companyId,
+    workCenterIds
+  );
+  if (error) throw error;
+
+  const occupants = new Map<string, MachineOccupant[]>();
+  for (const row of data ?? []) {
+    const occupant = occupantFromRow(row);
+    if (!occupant || !row.workCenterId) continue;
+    occupants.set(row.workCenterId, [
+      ...(occupants.get(row.workCenterId) ?? []),
+      occupant
+    ]);
+  }
+  return rows.map((row) => ({
+    ...row,
+    occupants: (row.id && occupants.get(row.id)) || []
+  }));
+}
+
 export const workCentersList = searchList({
   key: "work-centers",
-  gate: { "resources.workCenters": "View" },
+  gate: Permissions.Resources.WorkCenters.View,
   paging: WORK_CENTERS_PAGING,
-  service: getWorkCenters
+  service: getWorkCenters,
+  rows: withWorkCenterOccupancy
 });
 
 export const contractorsList = searchList({
   key: "contractors",
-  gate: { "resources.abilities": "View" },
+  gate: Permissions.Resources.Abilities.View,
   paging: CONTRACTORS_PAGING,
   service: getContractors
 });
 
-// The resources lists. Each entry follows `sales.server.ts`.
+/** The resources lists. Each entry follows `sales.server.ts`. */
 export const resourcesLists: Record<string, ListDefinition> = {
   [abilitiesList.key]: abilitiesList,
   [contractorsList.key]: contractorsList,

@@ -6,6 +6,7 @@ import { respond } from "@carbon/api/carbon.server";
 import { error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm, validator } from "@carbon/form";
 import {
   Button,
@@ -19,7 +20,7 @@ import {
   useRouteDialog,
   VStack
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { z } from "zod";
 import { Submit, Supplier } from "~/components/Form";
@@ -36,7 +37,7 @@ const purchaseAssetValidator = z.object({
 const PURCHASABLE_ASSET_STATUSES: string[] = ["Draft", "Under Construction"];
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "accounting.assets": "View" });
+  const { api } = await authorize(request, Permissions.Accounting.Assets.View);
 
   const { fixedAssetId } = params;
   if (!fixedAssetId) throw notFound("fixedAssetId not found");
@@ -106,7 +107,7 @@ export default function PurchaseFixedAssetRoute() {
             <HStack>
               <Submit
                 isDisabled={
-                  !permissions.has({ "purchasing.purchaseOrders": "Create" })
+                  !permissions.has(Permissions.Purchasing.PurchaseOrders.Create)
                 }
               >
                 Create Purchase Order

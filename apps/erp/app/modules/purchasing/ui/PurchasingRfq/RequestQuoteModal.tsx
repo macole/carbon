@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { round } from "@carbon/database/precision";
 import { useLoaderQuery } from "@carbon/query";
 import {
   Button,
@@ -32,7 +33,6 @@ import {
   Tr,
   VStack
 } from "@carbon/react";
-import { round } from "@carbon/utils";
 import { plural } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -40,13 +40,13 @@ import { useMemo, useRef, useState } from "react";
 import { useFetcher } from "react-router";
 import { useSupplierApprovalRequired, useUser } from "~/hooks";
 import { useQuantityFormatter } from "~/hooks/useQuantityFormatter";
-import type { loader } from "~/routes/api+/purchasing.request-quote.$itemId";
-import { useSuppliers } from "~/stores/suppliers";
-import { path } from "~/utils/path";
 import {
   groupRequestQuoteLines,
   type RequestQuoteLine
-} from "../../purchasing.models";
+} from "~/modules/purchasing/purchasing.models";
+import type { loader } from "~/routes/api+/purchasing.request-quote.$itemId";
+import { useSuppliers } from "~/stores/suppliers";
+import { path } from "~/utils/path";
 
 type RequestQuoteModalProps = {
   itemId: string;

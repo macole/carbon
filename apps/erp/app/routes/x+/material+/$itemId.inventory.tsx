@@ -6,10 +6,12 @@ import { dataOrThrow } from "@carbon/api/carbon.server";
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { getStorageRulesDataForTarget } from "@carbon/ee/rules.server";
 import { validationError, validator } from "@carbon/form";
 import { VStack } from "@carbon/react";
-import { pluckUnique, redirect } from "@carbon/utils";
+import { pluckUnique } from "@carbon/utils/arrays";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import { useStorageUnits } from "~/components/Form/StorageUnit";
@@ -22,7 +24,7 @@ import {
   type shelfLifeModes
 } from "~/modules/items/items.models";
 import {
-  upsertPickMethod,
+  initializePickMethod,
   upsertPickMethodWithShelfLife
 } from "~/modules/items/items.service";
 import { getItemStorageUnitQuantities } from "~/modules/items/items.utils";
@@ -36,9 +38,10 @@ import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId, api } = await authorize(request, {
-    "parts.materials": "View"
-  });
+  const { client, companyId, userId, api } = await authorize(
+    request,
+    Permissions.Parts.Materials.View
+  );
 
   const { itemId } = params;
   if (!itemId) throw new Error("Could not find itemId");
@@ -49,17 +52,23 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   // Three waits at most: what needs no location is read while the
   // default location is, and everything that needs it is read together.
-  const [userDefaults, shelfLife, bomHasShelfLifeManagedInput, rulesData] =
-    await Promise.all([
-      locationId ? null : getUserDefaults(client, userId, companyId),
-      api.items.getItemShelfLife({ itemId }),
-      api.items.getBomHasShelfLifeManagedInput({ itemId }).then(dataOrThrow),
-      getStorageRulesDataForTarget(client, {
-        targetType: "item",
-        targetId: itemId,
-        companyId
-      })
-    ]);
+  const [
+    userDefaults,
+    shelfLife,
+    itemStorage,
+    bomHasShelfLifeManagedInput,
+    rulesData
+  ] = await Promise.all([
+    locationId ? null : getUserDefaults(client, userId, companyId),
+    api.items.getItemShelfLife({ itemId }),
+    api.items.getItemStorage({ itemId }).then(dataOrThrow),
+    api.items.getBomHasShelfLifeManagedInput({ itemId }).then(dataOrThrow),
+    getStorageRulesDataForTarget(client, {
+      targetType: "item",
+      targetId: itemId,
+      companyId
+    })
+  ]);
 
   if (userDefaults) {
     if (userDefaults.error) {
@@ -96,12 +105,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       getItemStorageUnitQuantities(client, itemId, companyId, locationId)
     ]);
 
-  if (materialInventory.error || !materialInventory.data) {
-    const insertPickMethod = await upsertPickMethod(client, {
+  if (!materialInventory.error && !materialInventory.data) {
+    const insertPickMethod = await initializePickMethod(client, {
       itemId,
       companyId,
       locationId,
-      customFields: {},
       createdBy: userId
     });
 
@@ -116,15 +124,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     }
 
     materialInventory = await api.items.getPickMethod({ itemId, locationId });
-    if (materialInventory.error || !materialInventory.data) {
-      throw redirect(
-        path.to.material(itemId),
-        await flash(
-          request,
-          error(materialInventory.error, "Failed to load material inventory")
-        )
-      );
-    }
+  }
+
+  if (materialInventory.error || !materialInventory.data) {
+    throw redirect(
+      path.to.material(itemId),
+      await flash(
+        request,
+        error(materialInventory.error, "Failed to load material inventory")
+      )
+    );
   }
 
   if (quantities.error) {
@@ -165,6 +174,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     itemStorageUnitQuantities: itemStorageUnitQuantities.data,
     quantities: quantities.data,
     shelfLife: shelfLife.data,
+    storageTypeId: itemStorage?.storageTypeId ?? null,
     bomHasShelfLifeManagedInput,
     trackedEntityExpirations,
     itemId,
@@ -176,9 +186,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await authorize(request, {
-    "parts.materials": "Edit"
-  });
+  const { companyId, userId } = await authorize(
+    request,
+    Permissions.Parts.Materials.Edit
+  );
 
   const { itemId } = params;
   if (!itemId) throw new Error("Could not find itemId");
@@ -198,6 +209,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
     shelfLifeTriggerProcessId,
     shelfLifeTriggerTiming,
     shelfLifeCalculateFromBom,
+    storageTypeId,
     ...pickMethodFields
   } = validation.data;
 
@@ -216,7 +228,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
         triggerProcessId: shelfLifeTriggerProcessId,
         triggerTiming: shelfLifeTriggerTiming,
         calculateFromBom: shelfLifeCalculateFromBom
-      }
+      },
+      storageTypeId: storageTypeId ?? null
     });
   } catch (err) {
     throw redirect(
@@ -242,6 +255,7 @@ export default function MaterialInventoryRoute() {
     itemStorageUnitQuantities,
     quantities,
     shelfLife,
+    storageTypeId,
     bomHasShelfLifeManagedInput,
     trackedEntityExpirations,
     itemId,
@@ -266,6 +280,7 @@ export default function MaterialInventoryRoute() {
     shelfLifeTriggerProcessId: shelfLife?.triggerProcessId ?? undefined,
     shelfLifeTriggerTiming: shelfLife?.triggerTiming ?? undefined,
     shelfLifeCalculateFromBom: shelfLife?.calculateFromBom ?? false,
+    storageTypeId: storageTypeId ?? undefined,
     ...getCustomFields(materialInventory.customFields ?? {})
   };
 
@@ -301,8 +316,8 @@ export default function MaterialInventoryRoute() {
       <RuleAssignmentsList
         targetType="item"
         targetId={itemId}
-        assignments={ruleAssignments as never}
-        library={ruleLibrary as never}
+        assignments={ruleAssignments}
+        library={ruleLibrary}
       />
     </VStack>
   );

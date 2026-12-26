@@ -2,14 +2,15 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-// MRP v2 Phase 2a: the diff-write of `plannedOrder` in the MRP write phase
-// (spec §2a.6). A Planned row is MRP's; it keeps its id while its natural key
+// MRP v2 Phase 2a: the diff-write of `plannedOrder` in the MRP write phase.
+// A Planned row is MRP's; it keeps its id while its natural key
 // stays, and is written only when a value changed. Firm and Converted rows
 // are a person's or a document's, and are never touched.
 
+import type { WeekStartDay } from "@carbon/database";
 import type { DB } from "@carbon/database/client";
 import { lockCompanyPlanning } from "@carbon/database/planning-lock";
-import { equals } from "@carbon/utils";
+import { equals } from "@carbon/database/precision";
 import { type Kysely, sql } from "kysely";
 import { toIsoDate } from "../scheduling/date-utils.ts";
 import { jsonEquals } from "./json-equals.ts";
@@ -64,6 +65,44 @@ export class PlannedOrdersChangedError extends Error {
   constructor() {
     super("The planned orders changed while MRP was planning");
     this.name = "PlannedOrdersChangedError";
+  }
+}
+
+/**
+ * The company's planning week start day changed after the run read it. The
+ * plan is keyed to the old day's weeks, and the change moved or deleted what
+ * was on them, so the run writes nothing and plans again in the new weeks, as
+ * it does when the planned orders changed.
+ */
+export class PlanningWeekChangedError extends PlannedOrdersChangedError {
+  constructor() {
+    super();
+    this.message = "The planning week start day changed while MRP was planning";
+    this.name = "PlanningWeekChangedError";
+  }
+}
+
+/**
+ * Throws `PlanningWeekChangedError` unless the company still plans in weeks
+ * starting on `weekStartDay`. The read locks the settings row to the end of
+ * the transaction, and `setPlanningWeekStartDay` locks it first, so a change
+ * waits for this write and then moves what it wrote. Call it before any row
+ * the change moves is read or written. A company with no settings row plans
+ * in Sunday weeks, and no change of it exists.
+ */
+export async function assertPlanningWeekUnchanged(
+  trx: Kysely<DB>,
+  companyId: string,
+  weekStartDay: WeekStartDay
+): Promise<void> {
+  const settings = await trx
+    .selectFrom("companySettings")
+    .select("planningWeekStartDay")
+    .where("id", "=", companyId)
+    .forShare()
+    .executeTakeFirst();
+  if (settings && settings.planningWeekStartDay !== weekStartDay) {
+    throw new PlanningWeekChangedError();
   }
 }
 
@@ -307,14 +346,14 @@ function changed(row: StoredPlannedOrder, order: GeneratedPlannedOrder) {
 }
 
 /**
- * The diff of one run (spec §2a.6), pure.
+ * The diff of one run, pure.
  *
  * 1. A generated order that matches a Planned row on the natural key
  *    updates the row, only when a value changed. The id stays.
  * 2. A generated order that matches no row is inserted.
  * 3. A Planned row that matches no generated order is deleted, unless it is
  *    held (inside the time fence): a held row keeps its values and gets a
- *    Cancel action instead (§2a.4 rule 3).
+ *    Cancel action instead.
  *
  * `existing` holds Planned rows only, so Firm and Converted rows are never
  * matched, updated or deleted. A held row is never matched either: its

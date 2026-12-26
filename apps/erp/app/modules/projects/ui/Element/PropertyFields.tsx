@@ -17,8 +17,8 @@ import {
   NumberControlled,
   Select
 } from "~/components/Form";
-import type { ElementUpdateField } from "../Elements/ElementProperties";
-import { useElementField } from "../Elements/ElementProperties";
+import type { ElementUpdateField } from "~/modules/projects/ui/Elements/ElementProperties";
+import { useElementField } from "~/modules/projects/ui/Elements/ElementProperties";
 
 /*
  * The element's properties, in the inline pattern of the app's properties
@@ -136,7 +136,8 @@ type FieldProps = {
   isDisabled: boolean;
 };
 
-type Option = { value: string; label: string | JSX.Element };
+/** `helper` is a line under the option, in the open list only. */
+type Option = { value: string; label: string | JSX.Element; helper?: string };
 
 /** A read-only property: the muted label above the value. */
 export function PropertyField({

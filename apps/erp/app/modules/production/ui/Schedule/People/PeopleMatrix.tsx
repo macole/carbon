@@ -2,6 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import { RoundingMode, round } from "@carbon/database/precision";
 import {
   cn,
   Popover,
@@ -17,7 +19,7 @@ import {
   Thead,
   Tr
 } from "@carbon/react";
-import { formatDate, RoundingMode, round } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
 import {
   today as calendarToday,
   getLocalTimeZone
@@ -140,7 +142,7 @@ export function PeopleMatrix({
   const { t } = useLingui();
   const permissions = usePermissions();
   const submit = useSubmit();
-  const canEdit = permissions.has({ "production.resourcePlanning": "Edit" });
+  const canEdit = permissions.has(Permissions.Production.ResourcePlanning.Edit);
   const [tab, setTab] = usePersistentPageTab(
     "people-matrix",
     ["assignments", "coverage"],

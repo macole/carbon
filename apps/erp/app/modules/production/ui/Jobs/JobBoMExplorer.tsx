@@ -18,12 +18,14 @@ import {
 } from "~/components/BoMExplorer";
 import type { FlatTree, FlatTreeItem } from "~/components/TreeView";
 import { useOptimisticLocation } from "~/hooks";
+import type { JobMethod } from "~/modules/production/production.utils";
+import type { ItemOrderStatus } from "~/modules/production/types";
 import { path } from "~/utils/path";
-import type { JobMethod } from "../../production.utils";
-import type { ItemOrderStatus } from "../../types";
 import { JobOrderStatusBadge } from "./JobOrderStatus";
 
-// Keyed by material id (= the tree node's methodMaterialId); built by the loader.
+/**
+ * Keyed by material id (= the tree node's methodMaterialId); built by the loader.
+ */
 export type JobOrderStatusData = Record<string, ItemOrderStatus>;
 
 const OrderStatusContext = createContext<JobOrderStatusData>({});

@@ -4,21 +4,24 @@
 
 import { assertIsPost } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import type { ActionFunctionArgs } from "react-router";
 import { dissolveBatches } from "~/modules/production/production.server";
 import { serviceContext } from "~/modules/service-context.server";
 import { startBackgroundBulkAction } from "~/utils/table-jobs.server";
 
-// Bulk dissolve (`dissolveBatches`): one dissolve per selected Planned or
-// Active batch. Each is independent: a batch that has recorded production is
-// refused and reported in `failed` while the rest still dissolve; a
-// Completing or Completed batch is skipped. `{ allMatching }` in
-// place of `batchIds` dissolves every matching batch in the background job
-// instead. Fetcher-driven; the table toasts the summary and the loader
-// revalidates.
+/**
+ * Bulk dissolve (`dissolveBatches`): one dissolve per selected Planned or
+ * Active batch. Each is independent: a batch that has recorded production is
+ * refused and reported in `failed` while the rest still dissolve; a
+ * Completing or Completed batch is skipped. `{ allMatching }` in
+ * place of `batchIds` dissolves every matching batch in the background job
+ * instead. Fetcher-driven; the table toasts the summary and the loader
+ * revalidates.
+ */
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const auth = await authorize(request, { "production.batches": "Edit" });
+  const auth = await authorize(request, Permissions.Production.Batches.Edit);
 
   const json = (await request.json().catch(() => null)) as {
     batchIds?: string[];
@@ -46,6 +49,6 @@ export async function action({ request }: ActionFunctionArgs) {
   const result = await dissolveBatches(serviceContext(auth), {
     batchIds: ids
   });
-  if (result.error) return { success: false, message: result.error.message };
-  return { success: true, ...result.data };
+  if (result.isErr()) return { success: false, message: result.error.message };
+  return { success: true, ...result.value };
 }

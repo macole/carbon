@@ -11,12 +11,12 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import { CustomFormFields, Hidden, Number, Submit } from "~/components/Form";
 import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
-import { itemUnitSalePriceValidator } from "../../items.models";
+import { itemUnitSalePriceValidator } from "~/modules/items/items.models";
 
 type ItemSalePriceFormProps = {
   initialValues: z.infer<typeof itemUnitSalePriceValidator>;
@@ -94,7 +94,7 @@ const ItemSalePriceForm = ({
                 />
               </>
             )}
-            <CustomFormFields table="partUnitSalePrice" />
+            <CustomFormFields table="itemUnitSalePrice" />
           </div>
         </CardContent>
         <CardFooter>

@@ -6,9 +6,10 @@ import { respond } from "@carbon/api/carbon.server";
 import { error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import { getWorkCenterCapitalCost } from "~/modules/accounting/accounting.service";
@@ -21,9 +22,10 @@ import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, api } = await authorize(request, {
-    "resources.workCenters": "View"
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    Permissions.Resources.WorkCenters.View
+  );
 
   const { id } = params;
   if (!id) throw notFound("Invalid work center id");
@@ -73,6 +75,7 @@ export default function WorkCenterRoute() {
   const initialValues = {
     id: workCenter?.id ?? undefined,
     alwaysOn: workCenter?.alwaysOn ?? false,
+    oneJobAtATime: workCenter?.oneJobAtATime ?? false,
     defaultStandardFactor: workCenter?.defaultStandardFactor ?? "Minutes/Piece",
     departmentId: workCenter?.departmentId ?? undefined,
     description: workCenter?.description ?? "",

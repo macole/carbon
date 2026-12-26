@@ -5,6 +5,8 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
+import { classify } from "@carbon/database/database-error";
 import {
   Hidden,
   ValidatedForm,
@@ -33,7 +35,7 @@ import {
   Switch,
   toast
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
@@ -69,9 +71,10 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { api, client, companyId } = await authorize(request, {
-    "settings.projects": "View"
-  });
+  const { api, client, companyId } = await authorize(
+    request,
+    Permissions.Settings.Projects.View
+  );
 
   const [companySettings, states, labels] = await Promise.all([
     api.settings.getCompanySettings({}),
@@ -118,9 +121,10 @@ const SETTING_BY_INTENT = {
  * `{ error }` back; the buttons read `message`.
  */
 export async function action({ request }: ActionFunctionArgs) {
-  const { api, client, companyId, userId } = await authorize(request, {
-    "settings.projects": "Edit"
-  });
+  const { api, client, companyId, userId } = await authorize(
+    request,
+    Permissions.Settings.Projects.Edit
+  );
 
   const formData = await request.formData();
   const intent = formData.get("intent");
@@ -159,7 +163,7 @@ export async function action({ request }: ActionFunctionArgs) {
       if (result.error) {
         return refuse(
           result.error,
-          result.error.code === "23505"
+          classify(result.error)?.kind === "duplicate"
             ? "A state with this name already exists"
             : "Failed to save the state"
         );
@@ -212,7 +216,7 @@ export async function action({ request }: ActionFunctionArgs) {
       if (result.error) {
         return refuse(
           result.error,
-          result.error.code === "23505"
+          classify(result.error)?.kind === "duplicate"
             ? "A label with this name already exists"
             : "Failed to save the label"
         );
@@ -339,6 +343,7 @@ export default function ProjectsSettingsRoute() {
                 <Trans>Require approval of timesheets</Trans>
               </span>
               <Switch
+                aria-label={t`Require approval of timesheets`}
                 checked={companySettings.timesheetApprovalRequired ?? false}
                 onCheckedChange={(checked) =>
                   toggle("timesheetApproval", checked)
@@ -367,6 +372,7 @@ export default function ProjectsSettingsRoute() {
                 <Trans>Require an element on every project charge</Trans>
               </span>
               <Switch
+                aria-label={t`Require an element on every project charge`}
                 checked={companySettings.requireProjectElement ?? false}
                 onCheckedChange={(checked) => toggle("requireElement", checked)}
                 disabled={isToggling}
@@ -394,6 +400,7 @@ export default function ProjectsSettingsRoute() {
                 <Trans>Use DCAA controls</Trans>
               </span>
               <Switch
+                aria-label={t`Use DCAA controls`}
                 checked={isDcaa}
                 onCheckedChange={toggleGovernmentContracting}
                 disabled={isToggling}

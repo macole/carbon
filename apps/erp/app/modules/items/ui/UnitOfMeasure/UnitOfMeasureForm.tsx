@@ -2,7 +2,9 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Button,
   HStack,
@@ -16,10 +18,10 @@ import {
   toast,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useState } from "react";
-import { useFetcher } from "react-router";
+import { useState } from "react";
 import type { z } from "zod";
 import {
   Boolean,
@@ -30,11 +32,11 @@ import {
   Submit
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   EACH_UNIT_OF_MEASURE_CODE,
   unitOfMeasureValidator
-} from "../../items.models";
+} from "~/modules/items/items.models";
+import { path } from "~/utils/path";
 
 type UnitOfMeasureFormProps = {
   initialValues: z.infer<typeof unitOfMeasureValidator>;
@@ -51,21 +53,19 @@ const UnitOfMeasureForm = ({
 }: UnitOfMeasureFormProps) => {
   const permissions = usePermissions();
   const { t } = useLingui();
-  const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
   const [code, setCode] = useState<string>(initialValues.code);
 
-  useEffect(() => {
-    if (type !== "modal" || !open) return;
-
-    if (fetcher.state === "loading" && fetcher.data?.data) {
+  // Only a modal reacts here: the page form's route handles its own result.
+  // A modal closed by hand mid-save already ran onClose: skip it and the toast.
+  // A failed save comes back as {} with the route's flash: no new row means it
+  // failed, and the flash is its one toast, so there is no onError.
+  const fetcher = useAction<PostgrestResponse<{ id: string }>>({
+    onSuccess: (data) => {
+      if (type !== "modal" || !open || !data.data) return;
       onClose?.();
       toast.success(t`Created unit of measure`);
-    } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toast.error(
-        `Failed to create unit of measure: ${fetcher.data.error.message}`
-      );
     }
-  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
+  });
 
   const isEditing = initialValues.id !== undefined;
   // Each is built in: the database refuses to rename it (custom fields stay
@@ -73,8 +73,8 @@ const UnitOfMeasureForm = ({
   const isBuiltIn =
     isEditing && initialValues.code === EACH_UNIT_OF_MEASURE_CODE;
   const isDisabled = isEditing
-    ? !permissions.has({ "parts.units": "Edit" })
-    : !permissions.has({ "parts.units": "Create" });
+    ? !permissions.has(Permissions.Parts.Units.Edit)
+    : !permissions.has(Permissions.Parts.Units.Create);
 
   return (
     <ModalDrawerProvider type={type}>
@@ -86,6 +86,7 @@ const UnitOfMeasureForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "unitOfMeasure")}
             validator={unitOfMeasureValidator}
             method="post"
             action={isEditing ? path.to.uom(initialValues.id!) : path.to.newUom}

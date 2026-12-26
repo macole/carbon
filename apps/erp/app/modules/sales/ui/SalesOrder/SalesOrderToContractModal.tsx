@@ -32,8 +32,13 @@ import {
   Input,
   Submit
 } from "~/components/Form";
-import { useCompanyToday, usePermissions, useRouteData } from "~/hooks";
-import { path } from "~/utils/path";
+import Money from "~/components/Money";
+import {
+  useCompanyToday,
+  usePermissions,
+  useRouteData,
+  useBaseCurrency
+} from "~/hooks";
 import {
   type ContractDuration,
   contractBillingAlignments,
@@ -44,11 +49,11 @@ import {
   type contractRevenueTypes,
   contractTermFromServicePeriods,
   createContractFromSalesOrderValidator
-} from "../../sales.models";
-import { createContractFromSalesOrderPermission } from "../../sales.utils";
-import type { SalesOrder, SalesOrderLine } from "../../types";
-import ContractMoney from "../Contracts/ContractMoney";
-import { useContractLabels } from "../Contracts/useContractLabels";
+} from "~/modules/sales/sales.models";
+import { createContractFromSalesOrderPermission } from "~/modules/sales/sales.utils";
+import type { SalesOrder, SalesOrderLine } from "~/modules/sales/types";
+import { useContractLabels } from "~/modules/sales/ui/Contracts/useContractLabels";
+import { path } from "~/utils/path";
 
 type RevenueType = (typeof contractRevenueTypes)[number];
 type RateUnit = (typeof contractRateUnits)[number];
@@ -93,6 +98,7 @@ const SalesOrderToContractBody = ({
   lines,
   onClose
 }: Omit<SalesOrderToContractModalProps, "open">) => {
+  const baseCurrency = useBaseCurrency();
   const { t } = useLingui();
   const permissions = usePermissions();
   const fetcher = useFetcher<{}>();
@@ -313,7 +319,10 @@ const SalesOrderToContractBody = ({
                           isChecked={!!choice}
                           onCheckedChange={() => toggle(lineId)}
                         />
-                        <VStack spacing={0} className="min-w-0 items-start">
+                        <VStack
+                          spacing={0}
+                          className="min-w-0 items-start [&>*]:max-w-full"
+                        >
                           <span className="text-sm font-medium truncate">
                             {line.itemReadableId}
                           </span>
@@ -324,9 +333,9 @@ const SalesOrderToContractBody = ({
                           )}
                           <span className="text-xs text-muted-foreground tabular-nums">
                             {line.saleQuantity} ×{" "}
-                            <ContractMoney
+                            <Money
                               value={line.convertedUnitPrice ?? line.unitPrice}
-                              currencyCode={currencyCode}
+                              currency={currencyCode ?? baseCurrency}
                               rate
                             />
                           </span>

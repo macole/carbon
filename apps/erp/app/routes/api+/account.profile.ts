@@ -9,14 +9,14 @@ import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
-import { isOwnSignaturePath, SIGNATURES_BUCKET } from "@carbon/utils";
+import { isOwnSignaturePath, SIGNATURES_BUCKET } from "@carbon/utils/signature";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { z } from "zod";
 
 const logger = getLogger("erp", "account-profile");
 
-// Data and writes for the Profile pane of the account settings modal.
+/** Data and writes for the Profile pane of the account settings modal. */
 export async function loader({ request }: LoaderFunctionArgs) {
   const { client, userId, api } = await authorize(request);
   const user = await api.users.getAccount({ id: userId });

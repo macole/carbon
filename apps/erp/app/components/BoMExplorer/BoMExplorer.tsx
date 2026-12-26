@@ -40,19 +40,19 @@ import {
   LuTable
 } from "react-icons/lu";
 import { Link, useNavigate, useSearchParams } from "react-router";
-import { useOptimisticLocation, useQuantityFormatter } from "~/hooks";
-import { useCompanySettings } from "~/hooks/useCompanySettings";
-import { useIntegrations } from "~/hooks/useIntegrations";
-import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
-import { generateBomIds } from "~/utils/bom";
 import {
   MethodIcon,
   MethodItemTypeIcon,
   OnshapeStatus,
   ReplenishmentSystemIcon
-} from "../Icons";
-import type { FlatTree, FlatTreeItem, NodeState } from "../TreeView";
-import { LevelLine, TreeView, useTree } from "../TreeView";
+} from "~/components/Icons";
+import type { FlatTree, FlatTreeItem, NodeState } from "~/components/TreeView";
+import { LevelLine, TreeView, useTree } from "~/components/TreeView";
+import { useOptimisticLocation, useQuantityFormatter } from "~/hooks";
+import { useCompanySettings } from "~/hooks/useCompanySettings";
+import { useIntegrations } from "~/hooks/useIntegrations";
+import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
+import { generateBomIds } from "~/utils/bom";
 
 /**
  * Structural contract every BoM tree node (JobMethod / Method / QuoteMethod)
@@ -499,9 +499,13 @@ export function BoMExplorerRow({ node, state, children }: BoMExplorerRowProps) {
       </div>
 
       <div className="flex w-full min-w-0 items-center justify-between gap-2">
-        <div className="flex flex-1 min-w-0 items-center gap-2 overflow-hidden">
+        <div className="@container flex flex-1 min-w-0 items-center gap-2 overflow-hidden">
+          {/* Narrow panels drop the position badge so the name keeps the room. */}
           {bomId && (
-            <Badge variant="outline" className="flex-shrink-0 font-mono">
+            <Badge
+              variant="outline"
+              className="hidden flex-shrink-0 font-mono @min-[7rem]:inline-flex"
+            >
               {bomId}
             </Badge>
           )}

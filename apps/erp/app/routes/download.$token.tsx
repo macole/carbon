@@ -11,15 +11,17 @@ import {
   verifyDownloadToken
 } from "@carbon/auth/download-token.server";
 import { storage } from "@carbon/files";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
 import { recordDocumentDownload } from "~/modules/documents/documents.server";
 import { shareLinkContext } from "~/modules/service-context.server";
 import { path } from "~/utils/path";
 
-// Pure resource route (loader only, no default export): it always returns a
-// Response — the file bytes on success, or a redirect to the friendly error page
-// on any failure. The token is the credential; the clicker needs no Carbon login.
+/**
+ * Pure resource route (loader only, no default export): it always returns a
+ * Response — the file bytes on success, or a redirect to the friendly error page
+ * on any failure. The token is the credential; the clicker needs no Carbon login.
+ */
 export async function loader({ params }: LoaderFunctionArgs) {
   const { token } = params;
 

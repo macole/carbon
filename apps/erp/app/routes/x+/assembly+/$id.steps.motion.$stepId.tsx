@@ -5,6 +5,7 @@
 import { assertIsPost, error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
@@ -12,13 +13,16 @@ import { assemblyInstructionStepMotionValidator } from "~/modules/production/pro
 import { updateAssemblyStepMotion } from "~/modules/production/production.service";
 import { getDatabaseClient } from "~/services/database.server";
 
-// Autosave target for the 3D editor: patches only a step's motion, camera and
-// orientation, leaving the rest untouched.
+/**
+ * Autosave target for the 3D editor: patches only a step's motion, camera and
+ * orientation, leaving the rest untouched.
+ */
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await authorize(request, {
-    "production.assemblies": "Edit"
-  });
+  const { companyId, userId } = await authorize(
+    request,
+    Permissions.Production.Assemblies.Edit
+  );
 
   const { stepId } = params;
   if (!stepId) throw notFound("step id is not found");

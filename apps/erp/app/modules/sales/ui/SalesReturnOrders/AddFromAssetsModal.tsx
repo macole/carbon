@@ -20,7 +20,7 @@ import {
   useDebounce,
   VStack
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { LuSearch } from "react-icons/lu";
@@ -209,10 +209,10 @@ const AddFromAssetsBody = ({
                             className="min-w-0 flex-1 items-start"
                           >
                             <span className="text-sm font-medium truncate w-full whitespace-nowrap">
-                              {asset.trackedEntity?.readableId}
+                              {asset.serialNumber}
                             </span>
                             <span className="text-xs text-muted-foreground truncate w-full">
-                              {asset.item?.readableIdWithRevision}
+                              {asset.itemReadableIdWithRevision}
                               {shippedOn ? ` · ${t`Shipped ${shippedOn}`}` : ""}
                             </span>
                           </VStack>

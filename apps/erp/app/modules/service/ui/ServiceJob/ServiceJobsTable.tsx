@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { MENU_ITEM_SHORTCUTS, MenuIcon, MenuItem } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -29,15 +30,15 @@ import {
 } from "~/components";
 import { useDateFormatter, usePermissions, useUrlParams } from "~/hooks";
 import MaintenancePriority from "~/modules/resources/ui/Maintenance/MaintenancePriority";
-import { useCustomers, usePeople } from "~/stores";
-import { path } from "~/utils/path";
 import {
   serviceCoverages,
   serviceJobPriorities,
   serviceJobStatuses,
   serviceWorkSites
-} from "../../service.models";
-import type { ServiceJob } from "../../types";
+} from "~/modules/service/service.models";
+import type { ServiceJob } from "~/modules/service/types";
+import { useCustomers, usePeople } from "~/stores";
+import { path } from "~/utils/path";
 import CoverageBadge, { useCoverageLabels } from "./CoverageBadge";
 import ServiceJobStatus from "./ServiceJobStatus";
 import { useWorkSiteLabels } from "./useServiceJobLabels";
@@ -131,18 +132,8 @@ const ServiceJobsTable = memo(({ data, count }: ServiceJobsTableProps) => {
         id: "serial",
         header: t`Asset`,
         enableSorting: false,
-        accessorFn: (row) => row.customerAsset?.trackedEntity?.readableId ?? "",
-        cell: ({ row }) => {
-          const asset = row.original.customerAsset;
-          if (!asset) return null;
-          return (
-            <Hyperlink to={path.to.customerAsset(asset.id)}>
-              <span className="whitespace-nowrap">
-                {asset.trackedEntity?.readableId}
-              </span>
-            </Hyperlink>
-          );
-        },
+        accessorFn: (row) => row.trackedEntity?.readableId ?? "",
+        cell: ({ row }) => <ServiceJobSerial job={row.original} />,
         meta: {
           icon: <LuServer />
         }
@@ -251,7 +242,7 @@ const ServiceJobsTable = memo(({ data, count }: ServiceJobsTableProps) => {
         priority: false
       }}
       primaryAction={
-        permissions.has({ "service.jobs": "Create" }) && (
+        permissions.has(Permissions.Service.Jobs.Create) && (
           <New
             label={t`Job`}
             to={`${path.to.newServiceJob}?${params.toString()}`}
@@ -268,3 +259,27 @@ const ServiceJobsTable = memo(({ data, count }: ServiceJobsTableProps) => {
 
 ServiceJobsTable.displayName = "ServiceJobsTable";
 export default ServiceJobsTable;
+
+/**
+ * A job's serial, linked to the unit it is on: the customer asset, else the
+ * rental agreement. The rental line embed is empty without rental agreement
+ * access, so the serial then shows unlinked.
+ */
+function ServiceJobSerial({
+  job
+}: {
+  job: Pick<
+    ServiceJob,
+    "trackedEntity" | "customerAsset" | "rentalAgreementLine"
+  >;
+}) {
+  const serial = (
+    <span className="whitespace-nowrap">{job.trackedEntity?.readableId}</span>
+  );
+  const to = job.customerAsset
+    ? path.to.customerAsset(job.customerAsset.id)
+    : job.rentalAgreementLine
+      ? path.to.rentalAgreement(job.rentalAgreementLine.rentalAgreementId)
+      : null;
+  return to ? <Hyperlink to={to}>{serial}</Hyperlink> : serial;
+}

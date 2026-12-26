@@ -2,6 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import { equals, round } from "@carbon/database/precision";
 import { ValidatedForm } from "@carbon/form";
 import {
   Alert,
@@ -30,7 +32,7 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { equals, INPUT_FORMAT, INPUT_STEP, round } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestSingleResponse } from "@supabase/supabase-js";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -63,6 +65,7 @@ import {
   Submit,
   TextArea
 } from "~/components/Form";
+import Money from "~/components/Money";
 import { rowMenuColumn, setupGridHeight } from "~/components/Setup";
 import {
   useCompanyToday,
@@ -74,8 +77,6 @@ import {
   useQuantityFormatter
 } from "~/hooks";
 import { usePlanGate } from "~/hooks/usePlanGate";
-import type { ContractAmendmentPreview } from "~/modules/sales/sales.service";
-import { type Item, useItems } from "~/stores";
 import {
   type contractAmendmentChangeValidator,
   contractAmendmentEffects,
@@ -91,13 +92,14 @@ import {
   customerContractTypes,
   isProjectBillingMethod,
   newContractLineBillingValues
-} from "../../sales.models";
+} from "~/modules/sales/sales.models";
+import type { ContractAmendmentPreview } from "~/modules/sales/sales.service";
+import { type Item, useItems } from "~/stores";
 import {
   ContractLineBillingFields,
   ProjectRevenueUpgrade,
   useBillingMethodLabels
 } from "./ContractLineBillingFields";
-import ContractMoney from "./ContractMoney";
 import ContractProject from "./ContractProject";
 import type {
   Contract,
@@ -133,7 +135,7 @@ type AmendRow = {
   taxPercent: number;
   end: boolean;
   /** How the line bills. An existing Time & Materials or Cost Plus line
-   *  cannot change through Amend (plan decision P9), only end. */
+   *  cannot change through Amend, only end. */
   billing: BillingTerms;
 };
 
@@ -547,7 +549,7 @@ const ContractAmendBody = ({
         isBillingRow(row) ? (
           <span className="text-muted-foreground">—</span>
         ) : (
-          <ContractMoney value={row.rate} currencyCode={currencyCode} rate />
+          <Money value={row.rate} currency={currencyCode} rate />
         ),
       rateUnit: (row) =>
         !isBillingRow(row) &&
@@ -687,7 +689,7 @@ const ContractAmendBody = ({
         ) : (
           editor(props)
         );
-    // An existing billing line only ends (P9); any billing line has no
+    // An existing billing line only ends; any billing line has no
     // quantity, rate, rate unit or discount.
     const never = (row: AmendRow) => !row.isNew && isBillingRow(row);
     // Every project contract line is One-time.
@@ -1000,7 +1002,7 @@ const ContractAmendBody = ({
               !isValid ||
               isRefused ||
               needsUpgrade ||
-              !permissions.has({ "sales.serviceContracts": "Edit" })
+              !permissions.has(Permissions.Sales.ServiceContracts.Edit)
             }
           >
             <Trans>Amend</Trans>
@@ -1373,10 +1375,7 @@ function AmendmentPreview({
                     {period(row.periodStart, row.periodEnd)}
                   </Td>
                   <Td className="text-right">
-                    <ContractMoney
-                      value={row.amount}
-                      currencyCode={currencyCode}
-                    />
+                    <Money value={row.amount} currency={currencyCode} />
                   </Td>
                 </Tr>
               ))}
@@ -1398,10 +1397,7 @@ function AmendmentPreview({
                       <Trans>Invoice {invoiceDate}</Trans>
                     </Td>
                     <Td className="text-right font-medium">
-                      <ContractMoney
-                        value={invoice.total}
-                        currencyCode={currencyCode}
-                      />
+                      <Money value={invoice.total} currency={currencyCode} />
                     </Td>
                   </Tr>
                   {invoice.rows.map((row, index) => (
@@ -1420,10 +1416,7 @@ function AmendmentPreview({
                         {period(row.periodStart, row.periodEnd)}
                       </Td>
                       <Td className="text-right">
-                        <ContractMoney
-                          value={row.amount}
-                          currencyCode={currencyCode}
-                        />
+                        <Money value={row.amount} currency={currencyCode} />
                       </Td>
                     </Tr>
                   ))}

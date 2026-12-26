@@ -6,6 +6,8 @@ import { dataOrThrow, respond } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
+import { toDocumentAmount } from "@carbon/database/accounting-currency";
 import { validationError, validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
 import {
@@ -15,7 +17,8 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { datetime, redirect, toDocumentAmount } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
@@ -37,23 +40,26 @@ import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "payments");
 
-// Loader pre-fills the form. Query params:
-//   customerId  -> seeds counterparty + paymentType=Receipt
-//   supplierId  -> seeds counterparty + paymentType=Disbursement
-//   invoiceId   -> one or more; their open balances, less any advance held
-//                  for their orders, are summed into the total and (on
-//                  submit) one application is seeded per invoice
-//   amount      -> fallback total when no invoiceId is supplied
-//   salesOrderId / rentalAgreementId / customerContractId -> seeds the
-//                  deposit document
-//   purchaseOrderId -> seeds the supplier prepayment's order
-//   financingRequestId -> the contract financing request the payment receives
 export const meta = newRecordMeta("Payment");
 
+/**
+ * Loader pre-fills the form. Query params:
+ *   customerId  -> seeds counterparty + paymentType=Receipt
+ *   supplierId  -> seeds counterparty + paymentType=Disbursement
+ *   invoiceId   -> one or more; their open balances, less any advance held
+ *                  for their orders, are summed into the total and (on
+ *                  submit) one application is seeded per invoice
+ *   amount      -> fallback total when no invoiceId is supplied
+ *   salesOrderId / rentalAgreementId / customerContractId -> seeds the
+ *                  deposit document
+ *   purchaseOrderId -> seeds the supplier prepayment's order
+ *   financingRequestId -> the contract financing request the payment receives
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, companyGroupId, api } = await authorize(request, {
-    "invoicing.payments": "Create"
-  });
+  const { client, companyId, companyGroupId, api } = await authorize(
+    request,
+    Permissions.Invoicing.Payments.Create
+  );
 
   const url = new URL(request.url);
   const customerId = url.searchParams.get("customerId");
@@ -188,9 +194,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 }
 
 export async function action(args: ActionFunctionArgs) {
-  const { client, companyId } = await authorize(args.request, {
-    "invoicing.payments": "Create"
-  });
+  const { client, companyId } = await authorize(
+    args.request,
+    Permissions.Invoicing.Payments.Create
+  );
   const input = await validator(paymentValidator).request(args);
   if ("invalid" in input) return input.invalid;
   // `createPayment` refuses the same deposit; checked here too so only that
@@ -207,7 +214,7 @@ export async function action(args: ActionFunctionArgs) {
   const { api } = await authorize(args.request);
   const result = await api.invoicing.createPayment({
     ...input.data,
-    customFields: setCustomFields(formData),
+    customFields: setCustomFields(formData, { isCreate: true }),
     // Set by the loader, so the action can seed applications without
     // reading the URL again.
     seedInvoiceIds: String(formData.get("seedInvoiceIds") ?? "")
@@ -223,9 +230,14 @@ export async function action(args: ActionFunctionArgs) {
   }
   // The payment exists either way; a failed seed is applied by hand there.
   const { id, warning } = result.data;
+  // A warning goes to the payment too: it was made, and staying on this form
+  // would make a second one when it is saved again.
   return respond(args.request, {
     error: warning ? { message: warning } : null
-  }).redirect(path.to.payment(id), { message: "Payment created" });
+  }).redirect(path.to.payment(id), {
+    message: "Payment created",
+    onError: path.to.payment(id)
+  });
 }
 
 export default function NewPaymentRoute() {

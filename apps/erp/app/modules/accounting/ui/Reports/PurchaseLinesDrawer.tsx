@@ -17,11 +17,11 @@ import {
   Thead,
   Tr
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { useMemo } from "react";
-import type { PurchaseLinePivotLine } from "../../types";
+import type { PurchaseLinePivotLine } from "~/modules/accounting/types";
 
 // The drill-through RPC caps results at 500 lines; surface the cap when hit.
 const LINE_LIMIT = 500;

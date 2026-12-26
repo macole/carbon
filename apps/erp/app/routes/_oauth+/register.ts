@@ -6,7 +6,7 @@ import { hashOAuthSecret } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { Ratelimit, redis } from "@carbon/kv";
 import { getLogger } from "@carbon/logger";
-import { getClientIp } from "@carbon/utils";
+import { getClientIp } from "@carbon/utils/headers";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { z } from "zod";
 import { isAllowedRedirectUri, supportedScope } from "~/services/oauth.server";
@@ -129,6 +129,7 @@ export async function action({ request }: ActionFunctionArgs) {
   const rawClientSecret =
     token_endpoint_auth_method !== "none" ? crypto.randomUUID() : null;
 
+  // oxlint-disable-next-line carbon/route-action-shape -- the OAuth server's own record, written before a company is known
   const insertResult = await client.from("oauthClient").insert([
     {
       clientId,

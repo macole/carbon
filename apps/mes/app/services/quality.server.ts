@@ -7,27 +7,27 @@ import type { Database } from "@carbon/database";
 import { getLocationTimeZone } from "@carbon/database";
 import { lockIssueDispositions } from "@carbon/database/quality";
 import { getLogger } from "@carbon/logger";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { getDatabaseClient } from "~/services/database.server";
-import { erpPosting } from "~/services/erp";
+import { getDatabaseClient } from "#/services/database.server";
+import { erpPosting } from "#/services/erp";
 import {
   getJobMakeMethod,
   getRequiredScanShortfall,
   getTrackedEntitiesForOperation,
   insertProductionQuantity
-} from "~/services/operations.service";
-import { autoPrintOperationLabel } from "~/services/printing.server";
+} from "#/services/operations.service";
+import { autoPrintOperationLabel } from "#/services/printing.server";
 import {
   getInspection,
   getInspectionMeasurements,
   getInspectionSamplingPlans
-} from "~/services/quality.service";
-import { readUnitHolds } from "~/services/unit-hold.server";
+} from "#/services/quality.service";
+import { readUnitHolds } from "#/services/unit-hold.server";
 import {
   type InspectionOutcomeSample,
   inspectionEntityEligible
-} from "~/utils/inspectionOutcome";
+} from "#/utils/inspectionOutcome";
 
 type ServiceRole = Awaited<ReturnType<typeof getCarbonServiceRole>>;
 
@@ -76,11 +76,13 @@ export type CreateQualityIssueArgs = {
   inspectionId?: string;
 };
 
-// MES-owned NCR creation for a job operation: sequence, nonConformance insert,
-// the nonConformanceJobOperation / item / tracked-entity links, and the
-// follow-up tasks posting — with compensating deletes on failure.
-// Extracted from the quality-issue.new route so the inspection reject route
-// can create the same job-operation-aware issue.
+/**
+ * MES-owned NCR creation for a job operation: sequence, nonConformance insert,
+ * the nonConformanceJobOperation / item / tracked-entity links, and the
+ * follow-up tasks posting — with compensating deletes on failure.
+ * Extracted from the quality-issue.new route so the inspection reject route
+ * can create the same job-operation-aware issue.
+ */
 export async function createQualityIssue(
   serviceRole: ServiceRole,
   args: CreateQualityIssueArgs
@@ -236,9 +238,11 @@ export async function createQualityIssue(
     };
   }
 
+  // As the system: the issue is already written, and the route's gate is
+  // Create while the tasks posting asks Edit.
   const tasks = await erpPosting(
     "create",
-    { companyId, userId },
+    { companyId, userId, client: serviceRole },
     {
       type: "nonConformanceTasks",
       id: nonConformanceId
@@ -260,9 +264,11 @@ export async function createQualityIssue(
   return { data: { id: nonConformanceId }, error: null, message: null };
 }
 
-// Everything the disposition / complete-passed routes need to turn a verdict
-// into physical postings, recomputed fresh from the DB on every POST (client
-// form fields are operator intent, never trusted arithmetic).
+/**
+ * Everything the disposition / complete-passed routes need to turn a verdict
+ * into physical postings, recomputed fresh from the DB on every POST (client
+ * form fields are operator intent, never trusted arithmetic).
+ */
 export type InspectionOutcomeState = {
   inspection: any;
   jobOperationId: string;
@@ -477,9 +483,24 @@ export async function getInspectionOutcomeState(
   };
 }
 
-// One `issue` serial-complete per unit (quantity 1), carrying the provenance
-// links. Sequential on purpose: each complete mints the next Reserved entity
-// and backflushes; stops at the first failure and reports how far it got.
+/** The `issue` type that completes units at the inspected operation. */
+export function completionIssueType(
+  state: Pick<
+    InspectionOutcomeState,
+    "requiresSerialTracking" | "requiresBatchTracking" | "batchTrackedEntityId"
+  >
+) {
+  if (state.requiresSerialTracking) return "jobOperationSerialComplete";
+  return state.requiresBatchTracking && state.batchTrackedEntityId
+    ? "jobOperationBatchComplete"
+    : "jobOperation";
+}
+
+/**
+ * One `issue` serial-complete per unit (quantity 1), carrying the provenance
+ * links. Sequential on purpose: each complete mints the next Reserved entity
+ * and backflushes; stops at the first failure and reports how far it got.
+ */
 export async function postSerialCompletions(
   serviceRole: ServiceRole,
   args: {
@@ -494,6 +515,8 @@ export async function postSerialCompletions(
     workCenterId: string | null;
     inspectionId: string;
     eventIds: ProductionEventIds;
+    /** The operator's client: each completion posts as them. */
+    client: SupabaseClient<Database>;
     companyId: string;
     userId: string;
   }
@@ -503,7 +526,7 @@ export async function postSerialCompletions(
   for (const candidate of args.candidates) {
     const response = await erpPosting(
       "issue",
-      { companyId: args.companyId, userId: args.userId },
+      { client: args.client, companyId: args.companyId, userId: args.userId },
       {
         type: "jobOperationSerialComplete",
         trackedEntityId: candidate.trackedEntityId,
@@ -541,11 +564,13 @@ export async function postSerialCompletions(
   return { completed: completedEntityIds.length, error };
 }
 
-// Non-serial completion: one bulk Production posting (batch entities
-// accumulate via the issue posting; untracked inserts + backflushes here).
-// The row links the inspection plus the lowest unlinked passed sample as a
-// serializing representative — concurrent posts collide on the sample link's
-// UNIQUE index instead of double-counting.
+/**
+ * Non-serial completion: one bulk Production posting (batch entities
+ * accumulate via the issue posting; untracked inserts + backflushes here).
+ * The row links the inspection plus the lowest unlinked passed sample as a
+ * serializing representative — concurrent posts collide on the sample link's
+ * UNIQUE index instead of double-counting.
+ */
 export async function postBulkCompletion(
   serviceRole: ServiceRole,
   client: SupabaseClient<Database>,
@@ -561,10 +586,13 @@ export async function postBulkCompletion(
     (s) => s.status === "Passed" && !state.linkedSampleIds.has(s.id)
   );
 
-  if (state.requiresBatchTracking && state.batchTrackedEntityId) {
+  if (
+    completionIssueType(state) === "jobOperationBatchComplete" &&
+    state.batchTrackedEntityId
+  ) {
     const response = await erpPosting(
       "issue",
-      { companyId: args.companyId, userId: args.userId },
+      { client, companyId: args.companyId, userId: args.userId },
       {
         type: "jobOperationBatchComplete",
         trackedEntityId: state.batchTrackedEntityId,
@@ -594,25 +622,32 @@ export async function postBulkCompletion(
     return { error: null, message: null };
   }
 
-  const insertResult = await insertProductionQuantity(client, {
-    jobOperationId: state.jobOperationId,
-    quantity: args.quantity,
-    inspectionId: state.inspection.id,
-    ...(watermark ? { inspectionSampleId: watermark.id } : {}),
-    ...args.eventIds,
-    companyId: args.companyId,
-    createdBy: args.userId
-  });
+  const insertResult = await insertProductionQuantity(
+    { client, db: getDatabaseClient },
+    {
+      jobOperationId: state.jobOperationId,
+      quantity: args.quantity,
+      inspectionId: state.inspection.id,
+      ...(watermark ? { inspectionSampleId: watermark.id } : {}),
+      ...args.eventIds,
+      companyId: args.companyId,
+      createdBy: args.userId
+    }
+  );
   if (insertResult.error) {
     return {
       error: insertResult.error,
-      message: "Failed to record production quantity"
+      message:
+        "status" in insertResult && insertResult.status === 422
+          ? insertResult.error.message
+          : "Failed to record production quantity"
     };
   }
 
+  // The backflush is a side effect of the completion: it posts as the system.
   const issued = await erpPosting(
     "issue",
-    { companyId: args.companyId, userId: args.userId },
+    { client: serviceRole, companyId: args.companyId, userId: args.userId },
     {
       id: state.jobOperationId,
       type: "jobOperation",
@@ -630,17 +665,20 @@ export async function postBulkCompletion(
 }
 
 /** Strict backflush dry run of the operation's backflush. Call it before a
- *  completion's first write; a no-op when the setting is off. */
+ *  completion's first write; a no-op when the setting is off. It runs as
+ *  `client`: as the operator it also refuses one who may not issue. */
 export async function checkStrictBackflush(args: {
   jobOperationId: string;
   quantity: number;
   companyId: string;
   userId: string;
+  client: SupabaseClient<Database>;
+  post?: typeof erpPosting;
 }): Promise<{ error: unknown | null; message: string | null }> {
   if (args.quantity <= 0) return { error: null, message: null };
-  const check = await erpPosting(
+  const check = await (args.post ?? erpPosting)(
     "issue",
-    { companyId: args.companyId, userId: args.userId },
+    { companyId: args.companyId, userId: args.userId, client: args.client },
     {
       id: args.jobOperationId,
       type: "jobOperationDryRun",
@@ -687,12 +725,13 @@ export async function checkRequiredScans(
   return { error: null, message: null };
 }
 
-// Auto-creates the optional NCR documenting a rejected (or partially rejected)
-// inspection lot — failed features (measured values vs. spec) + sampling
-// summary in the description — and links it back via nonConformanceInspection.
-// Purely documentation: the physical outcome (scrap/rework/complete) is
-// orchestrated by the disposition route, never by the NCR. Lifted from the
-// retired inspection-lot reject route.
+/**
+ * Auto-creates the optional NCR documenting a rejected (or partially rejected)
+ * inspection lot — failed features (measured values vs. spec) + sampling
+ * summary in the description — and links it back via nonConformanceInspection.
+ * Purely documentation: the physical outcome (scrap/rework/complete) is
+ * orchestrated by the disposition route, never by the NCR.
+ */
 export async function createInspectionRejectionIssue(
   serviceRole: ServiceRole,
   args: {

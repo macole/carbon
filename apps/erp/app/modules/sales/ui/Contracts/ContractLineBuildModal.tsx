@@ -18,7 +18,8 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMemo } from "react";
 import { LuTriangleAlert } from "react-icons/lu";
@@ -31,11 +32,11 @@ import {
   useChargeNumbers
 } from "~/components/Form";
 import { useUser } from "~/hooks";
+import { contractLineBuildValidator } from "~/modules/sales/sales.models";
 import { path } from "~/utils/path";
-import { contractLineBuildValidator } from "../../sales.models";
 
 /**
- * Build on a part CLIN (spec section 10.2), as a task's Create Job asks:
+ * Build on a part CLIN, as a task's Create Job asks:
  * the task, the quantity, the due date and the location. The job, its plan
  * line and its link to the CLIN follow from the line.
  */
@@ -101,6 +102,7 @@ function ContractLineBuildForm({
 
   return (
     <ValidatedForm
+      data-testid={getTestId("form", "contractLine.build")}
       validator={contractLineBuildValidator}
       method="post"
       action={path.to.contractLineBuild(contractId, lineId)}

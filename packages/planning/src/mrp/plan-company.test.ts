@@ -58,23 +58,91 @@ describe("planCompany", () => {
     expect(outputs.groupPegInputs).toEqual([]);
   });
 
+  // Fixed Reorder Quantity / Maximum Quantity: the item's forecast is still
+  // consumed by its actuals, but none of it plans, for the item or its BOM.
+  it("plans none of an excluded item's forecast, but still consumes it", () => {
+    const fixture = loadFixture("plan-company.basic.json");
+    const itemId = "item_NVLK4L4QiXnG3NcQxH1AUQ";
+    const locationId = "loc_MrqmkGkcDaV13WvUxe9tqo";
+    const excludedProjectionIds = new Set(
+      fixture.demandProjections
+        .filter((p) => p.itemId === itemId && p.locationId === locationId)
+        .map((p) => p.id)
+    );
+    const base = planCompany(fixture);
+    const excluded = planCompany({
+      ...fixture,
+      forecastExcluded: [{ itemId, locationId }]
+    });
+    const fromExcluded = (outputs: PlanCompanyOutputs) =>
+      outputs.demandForecastSourceInserts.filter(
+        (row) =>
+          !!row.demandProjectionId &&
+          excludedProjectionIds.has(row.demandProjectionId)
+      );
+
+    expect(fromExcluded(base).length).toBeGreaterThan(0);
+    expect(fromExcluded(excluded)).toEqual([]);
+    expect(sortRows(excluded.consumptionUpdates)).toEqual(
+      sortRows(base.consumptionUpdates)
+    );
+    // Every other projection plans as before.
+    const otherSources = (outputs: PlanCompanyOutputs) =>
+      sortRows(
+        outputs.demandForecastSourceInserts.filter(
+          (row) =>
+            !!row.demandProjectionId &&
+            !excludedProjectionIds.has(row.demandProjectionId)
+        )
+      );
+    expect(otherSources(excluded)).toEqual(otherSources(base));
+  });
+
   // The spec case: project P-101 needs 20 and holds 5. Common holds 10 and
   // needs 2, so 8 is true surplus. P-101 draws 8 and its remainder is 7.
   it("nets a project segment and draws the common true surplus", () => {
     const outputs = planCompany(loadFixture("plan-company.project.json"));
-    expect(outputs.commonSurplusDraws).toEqual([
-      {
-        itemId: "item_p",
-        locationId: "loc_plant",
-        periodId: "per_w2",
-        planningSegmentId: "prj_p101",
-        quantity: 8
-      }
-    ]);
+    const actual = {
+      companyId: "cmp_project",
+      createdBy: "system",
+      itemId: "item_p",
+      locationId: "loc_plant",
+      updatedBy: "system"
+    };
     expect({
       ...sorted(outputs),
       commonSurplusDraws: outputs.commonSurplusDraws
-    }).toMatchSnapshot();
+    }).toEqual({
+      commonSurplusDraws: [
+        {
+          itemId: "item_p",
+          locationId: "loc_plant",
+          periodId: "per_w2",
+          planningSegmentId: "prj_p101",
+          quantity: 8
+        }
+      ],
+      demandActualUpserts: [
+        {
+          ...actual,
+          periodId: "per_w2",
+          planningSegmentId: "prj_p101",
+          sourceType: "Project Material",
+          actualQuantity: 20
+        },
+        {
+          ...actual,
+          periodId: "per_w3",
+          sourceType: "Sales Order",
+          actualQuantity: 2
+        }
+      ],
+      demandForecastUpserts: [],
+      demandForecastSourceInserts: [],
+      supplyActualUpserts: [],
+      consumptionUpdates: [],
+      cycleItemIds: []
+    });
   });
 
   // Projects Phase 3: P-101 (stock 5, needs 20) and P-102 (needs 10) are
@@ -101,7 +169,6 @@ describe("planCompany", () => {
           locationId: "loc_plant",
           planningSegmentId: "plg_1",
           projectId: "prj_p102",
-          projectElementId: null,
           quantity: 10,
           requiredDate: "2026-10-14"
         }

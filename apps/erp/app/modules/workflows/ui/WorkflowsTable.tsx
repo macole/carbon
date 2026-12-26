@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   Button,
@@ -13,7 +14,7 @@ import {
   TooltipTrigger,
   useDisclosure
 } from "@carbon/react";
-import { formatDate, formatRelativeTime } from "@carbon/utils";
+import { formatDate, formatRelativeTime } from "@carbon/utils/date";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -37,9 +38,12 @@ import { ConfirmDelete } from "~/components/Modals";
 import { NewAction } from "~/components/New";
 import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
+import type {
+  Workflow,
+  WorkflowLastRun
+} from "~/modules/workflows/workflows.service";
 import { usePeople } from "~/stores";
 import { path } from "~/utils/path";
-import type { Workflow, WorkflowLastRun } from "../workflows.service";
 import { ConfirmUnpublishWorkflow } from "./ConfirmUnpublishWorkflow";
 import { RunStatus } from "./Runs/RunStatus";
 import { WORKFLOW_LIST_EXPORT_VALUES } from "./workflow-list-export";
@@ -125,8 +129,7 @@ const WorkflowsTable = memo(
                 { value: "Draft", label: t`Draft` }
               ]
             },
-            exportValue: (row: WorkflowRow) =>
-              row.publishedVersionId ? "Published" : "Draft"
+            exportValue: WORKFLOW_LIST_EXPORT_VALUES.status
           }
         },
         {
@@ -211,7 +214,7 @@ const WorkflowsTable = memo(
           </MenuItem>
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.rename}
-            disabled={!permissions.has({ "workflows.workflows": "Edit" })}
+            disabled={!permissions.has(Permissions.Workflows.Workflows.Edit)}
             onClick={() => {
               flushSync(() => setSelectedWorkflow(row));
               renameDisclosure.onOpen();
@@ -222,7 +225,7 @@ const WorkflowsTable = memo(
           </MenuItem>
           <MenuItem
             disabled={
-              !permissions.has({ "workflows.workflows": "Edit" }) ||
+              !permissions.has(Permissions.Workflows.Workflows.Edit) ||
               !row.publishedVersionId
             }
             onClick={() => {
@@ -236,7 +239,7 @@ const WorkflowsTable = memo(
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
-            disabled={!permissions.has({ "workflows.workflows": "Full" })}
+            disabled={!permissions.has(Permissions.Workflows.Workflows.Full)}
             onClick={() => {
               flushSync(() => setSelectedWorkflow(row));
               deleteDisclosure.onOpen();
@@ -265,7 +268,7 @@ const WorkflowsTable = memo(
           columns={columns}
           count={count}
           primaryAction={
-            permissions.has({ "workflows.workflows": "Create" }) && (
+            permissions.has(Permissions.Workflows.Workflows.Create) && (
               <NewAction label={t`New Workflow`} onClick={newDisclosure.onOpen}>
                 <Button
                   leftIcon={<LuCirclePlus />}

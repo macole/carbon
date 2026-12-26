@@ -3,20 +3,15 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { getLogger } from "@carbon/logger";
-import { safePath } from "@carbon/utils";
+import { safePath, withoutRoutesParam } from "@carbon/utils/redirect";
 import { path } from "./path";
 
 const log = getLogger("auth");
 
 export function getCurrentPath(request: Request) {
-  const url = new URL(request.url);
-  // `_routes` is React Router's single-fetch transport param. Loaders never
-  // see it, but middleware does (MES runs auth there), and a page URL that
-  // carries it limits which loaders later data requests run. Only when it is
-  // present: `delete` re-encodes the whole query (`a:b` to `a%3Ab`, `?index`
-  // to `?index=`), and every other URL should come back exactly as it was.
-  if (url.searchParams.has("_routes")) url.searchParams.delete("_routes");
-  return `${url.pathname}${url.search}`;
+  const { pathname, search } = new URL(request.url);
+  // Middleware sees `_routes` (MES runs auth there), and it must not reach a page.
+  return withoutRoutesParam(`${pathname}${search}`);
 }
 
 export function makeRedirectToFromHere(request: Request) {
@@ -32,8 +27,36 @@ export function getRedirectTo(
   return safePath(url.searchParams.get("redirectTo"), defaultRedirectTo);
 }
 
-export function isGet(request: Request) {
-  return request.method.toLowerCase() === "get";
+/** Whether the request only reads: a GET or a HEAD. */
+export function isRead(request: Request) {
+  return request.method === "GET" || request.method === "HEAD";
+}
+
+/**
+ * The page of this app a write was sent from (a form, or a fetcher in a
+ * dialog), read from its Referer; null for a read, a Referer of another site,
+ * or none.
+ */
+export function pageReferer(request: Request): URL | null {
+  if (isRead(request)) return null;
+  const referer = request.headers.get("Referer");
+  if (!referer) return null;
+  try {
+    const page = new URL(referer);
+    return page.origin === new URL(request.url).origin ? page : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A route's own path: a single-fetch `.data` request and a trailing slash name the same route. */
+const routePath = (url: URL) =>
+  url.pathname.replace(/\.data$/, "").replace(/(.)\/$/, "$1");
+
+/** A write from the page that owns the action; one to an action-only route would land on a blank page. */
+export function staysOnForm(request: Request): boolean {
+  const page = pageReferer(request);
+  return page !== null && routePath(page) === routePath(new URL(request.url));
 }
 
 export function isPost(request: Request) {

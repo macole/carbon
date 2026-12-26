@@ -3,15 +3,21 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { stockMovementCorrectionValidator } from "~/modules/inventory/inventory.models";
 
-// The modal pre-fills its corrected-quantity field from this — the page's
-// visible rows can miss off-page corrections (or descendants of a correction
-// row), so the client never derives the effective quantity itself.
+/**
+ * The modal pre-fills its corrected-quantity field from this — the page's
+ * visible rows can miss off-page corrections (or descendants of a correction
+ * row), so the client never derives the effective quantity itself.
+ */
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "inventory.movements": "View" });
+  const { api } = await authorize(
+    request,
+    Permissions.Inventory.Movements.View
+  );
 
   const { ledgerId } = params;
   if (!ledgerId) throw new Error("Could not find ledgerId");

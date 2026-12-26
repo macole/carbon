@@ -5,13 +5,14 @@
 // Project billing on a customer contract line: bill rates, Time & Materials
 // prices, funding, notices and invoice grouping. Pure, so posting, the
 // invoicing source, the funding check and their tests agree.
-// Spec: `.ai/specs/implemented/2026-10-09-project-billing.md` (Phase 4a)
 
 import type { Database } from "@carbon/database";
 import { equals, RoundingMode, round } from "@carbon/database/precision";
 import { parseDate } from "@internationalized/date";
-import { recurringHoldRebill } from "./contract-invoice-plan";
-import type { InvoiceAutomation } from "./rental-invoice-plan";
+import {
+  type InvoiceAutomation,
+  rentalHoldRebill
+} from "./rental-invoice-plan";
 
 type ProjectCostType = Database["public"]["Enums"]["projectCostType"];
 type ContractBillingMethod =
@@ -505,7 +506,7 @@ export function projectInvoiceHold(
         .filter((id): id is string => !!id)
     )
   ];
-  if (voided.length > 0) return recurringHoldRebill(voided);
+  if (voided.length > 0) return rentalHoldRebill(voided);
 
   return items.some((item) => Number(item.amount) < 0)
     ? PROJECT_HOLD_CREDIT

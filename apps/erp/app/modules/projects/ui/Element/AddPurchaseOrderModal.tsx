@@ -22,7 +22,7 @@ import {
   TabsTrigger,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { LuTriangleAlert } from "react-icons/lu";
@@ -41,13 +41,13 @@ import {
   Supplier
 } from "~/components/Form";
 import { useCurrencies } from "~/hooks/useCurrencies";
-import type { loader as createPurchaseOrderLineLoader } from "~/routes/x+/project+/$projectId.elements.$elementId.create-po-line";
-import { path } from "~/utils/path";
 import {
   createProjectPurchaseOrderLineValidator,
   NEW_PURCHASE_ORDER,
   type projectPurchaseLineTypes
-} from "../../projects.models";
+} from "~/modules/projects/projects.models";
+import type { loader as createPurchaseOrderLineLoader } from "~/routes/x+/project+/$projectId.elements.$elementId.create-po-line";
+import { path } from "~/utils/path";
 import { purchaseQuantityOfItem, suggestedUnitPrice } from "./purchase-line";
 
 type LineType = (typeof projectPurchaseLineTypes)[number];

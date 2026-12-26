@@ -26,8 +26,9 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { distinctItemText } from "@carbon/utils";
+import { distinctItemText } from "@carbon/utils/items";
 
+import { Permissions } from "@carbon/database/access";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -70,14 +71,15 @@ import type { BulkActionScope, InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
 import { useBulkFormAction } from "~/hooks/useBulkAction";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
-import { methodType } from "~/modules/shared/shared.models";
-import { usePeople, useSuppliers } from "~/stores";
-import { path } from "~/utils/path";
 import {
   itemReplenishmentSystems,
   itemTrackingTypes
-} from "../../items.models";
-import type { PartListItem } from "../../types";
+} from "~/modules/items/items.models";
+import type { PartListItem } from "~/modules/items/types";
+import { PART_LIST_EXPORT_VALUES } from "~/modules/items/ui/item-list-export";
+import { methodType } from "~/modules/shared/shared.models";
+import { usePeople, useSuppliers } from "~/stores";
+import { path } from "~/utils/path";
 
 type PartsTableProps = {
   data: PartListItem[];
@@ -160,10 +162,7 @@ const PartsTable = memo((props: PartsTableProps) => {
         meta: {
           mobile: "P1",
           icon: <LuBookMarked />,
-          // The accessor is the raw item id — export the bare part number
-          // (no revision suffix; the Revision column carries that) so the
-          // CSV round-trips through the import wizard.
-          exportValue: (row) => row.readableId ?? null
+          exportValue: PART_LIST_EXPORT_VALUES.id
         }
       },
       // Export-only columns matching the CSV import field labels exactly, so
@@ -171,17 +170,17 @@ const PartsTable = memo((props: PartsTableProps) => {
       exportOnlyColumn<PartListItem>({
         id: "revision",
         header: t`Revision`,
-        value: (row) => row.revision ?? "0"
+        value: PART_LIST_EXPORT_VALUES.revision
       }),
       exportOnlyColumn<PartListItem>({
         id: "itemName",
         header: t`Item Name`,
-        value: (row) => row.name ?? null
+        value: PART_LIST_EXPORT_VALUES.itemName
       }),
       exportOnlyColumn<PartListItem>({
         id: "unitOfMeasure",
         header: t`Unit of Measure`,
-        value: (row) => row.unitOfMeasureCode ?? null
+        value: PART_LIST_EXPORT_VALUES.unitOfMeasure
       }),
       {
         accessorKey: "description",
@@ -340,7 +339,7 @@ const PartsTable = memo((props: PartsTableProps) => {
             isArray: true
           },
           icon: <LuTag />,
-          exportValue: (row) => (row.tags?.length ? row.tags.join(", ") : null)
+          exportValue: PART_LIST_EXPORT_VALUES.tags
         }
       },
       {
@@ -678,7 +677,7 @@ const PartsTable = memo((props: PartsTableProps) => {
             </MenuSub>
           )}
           <MenuItem
-            disabled={!permissions.has({ "parts.parts": "Create" })}
+            disabled={!permissions.has(Permissions.Parts.Parts.Create)}
             onClick={() =>
               fetcher.submit(null, {
                 method: "post",
@@ -692,7 +691,7 @@ const PartsTable = memo((props: PartsTableProps) => {
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
-            disabled={!permissions.has({ "parts.parts": "Full" })}
+            disabled={!permissions.has(Permissions.Parts.Parts.Full)}
             onClick={() => {
               setSelectedItem(row);
               deleteItemModal.onOpen();
@@ -744,9 +743,9 @@ const PartsTable = memo((props: PartsTableProps) => {
           }
         ]}
         primaryAction={
-          permissions.has({ "parts.parts": "Create" }) && (
+          permissions.has(Permissions.Parts.Parts.Create) && (
             <div className="flex items-center gap-2">
-              {permissions.has({ "parts.itemGroups": "View" }) && (
+              {permissions.has(Permissions.Parts.ItemGroups.View) && (
                 <Button
                   variant="secondary"
                   leftIcon={<LuGroup />}

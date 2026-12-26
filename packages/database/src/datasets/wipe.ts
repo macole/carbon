@@ -36,6 +36,7 @@ const PRESERVED_TABLES = new Set([
   "maintenanceFailureMode",
   "nonConformanceRequiredAction",
   "nonConformanceType",
+  "pauseReason",
   "paymentTerm",
   "periodCloseTaskDefinition",
   // Company-wide project states and labels (Settings → Projects, seeded by
@@ -110,7 +111,7 @@ const MODEL_SLIDE_TABLES = [
 
 // Other tables whose CHECK needs one of several nullable FKs to stay set, so
 // the FK-nulling pass would empty all of them and trip the CHECK. A new table
-// with a CHECK like that goes here (see .claude/rules/onboarding-company-templates.md).
+// with a CHECK like that goes here (see packages/database/src/datasets/docs/onboarding-company-templates.md).
 const PARENT_CHECK_TABLES = [
   // customerContractInvoiceLine_parent_check: an invoice OR a credit memo
   "customerContractInvoiceLine",
@@ -124,8 +125,37 @@ const PARENT_CHECK_TABLES = [
   // projectCostRelief_source_check: a Cost Relief schedule row OR a project
   // close journal (journal is preserved, the schedule row is not)
   "projectCostRelief",
+  // revenueRecognitionSchedule_lease_pairing_check: leaseId and
+  // leaseScheduleLineId are set or null together, and the FK-nulling pass
+  // nulls them one foreign key at a time. A run line references its schedule
+  // row with ON DELETE RESTRICT, so it goes first.
+  "revenueRecognitionRunLine",
+  "revenueRecognitionSchedule",
   // shipmentFixedAssetLine_source_check: a sales order line OR a rental line
-  "shipmentFixedAssetLine"
+  "shipmentFixedAssetLine",
+  // Paid requests must go before their payments; their CHECK forbids clearing
+  // paymentId, and their payment FK blocks deleting the payment first.
+  "paymentRequest"
+];
+
+// Tables with a unique index that counts a NULL foreign key as a value (a
+// partial index on `fk IS NULL`, COALESCE(fk, ''), or NULLS NOT DISTINCT), so
+// the FK-nulling pass makes distinct rows equal and aborts on the index. A new
+// table with an index like that goes here, whether a dataset seeds it or only
+// the app writes it.
+const UNIQUE_INDEX_TABLES = [
+  // customerItemPriceOverride_all_item_uq: one all-customers override per item.
+  // Nulling customerId and customerTypeId makes every override an
+  // all-customers one, so an item with two overrides of any scope collides.
+  // Its breaks cascade.
+  "customerItemPriceOverride",
+  // *_person_day_key: one row per person, day and COALESCE(shiftId, ''), so
+  // nulling shiftId collides a person's two shifts on one day.
+  "peopleAssignment",
+  "peopleAbsence",
+  // jobMaterialScrap_idempotencyKey_key is NULLS NOT DISTINCT over
+  // trackedEntityId, so nulling it collides the lots of one scrap.
+  "jobMaterialScrap"
 ];
 
 type ForeignKey = {
@@ -228,6 +258,20 @@ function deletionOrder(tables: string[], hardEdges: ForeignKey[]): string[] {
   return order;
 }
 
+/**
+ * Runs `statements` in order in one round trip. A wipe sends about a thousand,
+ * and one at a time the round trips were most of its time. One query of
+ * several statements goes by the simple protocol, which takes no parameters,
+ * so callers inline the company id with `client.escapeLiteral`. A failure is
+ * still Postgres's own, naming its table and constraint.
+ */
+async function runInOneTrip(
+  client: PoolClient,
+  statements: string[]
+): Promise<void> {
+  if (statements.length > 0) await client.query(statements.join(";\n"));
+}
+
 // Breaks every optional reference into the delete set — including the traps:
 // makeMethod.changeOrderId (ON DELETE SET NULL), item.changeOrderId,
 // job.salesOrderId, kanban.jobId, itemLedger.correctionOfItemLedgerId, and the
@@ -238,21 +282,18 @@ async function nullNullableReferences(
   fks: ForeignKey[],
   deleteSet: Set<string>
 ): Promise<number> {
-  let count = 0;
-  for (const fk of fks) {
-    if (!deleteSet.has(fk.parent)) continue;
-    if (!isNullable(fk)) continue;
-    const payload = payloadColumns(fk);
-    const assignments = payload.map((c) => `${quote(c)} = NULL`).join(", ");
-    const anySet = payload.map((c) => `${quote(c)} IS NOT NULL`).join(" OR ");
-    await client.query(
-      `UPDATE ${quote(fk.child)} SET ${assignments}
-       WHERE "companyId" = $1 AND (${anySet})`,
-      [companyId]
-    );
-    count += 1;
-  }
-  return count;
+  const company = client.escapeLiteral(companyId);
+  const updates = fks
+    .filter((fk) => deleteSet.has(fk.parent) && isNullable(fk))
+    .map((fk) => {
+      const payload = payloadColumns(fk);
+      const assignments = payload.map((c) => `${quote(c)} = NULL`).join(", ");
+      const anySet = payload.map((c) => `${quote(c)} IS NOT NULL`).join(" OR ");
+      return `UPDATE ${quote(fk.child)} SET ${assignments}
+       WHERE "companyId" = ${company} AND (${anySet})`;
+    });
+  await runInOneTrip(client, updates);
+  return updates.length;
 }
 
 // Rows a trigger forbids deleting, which the wipe would otherwise hit halfway
@@ -321,7 +362,11 @@ const DOCUMENT_JOURNAL_SOURCES = [
   "Sales Shipment",
   "Inventory Adjustment",
   "Reimbursement",
-  "Service Job"
+  "Service Job",
+  // Matched by what their lines name: a lease (lessee side) or a rental
+  // agreement (lessor side)
+  "Lease",
+  "Lease Run"
 ];
 
 /**
@@ -340,6 +385,9 @@ async function reverseDocumentJournals(ctx: Ctx): Promise<void> {
     `SELECT j.id, j."journalEntryId", j.description, j."sourceType"
      FROM journal j
      WHERE j."companyId" = $1 AND j.status = 'Posted'
+       -- Reverse Run keeps the run's source: the reversal already offsets its
+       -- Reversed original, so voiding it would bring the original back
+       AND j."reversalOfId" IS NULL
        AND j."sourceType"::text = ANY($2::text[])
        AND (
          EXISTS (
@@ -353,7 +401,9 @@ async function reverseDocumentJournals(ctx: Ctx): Promise<void> {
              UNION ALL SELECT id FROM shipment WHERE "companyId" = $1
              UNION ALL SELECT id FROM "reimbursement" WHERE "companyId" = $1
              UNION ALL SELECT id FROM "serviceJob" WHERE "companyId" = $1
-             UNION ALL SELECT id FROM "itemLedger" WHERE "companyId" = $1))
+             UNION ALL SELECT id FROM "itemLedger" WHERE "companyId" = $1
+             UNION ALL SELECT id FROM lease WHERE "companyId" = $1
+             UNION ALL SELECT id FROM "rentalAgreement" WHERE "companyId" = $1))
          -- a zero-cash payment's journal has no lines to match on
          OR j.id IN (SELECT "journalId" FROM payment WHERE "companyId" = $1)
          OR j.id IN (SELECT "journalId" FROM memo WHERE "companyId" = $1)
@@ -414,11 +464,14 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
   // parent is being deleted — would violate the CHECK and abort the wipe.
   // Deleting outright is safe for a dataset apply: MRP regenerates these on
   // its next run (the planner's dismissals and assignments on planningAction
-  // go with the rest of the company's data, as the apply intends).
+  // go with the rest of the company's data, as the apply intends). The other
+  // lists go first for the same reason: a CHECK or a unique index the nulling
+  // pass would break.
   for (const t of [
     ...TRANSIENT_MRP_TABLES,
     ...MODEL_SLIDE_TABLES,
-    ...PARENT_CHECK_TABLES
+    ...PARENT_CHECK_TABLES,
+    ...UNIQUE_INDEX_TABLES
   ]) {
     if (deleteSet.has(t)) {
       await client.query(`DELETE FROM ${quote(t)} WHERE "companyId" = $1`, [
@@ -468,6 +521,17 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
     [companyId]
   );
 
+  // A project job's flags need its project: job_consumeToProject_check and
+  // job_receiveToProjectStock_check both require projectId NOT NULL while a
+  // flag is set. The FK-nulling pass nulls job.projectId, so clear the flags
+  // first — otherwise a job created from a project element aborts the wipe.
+  await client.query(
+    `UPDATE job SET "consumeToProject" = FALSE, "receiveToProjectStock" = FALSE
+     WHERE "companyId" = $1
+       AND ("consumeToProject" OR "receiveToProjectStock")`,
+    [companyId]
+  );
+
   // Delete lines with check constraints that would block nulling their item FKs.
   // salesOrderLine.itemId can't be set NULL (check requires it for Part/Material/Tool/etc).
   // Cascade via the parent headers — the headers are in deleteSet and will be deleted again
@@ -494,11 +558,13 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
   const hardEdges = fks.filter(
     (fk) => deleteSet.has(fk.child) && !isNullable(fk)
   );
-  for (const table of deletionOrder([...deleteSet], hardEdges)) {
-    await client.query(`DELETE FROM ${quote(table)} WHERE "companyId" = $1`, [
-      companyId
-    ]);
-  }
+  const company = client.escapeLiteral(companyId);
+  await runInOneTrip(
+    client,
+    deletionOrder([...deleteSet], hardEdges).map(
+      (table) => `DELETE FROM ${quote(table)} WHERE "companyId" = ${company}`
+    )
+  );
 
   // Customer/supplier interceptors mint an org group per partner (id = the
   // partner's id) and per type, and nothing deletes them with the owner, so the
@@ -536,8 +602,10 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
   await assertWipeClean(ctx, deleteSet);
 }
 
-// Fails loudly if anything survived, so a table the wipe can't reach shows up
-// as a seed error rather than as data quietly accumulating across re-runs.
+/**
+ * Fails loudly if anything survived, so a table the wipe can't reach shows up
+ * as a seed error rather than as data quietly accumulating across re-runs.
+ */
 export async function assertWipeClean(
   ctx: Ctx,
   deleteSet: Set<string>

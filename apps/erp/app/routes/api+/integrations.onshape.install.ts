@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { Onshape } from "@carbon/ee";
 import { beginOnshapeAuthorization } from "@carbon/ee/onshape.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -10,9 +11,10 @@ import { data } from "react-router";
 import { path } from "~/utils/path";
 
 async function beginAuthorization(request: Request) {
-  const { userId, companyId } = await authorize(request, {
-    "settings.integrations": "Edit"
-  });
+  const { userId, companyId } = await authorize(
+    request,
+    Permissions.Settings.Integrations.Edit
+  );
   return beginOnshapeAuthorization(request, {
     integrationId: Onshape.id,
     userId,
@@ -23,7 +25,7 @@ async function beginAuthorization(request: Request) {
 export async function loader({ request }: LoaderFunctionArgs) {
   const started = await beginAuthorization(request);
 
-  // `error` is an integration-errors code; the client sends it to the
+  // `error` is an `integrationErrors` code; the client sends it to the
   // integrations page, which renders the copy.
   if (!started.ok) {
     return data(

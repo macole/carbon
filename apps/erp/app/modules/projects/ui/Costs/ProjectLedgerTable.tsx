@@ -20,16 +20,17 @@ import {
 import { EmployeeAvatar, Hyperlink, Table } from "~/components";
 import Empty from "~/components/Empty";
 import { Enumerable } from "~/components/Enumerable";
+import Money from "~/components/Money";
 import {
-  useCurrencyFormatter,
   useDateFormatter,
-  useQuantityFormatter
+  useQuantityFormatter,
+  useBaseCurrency
 } from "~/hooks";
+import { projectCostTypes } from "~/modules/projects/projects.models";
+import type { ProjectLedgerEntry } from "~/modules/projects/types";
+import { useGovernmentContracting } from "~/modules/projects/ui/useGovernmentContracting";
 import { useItems, usePeople } from "~/stores";
 import { path } from "~/utils/path";
-import { projectCostTypes } from "../../projects.models";
-import type { ProjectLedgerEntry } from "../../types";
-import { useGovernmentContracting } from "../useGovernmentContracting";
 
 type ElementLabel = { readableId: string; name: string };
 
@@ -62,7 +63,7 @@ const ProjectLedgerTable = memo(
   ({ data, count, elements, title }: ProjectLedgerTableProps) => {
     const { t } = useLingui();
     const { formatDate } = useDateFormatter();
-    const formatMoney = useCurrencyFormatter();
+    const baseCurrency = useBaseCurrency();
     const formatQuantity = useQuantityFormatter();
     const [items] = useItems();
     const [people] = usePeople();
@@ -213,7 +214,7 @@ const ProjectLedgerTable = memo(
           header: t`Amount`,
           cell: ({ row }) => (
             <span className="tabular-nums">
-              {formatMoney.format(row.original.amount)}
+              <Money value={row.original.amount} currency={baseCurrency} />
             </span>
           ),
           meta: { icon: <LuCoins /> }
@@ -249,11 +250,11 @@ const ProjectLedgerTable = memo(
         isGovernmentContracting,
         elements,
         formatDate,
-        formatMoney,
         formatQuantity,
         itemsById,
         peopleById,
-        t
+        t,
+        baseCurrency
       ]
     );
 

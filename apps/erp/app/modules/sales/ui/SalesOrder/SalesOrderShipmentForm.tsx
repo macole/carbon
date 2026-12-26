@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -10,7 +11,7 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { forwardRef, useImperativeHandle, useRef, useState } from "react";
 import { useFetcher, useParams } from "react-router";
@@ -36,14 +37,14 @@ import {
   useRouteData,
   useUser
 } from "~/hooks";
-import { incoterms } from "~/modules/shared/shared.models";
-import type { action } from "~/routes/x+/sales-order+/$orderId.shipment";
-import { path } from "~/utils/path";
 import {
   isSalesOrderLocked,
   salesOrderShipmentValidator
-} from "../../sales.models";
-import type { SalesOrder } from "../../types";
+} from "~/modules/sales/sales.models";
+import type { SalesOrder } from "~/modules/sales/types";
+import { incoterms } from "~/modules/shared/shared.models";
+import type { action } from "~/routes/x+/sales-order+/$orderId.shipment";
+import { path } from "~/utils/path";
 
 type SalesOrderShipmentFormProps = {
   initialValues: z.infer<typeof salesOrderShipmentValidator>;
@@ -151,7 +152,8 @@ const SalesOrderShipmentForm = forwardRef<
                 )}
                 recalculateTaxesText={t`Each line takes the tax code and rate its item gets at the order's ship-to on the order date. This overwrites a tax code you cleared on a line.`}
                 canRecalculateTaxes={
-                  permissions.has({ "sales.salesOrders": "Edit" }) && !isLocked
+                  permissions.has(Permissions.Sales.SalesOrders.Edit) &&
+                  !isLocked
                 }
               />
             )}
@@ -216,7 +218,7 @@ const SalesOrderShipmentForm = forwardRef<
         </CardContent>
         <CardFooter>
           <Submit
-            isDisabled={!permissions.has({ "sales.salesOrders": "Edit" })}
+            isDisabled={!permissions.has(Permissions.Sales.SalesOrders.Edit)}
           >
             <Trans>Save</Trans>
           </Submit>

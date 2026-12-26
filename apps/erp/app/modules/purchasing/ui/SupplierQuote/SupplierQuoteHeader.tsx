@@ -2,6 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { useRevalidator } from "@carbon/query";
 import {
   Alert,
@@ -32,7 +34,7 @@ import {
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   LuCheckCheck,
   LuChevronDown,
@@ -56,16 +58,16 @@ import {
   useRouteData,
   useSupplierApprovalRequired
 } from "~/hooks";
-import { supplierQuoteToPurchaseOrderPermission } from "~/modules/shared/shared.utils";
-import { useSuppliers } from "~/stores/suppliers";
-import { path } from "~/utils/path";
-import { isSupplierQuoteLocked } from "../../purchasing.models";
+import { isSupplierQuoteLocked } from "~/modules/purchasing/purchasing.models";
 import type {
   SupplierInteraction,
   SupplierQuote,
   SupplierQuoteLine,
   SupplierQuoteLinePrice
-} from "../../types";
+} from "~/modules/purchasing/types";
+import { supplierQuoteToPurchaseOrderPermission } from "~/modules/shared/shared.utils";
+import { useSuppliers } from "~/stores/suppliers";
+import { path } from "~/utils/path";
 import SupplierQuoteCompareDrawer from "./SupplierQuoteCompareDrawer";
 import SupplierQuoteSendModal from "./SupplierQuoteSendModal";
 import SupplierQuoteStatus from "./SupplierQuoteStatus";
@@ -128,7 +130,7 @@ const SupplierQuoteHeader = () => {
 
   const canSend =
     isEditableStatus &&
-    permissions.has({ "purchasing.supplierQuotes": "Edit" }) &&
+    permissions.has(Permissions.Purchasing.SupplierQuotes.Edit) &&
     hasLines;
 
   const canFinalize = ["Draft", "Declined"].includes(quoteStatus);
@@ -139,7 +141,7 @@ const SupplierQuoteHeader = () => {
         disabled={
           routeData?.quote?.status === "Draft" ||
           statusFetcher.state !== "idle" ||
-          !permissions.has({ "purchasing.supplierQuotes": "Edit" })
+          !permissions.has(Permissions.Purchasing.SupplierQuotes.Edit)
         }
         onClick={() => {
           statusFetcher.submit(
@@ -159,7 +161,7 @@ const SupplierQuoteHeader = () => {
         shortcut={MENU_ITEM_SHORTCUTS.delete}
         disabled={
           isLocked ||
-          !permissions.has({ "purchasing.supplierQuotes": "Full" }) ||
+          !permissions.has(Permissions.Purchasing.SupplierQuotes.Full) ||
           !permissions.is("employee")
         }
         destructive
@@ -231,7 +233,9 @@ const SupplierQuoteHeader = () => {
                   isDisabled={
                     quoteStatus == "Active" ||
                     sendFetcher.state !== "idle" ||
-                    !permissions.has({ "purchasing.supplierQuotes": "Edit" }) ||
+                    !permissions.has(
+                      Permissions.Purchasing.SupplierQuotes.Edit
+                    ) ||
                     !hasLines
                   }
                   variant="primary"
@@ -252,7 +256,9 @@ const SupplierQuoteHeader = () => {
                   isLoading={finalizeFetcher.state !== "idle"}
                   isDisabled={
                     finalizeFetcher.state !== "idle" ||
-                    !permissions.has({ "purchasing.supplierQuotes": "Edit" }) ||
+                    !permissions.has(
+                      Permissions.Purchasing.SupplierQuotes.Edit
+                    ) ||
                     !hasLines
                   }
                   variant="secondary"
@@ -320,7 +326,9 @@ const SupplierQuoteHeader = () => {
                   <Button
                     isDisabled={
                       statusFetcher.state !== "idle" ||
-                      !permissions.has({ "purchasing.supplierQuotes": "Edit" })
+                      !permissions.has(
+                        Permissions.Purchasing.SupplierQuotes.Edit
+                      )
                     }
                     isLoading={
                       statusFetcher.state !== "idle" &&
@@ -396,7 +404,7 @@ const SupplierQuoteHeader = () => {
 function SupplierQuoteFinalizeModal({
   quote,
   lines,
-  prices,
+  prices: loadedPrices,
   open,
   onClose,
   fetcher
@@ -409,15 +417,39 @@ function SupplierQuoteFinalizeModal({
   fetcher: FetcherWithComponents<{}>;
 }) {
   const { id } = useParams();
+  const { carbon } = useCarbon();
+  // The price grid saves each cell on its own and does not load the page
+  // again, so the page's prices can lack one typed a moment ago. Read them
+  // when the dialog opens; until they arrive nothing can be finalized.
+  // If the read fails, the page's prices are checked.
+  const [read, setRead] = useState<SupplierQuoteLinePrice[] | "failed" | null>(
+    null
+  );
+  const prices = read === "failed" ? loadedPrices : read;
+  useEffect(() => {
+    if (!open || !carbon || !id) return;
+    let isCurrent = true;
+    setRead(null);
+    carbon
+      .from("supplierQuoteLinePrice")
+      .select("*")
+      .eq("supplierQuoteId", id)
+      .then(({ data, error }) => {
+        if (isCurrent) setRead(error ? "failed" : data);
+      });
+    return () => {
+      isCurrent = false;
+    };
+  }, [open, carbon, id]);
   if (!id) throw new Error("id not found");
 
   // Validation logic: A line is valid if at least ONE quantity has both price and lead time
   // (not all quantities need them)
-  const warningLineReadableIds = lines
+  const warningLineReadableIds = (prices === null ? [] : lines)
     .filter((line) => {
       if (!line.id) return true; // Missing line ID is an error
 
-      const linePrices = prices.filter(
+      const linePrices = (prices ?? []).filter(
         (price) => price.supplierQuoteLineId === line.id
       );
 
@@ -489,7 +521,9 @@ function SupplierQuoteFinalizeModal({
           >
             <Button
               type="submit"
-              isDisabled={hasErrors || fetcher.state !== "idle"}
+              isDisabled={
+                prices === null || hasErrors || fetcher.state !== "idle"
+              }
               isLoading={fetcher.state !== "idle"}
             >
               <Trans>Finalize</Trans>

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -15,6 +16,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useFetcher } from "react-router";
 import type { z } from "zod";
@@ -27,8 +29,8 @@ import {
   TaxCode
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
+import { customerLocationValidator } from "~/modules/sales/sales.models";
 import { path } from "~/utils/path";
-import { customerLocationValidator } from "../../sales.models";
 
 type CustomerLocationFormProps = {
   customerId: string;
@@ -51,8 +53,8 @@ const CustomerLocationForm = ({
   const permissions = usePermissions();
   const isEditing = !!initialValues?.id;
   const isDisabled = isEditing
-    ? !permissions.has({ "sales.customers": "Edit" })
-    : !permissions.has({ "sales.customers": "Create" });
+    ? !permissions.has(Permissions.Sales.Customers.Edit)
+    : !permissions.has(Permissions.Sales.Customers.Create);
 
   return (
     <ModalDrawerProvider type={type}>
@@ -64,6 +66,7 @@ const CustomerLocationForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "customer.location")}
             validator={customerLocationValidator}
             method="post"
             action={

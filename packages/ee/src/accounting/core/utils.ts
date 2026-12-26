@@ -58,24 +58,14 @@ export class HTTPClient {
     path: string,
     opts: RequestInit = {}
   ): Promise<HttpResponse<T>> {
-    let response!: Response;
+    const response = await this.fetch(method, path, opts);
 
-    try {
-      response = await this.fetch(method, path, opts);
-
-      if (response.status === 429) {
-        const rateLimitInfo = parseRateLimitInfo(response);
-        throw new RatelimitError("Rate limit exceeded", rateLimitInfo);
-      }
-
-      return this.parseResponse<T>(response);
-    } catch (error) {
-      if (error instanceof RatelimitError) {
-        throw error;
-      }
-
-      return this.parseResponse<T>(response);
+    if (response.status === 429) {
+      const rateLimitInfo = parseRateLimitInfo(response);
+      throw new RatelimitError("Rate limit exceeded", rateLimitInfo);
     }
+
+    return this.parseResponse<T>(response);
   }
 
   private fetch(
@@ -152,9 +142,6 @@ export class HTTPClient {
   }
 }
 
-// /********************************************************\
-// *                     Custom Errors Start                *
-// \********************************************************/
 export class NotImplementedError extends Error {
   constructor(name: string) {
     super(`Method ${name} is not implemented.`);
@@ -296,9 +283,6 @@ export class AccountingApiError extends Error {
     return this.details.providerMessage || this.details.statusText;
   }
 }
-// /********************************************************\
-// *                     Custom Errors End                  *
-// \********************************************************/
 
 // /********************************************************\
 // *              Xero Error Parsing Start                  *
@@ -326,7 +310,7 @@ export class AccountingApiError extends Error {
  * { "error": "invalid_grant", "error_description": "Token expired" }
  *
  * 4. RFC 7807 problem+json:
- * { "type": "...", "title": "...", "detail": "..." }
+ * { "type": "...", "title": "...", "detail": "..." } (Xero: "Title", "Detail")
  */
 export function extractXeroErrorDetails(
   statusCode: number,
@@ -372,9 +356,9 @@ export function extractXeroErrorDetails(
     details.providerMessage = obj.Message;
   } else if (typeof obj.message === "string") {
     details.providerMessage = obj.message;
-  } else if (typeof obj.detail === "string") {
-    // RFC 7807 format
-    details.providerMessage = obj.detail;
+  } else if (typeof obj.detail === "string" || typeof obj.Detail === "string") {
+    // RFC 7807 format; Xero's own problem responses capitalise it.
+    details.providerMessage = (obj.detail ?? obj.Detail) as string;
   } else if (typeof obj.error_description === "string") {
     // OAuth format
     details.providerMessage = obj.error_description;

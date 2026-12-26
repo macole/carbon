@@ -3,8 +3,10 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { Database } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
+import { salesOrderStatus } from "@carbon/database/lifecycle";
 import { useRuleViolations } from "@carbon/ee/rules";
-import { SelectControlled, ValidatedForm } from "@carbon/form";
+import { ValidatedForm } from "@carbon/form";
 import {
   Button,
   DropdownMenu,
@@ -24,8 +26,9 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import type { SalesOrderForProductionCheck } from "@carbon/utils";
-import { hasLinesRequiringJobs } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import type { SalesOrderForProductionCheck } from "@carbon/utils/status";
+import { hasLinesRequiringJobs } from "@carbon/utils/status";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Suspense, useMemo, useState } from "react";
 import {
@@ -50,7 +53,7 @@ import {
   EditDocumentMenuItem,
   useDocumentEditModal
 } from "~/components/DocumentEditModal";
-import { CustomerContact, EmailRecipients } from "~/components/Form";
+import { CustomerContact, Recipients } from "~/components/Form";
 import { usePanels } from "~/components/Layout";
 import { RecordAction, RecordHeader } from "~/components/Layout/RecordHeader";
 import Confirm from "~/components/Modals/Confirm/Confirm";
@@ -62,13 +65,20 @@ import { ShipmentStatus } from "~/modules/inventory/ui/Shipments";
 import type { SalesInvoice } from "~/modules/invoicing/types";
 import SalesInvoiceStatus from "~/modules/invoicing/ui/SalesInvoice/SalesInvoiceStatus";
 import type { Job } from "~/modules/production/types";
+import {
+  isSalesOrderLocked,
+  salesConfirmValidator
+} from "~/modules/sales/sales.models";
+import { createContractFromSalesOrderPermission } from "~/modules/sales/sales.utils";
+import type {
+  Opportunity,
+  SalesOrder,
+  SalesOrderLine
+} from "~/modules/sales/types";
 import { SalesReturnOrderStatus } from "~/modules/sales/ui/SalesReturnOrders";
 import type { action as statusAction } from "~/routes/x+/sales-order+/$orderId.status";
 import { useCustomers } from "~/stores/customers";
 import { path } from "~/utils/path";
-import { isSalesOrderLocked, salesConfirmValidator } from "../../sales.models";
-import { createContractFromSalesOrderPermission } from "../../sales.utils";
-import type { Opportunity, SalesOrder, SalesOrderLine } from "../../types";
 import { CancelSalesOrderModal } from "./CancelSalesOrderModal";
 import SalesOrderToContractModal from "./SalesOrderToContractModal";
 import SalesStatus from "./SalesStatus";
@@ -94,7 +104,7 @@ const SalesOrderConfirmModal = ({
       }
     }}
   >
-    <ModalContent>
+    <ModalContent data-testid={getTestId("dialog", "salesOrder.confirm")}>
       <SalesOrderConfirmBody onClose={onClose} {...props} />
     </ModalContent>
   </Modal>
@@ -154,43 +164,30 @@ const SalesOrderConfirmBody = ({
               </Trans>
             </p>
             {canEmail && (
-              <SelectControlled
-                label={t`Send Via`}
-                name="notification"
-                options={[
-                  {
-                    label: t`None`,
-                    value: "None"
-                  },
-                  {
-                    label: t`Email`,
-                    value: "Email"
-                  }
-                ]}
+              <Recipients.Send
+                aria-label={t`Send the sales order`}
                 value={notificationType}
-                onChange={(t) => {
-                  if (t) setNotificationType(t.value as "Email" | "None");
-                }}
+                onChange={setNotificationType}
+                options={[
+                  { value: "Email", label: t`Email` },
+                  { value: "None", label: t`Don't send` }
+                ]}
+                hasDefaultCc={defaultCc.length > 0}
+                search={{ customerId: salesOrder?.customerId ?? undefined }}
+                to={
+                  <CustomerContact
+                    name="customerContact"
+                    label=""
+                    aria-label={t`To`}
+                    customer={salesOrder?.customerId ?? undefined}
+                    warnIfNoEmail={notificationType === "Email"}
+                    onMissingEmailChange={setContactMissingEmail}
+                    emailNotice={(name) =>
+                      t`This will email the sales order to ${name}.`
+                    }
+                  />
+                }
               />
-            )}
-            {notificationType === "Email" && (
-              <>
-                <CustomerContact
-                  name="customerContact"
-                  customer={salesOrder?.customerId ?? undefined}
-                  warnIfNoEmail
-                  onMissingEmailChange={setContactMissingEmail}
-                  emailNotice={(name) =>
-                    t`This will email the sales order to ${name}.`
-                  }
-                />
-                <EmailRecipients
-                  name="cc"
-                  label={t`CC`}
-                  type="employee"
-                  customerId={salesOrder?.customerId ?? undefined}
-                />
-              </>
             )}
           </VStack>
         </ModalBody>
@@ -199,6 +196,7 @@ const SalesOrderConfirmBody = ({
             <Trans>Cancel</Trans>
           </Button>
           <Button
+            data-testid={getTestId("action", "submit")}
             type="submit"
             isLoading={fetcher.state !== "idle"}
             isDisabled={notificationType === "Email" && contactMissingEmail}
@@ -207,7 +205,7 @@ const SalesOrderConfirmBody = ({
           </Button>
         </ModalFooter>
       </ValidatedForm>
-      <ruleViolations.ViolationModal />
+      {ruleViolations.violationModal}
     </>
   );
 };
@@ -259,7 +257,7 @@ const SalesOrderHeader = () => {
   const cancelDisclosure = useDisclosure();
   const [customers] = useCustomers();
 
-  // A contract takes Service lines no invoice has touched (decision 7).
+  // A contract takes Service lines no invoice has touched.
   const contractEligibleLines = useMemo(
     () =>
       (routeData?.lines ?? []).filter(
@@ -313,6 +311,10 @@ const SalesOrderHeader = () => {
   // Phones lead the action bar with the control the desktop highlights for
   // this status, with Invoice beside Ship when both are due.
   const orderStatus = routeData?.salesOrder?.status ?? "";
+  const nextStatuses: readonly NonNullable<SalesOrder["status"]>[] = routeData
+    ?.salesOrder?.status
+    ? salesOrderStatus.next(routeData.salesOrder.status)
+    : [];
   const isDraft = orderStatus === "Draft";
   const isShipStep = ["To Ship", "To Ship and Invoice"].includes(orderStatus);
   const isInvoiceStep = ["To Invoice", "To Ship and Invoice"].includes(
@@ -335,7 +337,7 @@ const SalesOrderHeader = () => {
           !["To Ship and Invoice", "To Ship"].includes(
             routeData?.salesOrder?.status ?? ""
           ) ||
-          !permissions.has({ "production.jobs": "Create" }) ||
+          !permissions.has(Permissions.Production.Jobs.Create) ||
           !permissions.is("employee") ||
           !linesRequireJobs
         }
@@ -370,9 +372,9 @@ const SalesOrderHeader = () => {
       <DropdownMenuSeparator />
       <DropdownMenuItem
         disabled={
-          ["Draft"].includes(routeData?.salesOrder?.status ?? "") ||
+          !nextStatuses.includes("Draft") ||
           statusFetcher.state !== "idle" ||
-          !permissions.has({ "sales.salesOrders": "Edit" })
+          !permissions.has(Permissions.Sales.SalesOrders.Edit)
         }
         onClick={() => {
           statusFetcher.submit(
@@ -392,7 +394,7 @@ const SalesOrderHeader = () => {
         destructive
         disabled={
           isLocked ||
-          !permissions.has({ "sales.salesOrders": "Full" }) ||
+          !permissions.has(Permissions.Sales.SalesOrders.Full) ||
           !permissions.is("employee")
         }
         onClick={deleteSalesOrderModal.onOpen}
@@ -471,6 +473,7 @@ const SalesOrderHeader = () => {
 
             <RecordAction slot={confirmSlot}>
               <Button
+                data-testid={getTestId("action", "salesOrder.confirm")}
                 leftIcon={<LuCheckCheck />}
                 variant={isDraft ? "primary" : "secondary"}
                 onClick={confirmDisclosure.onOpen}
@@ -479,7 +482,7 @@ const SalesOrderHeader = () => {
                     routeData?.salesOrder?.status ?? ""
                   ) ||
                   routeData?.lines.length === 0 ||
-                  !permissions.has({ "sales.salesOrders": "Edit" })
+                  !permissions.has(Permissions.Sales.SalesOrders.Edit)
                 }
               >
                 <Trans>Confirm</Trans>
@@ -492,11 +495,9 @@ const SalesOrderHeader = () => {
                 leftIcon={<LuCircleStop />}
                 onClick={cancelDisclosure.onOpen}
                 isDisabled={
-                  ["Cancelled", "Closed", "Completed", "Invoiced"].includes(
-                    routeData?.salesOrder?.status ?? ""
-                  ) ||
+                  !nextStatuses.includes("Cancelled") ||
                   statusFetcher.state !== "idle" ||
-                  !permissions.has({ "sales.salesOrders": "Edit" })
+                  !permissions.has(Permissions.Sales.SalesOrders.Edit)
                 }
                 isLoading={
                   statusFetcher.state !== "idle" &&
@@ -590,6 +591,7 @@ const SalesOrderHeader = () => {
                       ) : (
                         <RecordAction slot={shipSlot}>
                           <Button
+                            data-testid={getTestId("action", "salesOrder.ship")}
                             leftIcon={<LuTruck />}
                             isDisabled={!isShipStep}
                             variant={isShipStep ? "primary" : "secondary"}

@@ -5,9 +5,11 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
-import { datetime, redirect } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { purchaseReturnOrderCreditValidator } from "~/modules/purchasing/purchasing.models";
 import { createPurchaseReturnOrderCredit } from "~/modules/purchasing/purchasing.service";
@@ -18,7 +20,7 @@ import { path } from "~/utils/path";
 const logger = getLogger("erp", "purchase-return-order");
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "purchasing.returns": "View" });
+  const { api } = await authorize(request, Permissions.Purchasing.Returns.View);
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
@@ -41,7 +43,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
   const { client, companyId, companyGroupId, userId } = await authorize(
     request,
-    { "invoicing.supplierCredits": "Create", "purchasing.returns": "View" }
+    Permissions.all(
+      Permissions.Invoicing.SupplierCredits.Create,
+      Permissions.Purchasing.Returns.View
+    )
   );
 
   const { id } = params;

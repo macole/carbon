@@ -25,19 +25,22 @@ import {
   LuTriangleAlert,
   LuX
 } from "react-icons/lu";
-import { useWorkflowEventLabel } from "../catalog";
-import type { AnyNodeForm } from "../config/forms/index";
-import { NODE_FORMS } from "../config/forms/index";
-import { InlineNodeName } from "../config/InlineNodeName";
+import { useWorkflowEventLabel } from "~/modules/workflows/ui/Builder/catalog";
+import type { AnyNodeForm } from "~/modules/workflows/ui/Builder/config/forms/index";
+import { NODE_FORMS } from "~/modules/workflows/ui/Builder/config/forms/index";
+import { InlineNodeName } from "~/modules/workflows/ui/Builder/config/InlineNodeName";
 import {
   useBuilderStore,
   useBuilderStoreApi,
   useBuilderStoreShallow
-} from "../context";
-import { useDataOperationLabel } from "../dataOperationLabels";
-import { asWorkflowNode, canConnect } from "../graph";
-import { NodeCard } from "../NodeCard";
-import { portsFor } from "../ports";
+} from "~/modules/workflows/ui/Builder/context";
+import { useDataOperationLabel } from "~/modules/workflows/ui/Builder/dataOperationLabels";
+import {
+  asWorkflowNode,
+  canConnect
+} from "~/modules/workflows/ui/Builder/graph";
+import { NodeCard } from "~/modules/workflows/ui/Builder/NodeCard";
+import { portsFor } from "~/modules/workflows/ui/Builder/ports";
 import {
   selectHasEdgeFrom,
   selectIsConnected,
@@ -45,7 +48,7 @@ import {
   selectNodeBatchPlan,
   selectNodeIssues,
   selectTriggerCount
-} from "../selectors";
+} from "~/modules/workflows/ui/Builder/selectors";
 import { BatchBadge } from "./BatchBadge";
 import { NODE_CARD_WIDTH } from "./kinds";
 import { NODE_KIND_META } from "./meta";
@@ -60,7 +63,7 @@ function WorkflowNodeCardImpl({ id, type, data, selected }: NodeProps) {
   const meta = NODE_KIND_META[node.type];
   // Once an app is chosen, the node wears that app's own logo instead of the
   // generic plug. An integration's card id IS the piece name (by design — see
-  // workflow-integrations.md), so the settings grid's logo is reused verbatim.
+  // packages/jobs/src/workflows/docs/workflow-integrations.md), so the settings grid's logo is reused verbatim.
   const PieceLogo =
     node.type === "integration" && node.data.piece
       ? getIntegrationConfigById(node.data.piece as IntegrationID)?.logo

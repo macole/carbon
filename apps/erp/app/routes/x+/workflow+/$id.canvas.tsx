@@ -5,6 +5,7 @@
 import { assertIsPost } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import type { Json } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
 import { requireFeature } from "@carbon/ee/plan.server";
 import { validationError, validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
@@ -13,16 +14,18 @@ import { workflowCanvasStateValidator } from "~/modules/workflows/workflows.mode
 import { updateWorkflowCanvasState } from "~/modules/workflows/workflows.service";
 import { path } from "~/utils/path";
 
-// Canvas state is per workflow, not per version, so the live-version lock does
-// not apply here — you may pan and zoom a published version.
+/**
+ * Canvas state is per workflow, not per version, so the live-version lock does
+ * not apply here — you may pan and zoom a published version.
+ */
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await authorize(request, {
-    "workflows.workflows": "Edit"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Workflows.Workflows.Edit
+  );
   await requireFeature({
     request,
-    client,
     companyId,
     feature: "WORKFLOWS",
     redirectTo: path.to.workflows

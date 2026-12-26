@@ -17,13 +17,12 @@ import {
   composeBehindTarget
 } from "./conflict-messages.ts";
 import { buildScheduledOperations } from "./date-calculator.ts";
-import { businessDay, msToInstantIso, toInstantIso } from "./date-utils.ts";
+import { businessDay, msToInstantIso } from "./date-utils.ts";
 import {
   buildOperationDependencies,
   DependencyGraphImpl,
   dependenciesToRecords
 } from "./dependency-manager.ts";
-import { calculateDurationHours } from "./duration-calculator.ts";
 import {
   type AvailabilityWindows,
   buildFiniteContext,
@@ -61,7 +60,8 @@ import {
   applyWorkCenterSelections,
   type FiniteSchedulingContext,
   projectedFinishMs,
-  WorkCenterSelector
+  WorkCenterSelector,
+  workCenterPools
 } from "./work-center-selector.ts";
 
 export { SCHEDULING_HORIZON_DAYS } from "./finite-context.ts";
@@ -126,8 +126,7 @@ export class SchedulingEngine {
   /**
    * Backward need-by targets per operation id ("YYYY-MM-DD" | null), computed
    * by computeNeedBys() BEFORE placement and read by NOTHING in the placement
-   * path — the location write diff-writes them to jobOperation.dueDate
-   * (spec 2026-08-15 dual dates).
+   * path — the location write diff-writes them to jobOperation.dueDate.
    */
   private needByByOperation: Map<string, string | null> = new Map();
   /**
@@ -206,10 +205,11 @@ export class SchedulingEngine {
     // Initialize work center selector with location
     if (job.locationId) {
       this.workCenterSelector = new WorkCenterSelector(
-        this.provider,
-        job.locationId
+        workCenterPools(
+          await this.provider.getProcessesWithWorkCenters(),
+          await this.provider.getActiveWorkCenters(job.locationId)
+        )
       );
-      await this.workCenterSelector.initialize();
     }
 
     // Load operations
@@ -452,8 +452,8 @@ export class SchedulingEngine {
   /**
    * Build the working operation map (durations, pins). Placement dates start
    * null and are filled by forward-ASAP placement in selectWorkCenters();
-   * a pinned op keeps only its stored dueDate — the need-by target it owns
-   * (spec 2026-08-15 dual dates). The backward need-by pass (computeNeedBys)
+   * a pinned op keeps only its stored dueDate — the need-by target it owns.
+   * The backward need-by pass (computeNeedBys)
    * runs separately and never feeds placement. Conflicts are counted after
    * placement, not here.
    */
@@ -482,9 +482,9 @@ export class SchedulingEngine {
   }
 
   /**
-   * Backward need-by pass (spec 2026-08-15 dual dates): demand-anchored
-   * targets walked back from the job's due date on the same calendar physics
-   * as placement (shared windows fetch). The result is persisted to
+   * Backward need-by pass: demand-anchored
+   * targets walked back from the job's due date on the work centers' calendars
+   * (shared windows fetch), downtime ignored. The result is persisted to
    * jobOperation.dueDate by the location write and read by NOTHING in the
    * placement path — targets are outputs, never constraints.
    */
@@ -496,11 +496,8 @@ export class SchedulingEngine {
       return;
     }
 
-    const { workCenterAvailability, locationDefaultWindows } =
-      await this.loadAvailabilityWindows();
     const { calendarHoursPerDay, workingDayTest } = calendarAdapters(
-      workCenterAvailability,
-      locationDefaultWindows,
+      await this.loadAvailabilityWindows(),
       this.job?.timezone ?? "UTC"
     );
 
@@ -645,83 +642,30 @@ export class SchedulingEngine {
     const allWcOps =
       await this.provider.getCrossJobOperationsAtWorkCenters(workCenterIds);
 
-    // Build a set of operation IDs from the database query
-    const dbOpIds = new Set(allWcOps.map((op) => op.id).filter(Boolean));
-
-    // Dispatch-rule inputs: FIFO keys on createdAt, SPT/WSPT/CR/MinSlack on
-    // durationHours — without them every rule silently degrades to the
-    // legacy tie-break chain
-    const toIsoOrNull = (value: Date | string | null | undefined) =>
-      value ? toInstantIso(value) : null;
-
-    // Start with operations from DB (other jobs at same work centers)
-    const mergedOps: OperationWithJobInfo[] = allWcOps
-      .filter((wcOp) => wcOp.id)
-      .map((wcOp) => {
-        const scheduled = this.scheduledOperations.get(wcOp.id!);
-        if (scheduled) {
-          // This is an operation from current job that was already in DB
-          // (reschedule case) - use the newly calculated dates
-          return {
-            id: scheduled.id,
-            dueDate: scheduled.dueDate ?? null,
-            startDate: scheduled.startDate ?? null,
-            priority: scheduled.priority,
-            deadlineType: wcOp.deadlineType ?? "No Deadline",
-            jobPriority: wcOp.jobPriority ?? 99,
-            workCenterId: scheduled.workCenterId ?? null,
-            durationHours: scheduled.durationHours ?? null,
-            createdAt: toIsoOrNull(wcOp.createdAt),
-            projectedCompletionAt: scheduled.projectedCompletionAt ?? null,
-            operationType: scheduled.operationType ?? null
-          };
-        }
-        // Operation from another job - use DB data
-        return {
-          id: wcOp.id!,
-          dueDate: wcOp.dueDate ?? null,
-          startDate: wcOp.startDate ?? null,
-          priority: wcOp.priority ?? 1,
-          deadlineType: wcOp.deadlineType ?? "No Deadline",
-          jobPriority: wcOp.jobPriority ?? 99,
-          workCenterId: wcOp.workCenterId ?? null,
-          durationHours: calculateDurationHours({
-            jobId: "",
-            processId: null,
-            setupTime: wcOp.setupTime ?? undefined,
-            setupUnit: wcOp.setupUnit ?? undefined,
-            laborTime: wcOp.laborTime ?? undefined,
-            laborUnit: wcOp.laborUnit ?? undefined,
-            machineTime: wcOp.machineTime ?? undefined,
-            machineUnit: wcOp.machineUnit ?? undefined,
-            operationQuantity: wcOp.operationQuantity
-          }),
-          createdAt: toIsoOrNull(wcOp.createdAt),
-          projectedCompletionAt: toIsoOrNull(wcOp.projectedCompletionAt),
-          operationType: wcOp.operationType ?? null
-        };
-      });
-
-    // Add current job's scheduled operations that aren't in DB yet
-    // (their workCenterId was just assigned in memory)
-    for (const op of this.scheduledOperations.values()) {
-      if (!dbOpIds.has(op.id) && op.workCenterId) {
-        mergedOps.push({
-          id: op.id,
-          dueDate: op.dueDate ?? null,
-          startDate: op.startDate ?? null,
-          priority: op.priority,
-          deadlineType:
-            op.deadlineType ?? this.job?.deadlineType ?? "No Deadline",
-          jobPriority: this.job?.priority ?? 99,
-          workCenterId: op.workCenterId,
-          durationHours: op.durationHours ?? null,
-          createdAt: toIsoOrNull(op.createdAt),
-          projectedCompletionAt: op.projectedCompletionAt ?? null,
-          operationType: op.operationType ?? null
-        });
-      }
-    }
+    const ownOperation = (op: ScheduledOperation) =>
+      toOperationWithJobInfo(
+        op,
+        this.job?.priority ?? 99,
+        this.job?.deadlineType ?? null
+      );
+    // This job's stored operations take the dates this run just gave them.
+    const stored = allWcOps.flatMap((wcOp): OperationWithJobInfo[] => {
+      if (!wcOp.id) return [];
+      const scheduled = this.scheduledOperations.get(wcOp.id);
+      return [
+        scheduled
+          ? ownOperation(scheduled)
+          : { ...wcOp, id: wcOp.id, jobPriority: wcOp.jobPriority ?? 99 }
+      ];
+    });
+    // Its other operations are not stored at these work centers yet.
+    const storedIds = new Set(stored.map((op) => op.id));
+    const mergedOps = [
+      ...stored,
+      ...[...this.scheduledOperations.values()]
+        .filter((op) => op.workCenterId && !storedIds.has(op.id))
+        .map(ownOperation)
+    ];
 
     // Calculate priorities
     const priorities = calculatePrioritiesByWorkCenter(mergedOps);
@@ -870,7 +814,7 @@ export class SchedulingEngine {
   }
 
   /**
-   * Job-level behind-target attribution (spec 2026-08-15 dual dates). Only
+   * Job-level behind-target attribution. Only
    * when the JOB's verdict is late — the same judgment buildWrites uses
    * for newly-late: projected finish past the due date on the FACTORY
    * calendar — walk the operations in topological order and name the first

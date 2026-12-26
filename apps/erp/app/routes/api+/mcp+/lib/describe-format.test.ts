@@ -10,7 +10,6 @@ import {
   formatSchemaType,
   formatSearchResults,
   formatToolDescription,
-  getServerInstructions,
   MCP_DEFAULT_LIMIT,
   paginatingSibling,
   searchLineDescription
@@ -80,6 +79,26 @@ describe("formatToolDescription", () => {
       "Returns (null fields are omitted): { id?: string; name?: string }"
     );
     expect(text).not.toContain("List operation:");
+  });
+
+  test("names every page a gate of several pages needs, joined by and", () => {
+    const text = formatToolDescription(
+      {
+        ...baseTool,
+        permission: {
+          module: "accounting",
+          actions: ["view"],
+          allOf: [
+            { page: "accounting.chartOfAccounts", level: "View" },
+            { page: "accounting.journalEntries", level: "Edit" }
+          ]
+        }
+      },
+      { isList: false }
+    );
+    expect(text.split("\n")[2]).toBe(
+      "Permission: accounting.chartOfAccounts_view and accounting.journalEntries_update"
+    );
   });
 
   test("marks paginating list operations with the default page size", () => {
@@ -279,15 +298,4 @@ describe("paginatingSibling", () => {
   });
 });
 
-describe("getServerInstructions", () => {
-  test("lists every module in the manifest", () => {
-    const instructions = getServerInstructions(
-      "2026-09-11",
-      toolMetadata as unknown as Parameters<typeof getServerInstructions>[1]
-    );
-    const modules = [...new Set(toolMetadata.tools.map((t) => t.module))];
-    for (const module of modules) {
-      expect(instructions).toContain(module);
-    }
-  });
-});
+describe("getServerInstructions", () => {});

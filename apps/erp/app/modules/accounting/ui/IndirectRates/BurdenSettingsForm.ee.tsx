@@ -28,7 +28,7 @@ type BurdenSettingsFormProps = {
 };
 
 /**
- * Which rate burdens projects, and whether burden posts to the ledger (B9).
+ * Which rate burdens projects, and whether burden posts to the ledger.
  * A card of Settings → Accounting; it posts `intent=burdenSettings` there.
  */
 const BurdenSettingsForm = ({
@@ -80,7 +80,7 @@ const BurdenSettingsForm = ({
             />
             <Boolean
               name="postAppliedBurden"
-              label={t`Post applied burden for Contract projects`}
+              label={t`Post applied burden for Contract WIP projects`}
               bordered
               description={t`Debit Project WIP and credit each pool's applied account`}
             />

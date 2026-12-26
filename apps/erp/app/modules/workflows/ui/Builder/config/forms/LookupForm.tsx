@@ -5,7 +5,7 @@
 import type { Clause, LookupMatch } from "@carbon/ee/workflows";
 import { REGISTRY_ENTRIES } from "@carbon/ee/workflows";
 import { Combobox, cn } from "@carbon/react";
-import type { Operator } from "@carbon/utils";
+import type { Operator } from "@carbon/utils/rules";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useMemo } from "react";
 import { LuPlus } from "react-icons/lu";
@@ -13,10 +13,13 @@ import {
   describeValueType,
   entityLabelKey,
   useWorkflowLabel
-} from "../../catalog";
-import { useBuilderStore } from "../../context";
-import ClauseRow from "../ClauseRow";
-import { FormStack, Section } from "../layout";
+} from "~/modules/workflows/ui/Builder/catalog";
+import ClauseRow from "~/modules/workflows/ui/Builder/config/ClauseRow";
+import {
+  FormStack,
+  Section
+} from "~/modules/workflows/ui/Builder/config/layout";
+import { useBuilderStore } from "~/modules/workflows/ui/Builder/context";
 import type { NodeFormProps } from "./index";
 
 /** `value` is already optional on the shared match. Derived, never re-declared. */

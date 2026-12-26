@@ -2,7 +2,8 @@
   "name": "mes",
   "type": "module",
   "dependencies": {
-    "@carbon/serve": "workspace:*"
+    "@carbon/serve": "workspace:*",
+    "@carbon/testing": "workspace:*"
   },
   "devDependencies": {
     "@carbon/account": "workspace:*",
@@ -14,6 +15,7 @@
     "@carbon/documents": "workspace:*",
     "@carbon/ee": "workspace:*",
     "@carbon/env": "workspace:*",
+    "@carbon/errors": "workspace:*",
     "@carbon/files": "workspace:*",
     "@carbon/form": "workspace:*",
     "@carbon/jobs": "workspace:*",
@@ -52,6 +54,7 @@
     "@tailwindcss/vite": "catalog:",
     "@tanstack/react-query": "catalog:",
     "@tanstack/react-query-devtools": "catalog:",
+    "@tanstack/react-virtual": "3.13.23",
     "@tiptap/core": "catalog:",
     "@tiptap/extension-color": "catalog:",
     "@tiptap/extension-list-item": "catalog:",
@@ -74,17 +77,13 @@
     "@xyflow/react": "12.10.2",
     "class-variance-authority": "catalog:",
     "cookie": "catalog:",
-    "cross-env": "catalog:",
-    "dompurify": "catalog:",
     "isbot": "catalog:",
     "konva": "^9.3.22",
     "kysely": "catalog:",
     "localforage": "1.10.0",
     "motion": "catalog:",
     "nanoid": "catalog:",
-    "nodemon": "catalog:",
     "non.geist": "catalog:",
-    "npm-run-all": "catalog:",
     "pdfjs-dist": "5.4.296",
     "posthog-js": "catalog:",
     "react": "catalog:",
@@ -105,11 +104,9 @@
     "tailwind-scrollbar-hide": "catalog:",
     "tailwindcss": "catalog:",
     "tailwindcss-animate": "catalog:",
-    "tsup": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:",
     "vitest": "catalog:",
-    "wait-on": "catalog:",
     "zod": "catalog:",
     "zod-form-data": "catalog:"
   },
@@ -119,7 +116,6 @@
     "clean": "rimraf .cache .turbo node_modules dist build",
     "dev": "portless --script dev:app run --force",
     "dev:app": "react-router dev",
-    "lint": "oxlint --fix",
     "start": "NODE_ENV=production node ./server/node.ts",
     "test": "vitest run",
     "typecheck": "react-router typegen && tsc --noEmit",
@@ -127,5 +123,17 @@
   },
   "sideEffects": [
     "./app/zod.client.ts"
-  ]
+  ],
+  "imports": {
+    "#/*": [
+      "./app/*",
+      "./app/*.ts",
+      "./app/*.tsx",
+      "./app/*/index.ts",
+      "./app/*/index.tsx"
+    ]
+  },
+  "engines": {
+    "node": "26.x"
+  }
 }

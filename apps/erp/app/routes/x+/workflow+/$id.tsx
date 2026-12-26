@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { requireFeature } from "@carbon/ee/plan.server";
 import { readWorkflowVersion } from "@carbon/ee/workflows";
 import {
@@ -12,7 +13,8 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { deferRootActionPost, redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
+import { deferRootActionPost } from "@carbon/utils/revalidate";
 import { msg } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
 import { ReactFlowProvider } from "@xyflow/react";
@@ -62,9 +64,11 @@ export const handle: Handle = {
 export const meta: MetaFunction<typeof loader> = ({ data }) =>
   recordMeta(data?.workflow?.name, "Workflow");
 
-// No builder write may revalidate the loader: a save would re-seed the canvas
-// mid-edit and lose the selection, a canvas or positions write would snap the
-// viewport back.
+/**
+ * No builder write may revalidate the loader: a save would re-seed the canvas
+ * mid-edit and lose the selection, a canvas or positions write would snap the
+ * viewport back.
+ */
 export const shouldRevalidate = deferRootActionPost(
   ({ formAction }: ShouldRevalidateFunctionArgs) =>
     !formAction?.includes("/save") &&
@@ -73,12 +77,12 @@ export const shouldRevalidate = deferRootActionPost(
 );
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await authorize(request, {
-    "workflows.workflows": "View"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Workflows.Workflows.View
+  );
   await requireFeature({
     request,
-    client,
     companyId,
     feature: "WORKFLOWS",
     redirectTo: path.to.workflows
@@ -176,7 +180,7 @@ export default function WorkflowBuilderRoute() {
 
   // Two reasons, two behaviours: a locked version still allows dragging to tidy the
   // layout, a missing permission does not.
-  const canEdit = permissions.has({ "workflows.workflows": "Edit" });
+  const canEdit = permissions.has(Permissions.Workflows.Workflows.Edit);
   const isOwner = workflow.ownerId === userId;
 
   if (!definition || !versionId) {
@@ -213,7 +217,7 @@ export default function WorkflowBuilderRoute() {
             onIssues={issuesDisclosure.onOpen}
           />
           {isVersionLocked &&
-            permissions.has({ "workflows.workflows": "Create" }) && (
+            permissions.has(Permissions.Workflows.Workflows.Create) && (
               <WorkflowLockModal
                 workflowId={workflow.id}
                 versionId={versionId}
@@ -223,9 +227,9 @@ export default function WorkflowBuilderRoute() {
             <WorkflowBuilder
               workflowId={workflow.id}
               canvasState={canvasState}
-              canPersistCanvasState={permissions.has({
-                "workflows.workflows": "Edit"
-              })}
+              canPersistCanvasState={permissions.has(
+                Permissions.Workflows.Workflows.Edit
+              )}
             />
             {issuesDisclosure.isOpen && (
               <IssuesPanel onDismiss={issuesDisclosure.onClose} />

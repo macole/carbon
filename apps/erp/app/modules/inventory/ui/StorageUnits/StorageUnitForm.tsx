@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -21,6 +22,7 @@ import {
   useViewport,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import { PrintButton } from "~/components";
@@ -74,8 +76,8 @@ const StorageUnitForm = ({
   const permissions = usePermissions();
   const isEditing = !!initialValues?.id;
   const isDisabled = isEditing
-    ? !permissions.has({ "inventory.storageUnits": "Edit" })
-    : !permissions.has({ "inventory.storageUnits": "Create" });
+    ? !permissions.has(Permissions.Inventory.StorageUnits.Edit)
+    : !permissions.has(Permissions.Inventory.StorageUnits.Create);
 
   // Phones, edit only: a full-height sheet with Save in its header.
   const { isPhone } = useViewport();
@@ -113,6 +115,7 @@ const StorageUnitForm = ({
       >
         <ModalDrawerContent size={isPhoneEdit ? "full" : undefined}>
           <ValidatedForm
+            data-testid={getTestId("form", "storageUnit")}
             validator={storageUnitValidator}
             method="post"
             action={
@@ -205,7 +208,7 @@ const StorageUnitForm = ({
                   name="kitRack"
                   label={t`Kit rack`}
                   bordered
-                  description={t`Holds built kits. An item whose default storage unit is a kit rack is a kit on the line feed. A kit rack cannot be lineside.`}
+                  description={t`Holds built kits, which wait here until a station needs them. A kit rack cannot be lineside.`}
                 />
               </VStack>
             </ModalDrawerBody>

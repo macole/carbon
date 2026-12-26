@@ -5,7 +5,7 @@
 import { authorize } from "@carbon/auth/auth.server";
 import { validator } from "@carbon/form";
 import { useRouteData } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { useParams } from "react-router";
 import { useUser } from "~/hooks";
@@ -33,7 +33,7 @@ export async function action(args: ActionFunctionArgs) {
       : undefined,
     // The URL invoice, not the form's copy.
     invoiceId,
-    customFields: setCustomFields(formData),
+    customFields: setCustomFields(formData, { isCreate: true }),
     acknowledged: formData.get("acknowledged") === "true"
   });
   // An error is toasted; the violation modal reads `violations`.

@@ -15,6 +15,8 @@ exports[`DOCUMENT_PDFS > prints every text of the jobTraveler catalog it reaches
 
 exports[`DOCUMENT_PDFS > prints every text of the packingSlip catalog it reaches 1`] = `[]`;
 
+exports[`DOCUMENT_PDFS > prints every text of the productionRecord catalog it reaches 1`] = `[]`;
+
 exports[`DOCUMENT_PDFS > prints every text of the purchaseOrder catalog it reaches 1`] = `[]`;
 
 exports[`DOCUMENT_PDFS > prints every text of the purchaseReturnOrder catalog it reaches 1`] = `[]`;
@@ -28,6 +30,8 @@ exports[`DOCUMENT_PDFS > prints every text of the salesInvoice catalog it reache
 exports[`DOCUMENT_PDFS > prints every text of the salesOrder catalog it reaches 1`] = `[]`;
 
 exports[`DOCUMENT_PDFS > prints every text of the salesReturnOrder catalog it reaches 1`] = `[]`;
+
+exports[`DOCUMENT_PDFS > prints every text of the serviceJobEstimate catalog it reaches 1`] = `[]`;
 
 exports[`DOCUMENT_PDFS > prints every text of the stockTransfer catalog it reaches 1`] = `
 [
@@ -63,7 +67,7 @@ DESCRIPTION OF ISSUE
 Anodized surface shows visible streaking on 12 of 100 parts. Suspected rack contact points during the anodize bath.
 CORRECTIVE ACTION
 Completed by: Dana Cruz
-Completed on: 2026-06-04
+Completed on: Jun 4, 2026
 Re-racked affected parts and re-anodized.
 SUPPLIER CONTAINMENT
 Supplier: Apex Anodizing
@@ -146,6 +150,7 @@ Description Qty Serial/Batch
 WIDGET-100 (C-100 Rev 3)
 Precision Widget, anodized
 10 / 10 EA SN-WIDGET-0001
+Exp. Jan 10, 2027
 BRACKET-22
 Mounting Bracket
 4 / 4 EA
@@ -154,6 +159,54 @@ Handle with care.
 STANDARD TERMS & CONDITIONS
 Goods received in good condition.
 Acme Manufacturing Co. is registered in United States SHP-001042 Page 1 of 1",
+]
+`;
+
+exports[`DOCUMENT_PDFS > prints the productionRecord sample 1`] = `
+[
+  "Acme Manufacturing Co.
+1 Industrial Way
+Detroit, MI 48201
+Production Record
+Company Acme Manufacturing Co.
+Address 1 Industrial Way, Detroit, MI 48201, US
+Tax ID 38-1234567
+VAT Number US-VAT-0042
+Job JOB-002310
+Item WIDGET-100 Widget assembly
+Quantity 100 EA
+Location Detroit Plant
+Start Date 2026-06-01
+End Date 2026-06-12
+Duration 12 days
+Inspection Plan IP-7
+CORRECTION REASON
+The scrap count on the deburr step was entered twice.
+1. Materials
+ITEM DESCRIPTION BATCH OR SERIAL QUANTITY UNIT STEP
+BOLT-9 Hex bolt M8 LOT-2026-0117 400 EA Assemble
+PLATE-3 Steel base plate LOT-2026-0098 100 EA Cut
+2. Steps
+STEP FIRST DATE PEOPLE EQUIPMENT MATERIALS
+Cut 2026-06-01 Alex Rivera Saw 2 Steel base plate
+Assemble 2026-06-05 Sam Lee, Jo Park Bench 4 Hex bolt M8
+3. Scrap
+ITEM DESCRIPTION BATCH OR SERIAL QUANTITY UNIT REASON STEP DATE
+PLATE-3 Steel base plate LOT-2026-0098 2 EA Burr Cut 2026-06-02
+BOLT-9 Hex bolt M8 LOT-2026-0117 3 EA Stripped thread Assemble 2026-06-06
+4. Output
+ITEM DESCRIPTION BATCH OR SERIAL QUANTITY UNIT STORAGE UNIT DATE
+WIDGET-100 Widget assembly WB-0001 60 EA Rack A1 2026-06-12
+WIDGET-100 Widget assembly WB-0002 40 EA Rack A2 2026-06-12
+5. Material Purchases
+ITEM DESCRIPTION BATCH OR SERIAL RECEIPT PURCHASE ORDER
+BOLT-9 Hex bolt M8 LOT-2026-0117 RE-000412 PO-000188
+PLATE-3 Steel base plate LOT-2026-0098 RE-000397 PO-000171
+JOB-002310 · v2 · Not confirmed · Page 1 of 2",
+  "REVIEWED BY
+Morgan Shaw · 2026-06-13
+CONFIRMED BY
+JOB-002310 · v2 · Not confirmed · Page 2 of 2",
 ]
 `;
 
@@ -526,6 +579,36 @@ Acme Manufacturing Co. is registered in United States RMA-000012 Page 1 of 2",
   "TERMS & CONDITIONS
 Returned goods must be received within 30 days of authorization. Items must be in original packaging.
 Acme Manufacturing Co. is registered in United States RMA-000012 Page 2 of 2",
+]
+`;
+
+exports[`DOCUMENT_PDFS > prints the serviceJobEstimate sample 1`] = `
+[
+  "Acme Manufacturing Co.
+1 Industrial Way
+Detroit, MI 48201
+Estimate
+SJ-000318
+CUSTOMER
+Northwind Plant Services
+Riverside Plant
+200 River Rd, Toledo, OH,
+43604
+UNIT
+PUMP-200.A Centrifugal
+Pump
+Serial SN-4471
+WARRANTY
+Labor: Dec 31, 2026
+Parts: None
+DATE
+Jun 1, 2026
+WORK QUANTITY UNIT PRICE AMOUNT
+Diagnose and replace the shaft seal 2.5 h $95.00 / h $237.50
+SEAL-40 Mechanical seal 1 $42.00 $42.00
+Total $279.50
+An estimate, not an invoice. The invoice bills the work done.
+SJ-000318 Page 1 of 1",
 ]
 `;
 

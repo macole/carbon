@@ -280,6 +280,7 @@ import {
   ModalDrawerTypeProvider,
   useModalDrawerType
 } from "./ModalDrawer";
+import MoneyText from "./MoneyText";
 import type { MultiSelectProps } from "./MultiSelect";
 import { MultiSelect } from "./MultiSelect";
 import {
@@ -327,6 +328,8 @@ import {
   ResizablePanel,
   ResizablePanelGroup
 } from "./Resizable";
+import { type MentionAttrs, RichText } from "./RichText";
+import { ScanConfirmation } from "./ScanConfirmation";
 import { ScrollArea, ScrollBar } from "./ScrollArea";
 import {
   Select,
@@ -372,12 +375,8 @@ import {
   SidebarTrigger,
   useSidebar
 } from "./Sidebar";
-import type {
-  SignatureContext,
-  SignaturePadHandle,
-  SignaturePadProps
-} from "./SignaturePad";
-import { createSignatureDrawing, SignaturePad } from "./SignaturePad";
+import type { SignaturePadHandle, SignaturePadProps } from "./SignaturePad";
+import { SignaturePad } from "./SignaturePad";
 import { Skeleton } from "./Skeleton";
 import { Slider } from "./Slider";
 import { Spinner } from "./Spinner";
@@ -427,6 +426,7 @@ import {
   optionLabelText,
   reactNodeToString
 } from "./utils/react";
+import { openedByShortcut } from "./utils/shortcutOpen";
 import { useViewport, ViewportProvider } from "./Viewport";
 import { VStack } from "./VStack";
 
@@ -436,6 +436,7 @@ export * from "./hooks";
 export * from "./ImageZoomViewer";
 export * from "./InlineTrigger";
 export * from "./RecordOutlet";
+export * from "./useLevelWord";
 export { useReportUnsavedChanges } from "./RouteDialogScope";
 export type {
   ActionPresentation,
@@ -465,7 +466,6 @@ export type {
   ShortcutHelpEntry,
   ShortcutInput,
   ShortcutKeyMapEntry,
-  SignatureContext,
   SignaturePadHandle,
   SignaturePadProps,
   SubheadingProps,
@@ -565,7 +565,6 @@ export {
   CreatableMultiSelect,
   cn,
   copyToClipboard,
-  createSignatureDrawing,
   DatePicker,
   DateRangePicker,
   DateTime,
@@ -625,6 +624,8 @@ export {
   HoverCardTrigger,
   HStack,
   HTML,
+  type MentionAttrs,
+  RichText,
   hasOpenDialog,
   hasWorkInstruction,
   IconButton,
@@ -697,6 +698,7 @@ export {
   ModalPortal,
   ModalTitle,
   ModalTrigger,
+  MoneyText,
   MultiSelect,
   multiSelectTriggerVariants,
   NavRail,
@@ -715,6 +717,7 @@ export {
   NumberInputStepper,
   navRailItemClasses,
   OperatingSystemContextProvider,
+  openedByShortcut,
   optionLabelText,
   Paragraph,
   Popover,
@@ -736,6 +739,7 @@ export {
   ResizablePanelGroup,
   RichTextView,
   reactNodeToString,
+  ScanConfirmation,
   ScrollArea,
   ScrollBar,
   Select,

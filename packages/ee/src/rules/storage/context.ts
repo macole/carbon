@@ -7,7 +7,7 @@
 // can be unit-tested without booting the server environment. `server.ts` owns
 // the DB I/O and calls `buildLineContext` with the rows it loaded.
 
-import type { RuleContext, TransactionSurface } from "@carbon/utils";
+import type { RuleContext, TransactionSurface } from "@carbon/utils/rules";
 
 export type RuleLineInput = {
   /** Diagnostic identifier — not used in eval. */
@@ -50,6 +50,19 @@ export const itemPostingGroupIdFromEmbed = (
   return (
     (cost as { itemPostingGroupId?: string | null } | undefined)
       ?.itemPostingGroupId ?? null
+  );
+};
+/**
+ * The item's storage type off the 1:1 `itemStorage` embed, an object or a
+ * one-element array. Undefined when the item has none.
+ */
+export const itemStorageTypeIdFromEmbed = (
+  itemStorage: unknown
+): string | undefined => {
+  const row = Array.isArray(itemStorage) ? itemStorage[0] : itemStorage;
+  return (
+    (row as { storageTypeId?: string | null } | undefined)?.storageTypeId ??
+    undefined
   );
 };
 export type StorageUnitCtxRow = Record<string, unknown> & {

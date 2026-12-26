@@ -5,16 +5,18 @@
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { deleteRentalAgreementCharge } from "~/modules/sales/sales.service";
 import { path, requestReferrer } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await authorize(request, {
-    "sales.rentalAgreements": "Full"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Sales.RentalAgreements.Full
+  );
 
   const { id, chargeId } = params;
   if (!id) throw notFound("id not found");

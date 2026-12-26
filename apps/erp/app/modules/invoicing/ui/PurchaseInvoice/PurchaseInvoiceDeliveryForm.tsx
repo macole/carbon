@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -10,7 +11,8 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { forwardRef, useImperativeHandle, useRef, useState } from "react";
 import { useFetcher, useParams } from "react-router";
@@ -96,6 +98,7 @@ const PurchaseInvoiceDeliveryForm = forwardRef<
       onCollapsedChange={setIsCollapsed}
     >
       <ValidatedForm
+        data-testid={getTestId("form", "purchaseInvoice.delivery")}
         method="post"
         action={path.to.purchaseInvoiceDelivery(invoiceId)}
         validator={purchaseInvoiceDeliveryValidator}
@@ -144,7 +147,7 @@ const PurchaseInvoiceDeliveryForm = forwardRef<
         <CardFooter>
           <Submit
             isDisabled={
-              !permissions.has({ "invoicing.purchaseInvoices": "Edit" })
+              !permissions.has(Permissions.Invoicing.PurchaseInvoices.Edit)
             }
           >
             <Trans>Save</Trans>

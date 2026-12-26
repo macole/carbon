@@ -6,7 +6,9 @@ import { respond } from "@carbon/api/carbon.server";
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { getErrorMessage, redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { getErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { z } from "zod";
 import {
@@ -27,9 +29,10 @@ const setApplicationsValidator = z.object({
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { api, companyId, userId } = await authorize(request, {
-    "invoicing.payments": "Edit"
-  });
+  const { api, companyId, userId } = await authorize(
+    request,
+    Permissions.Invoicing.Payments.Edit
+  );
 
   const { paymentId } = params;
   if (!paymentId) throw redirect(path.to.payments);

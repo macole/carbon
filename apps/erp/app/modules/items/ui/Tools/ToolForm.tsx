@@ -3,9 +3,11 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { convertKbToString } from "@carbon/files";
 import { supportedModelTypes } from "@carbon/files/cad";
 import { ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Button,
   cn,
@@ -22,14 +24,14 @@ import {
   toastError,
   VStack
 } from "@carbon/react";
-import { getFileSizeLimit, INPUT_FORMAT } from "@carbon/utils";
+import { getFileSizeLimit } from "@carbon/utils/const";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { flushSync } from "react-dom";
 import { useDropzone } from "react-dropzone";
 import { LuCloudUpload } from "react-icons/lu";
-import { useFetcher } from "react-router";
 import type { z } from "zod";
 import {
   CustomFormFields,
@@ -57,13 +59,13 @@ import {
   usePermissions,
   useUser
 } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   itemReplenishmentSystems,
   itemTrackingTypes,
   toolValidator
-} from "../../items.models";
-import ItemStorageFields from "../Item/ItemStorageFields";
+} from "~/modules/items/items.models";
+import ItemStorageFields from "~/modules/items/ui/Item/ItemStorageFields";
+import { path } from "~/utils/path";
 
 type ToolFormProps = {
   initialValues: z.infer<typeof toolValidator> & { tags: string[] };
@@ -89,7 +91,16 @@ const ToolForm = ({
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
 
-  const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
+  // Only a modal reacts here: the page form's route handles its own result.
+  // A modal closed by hand mid-save already ran onClose: skip it and the toast.
+  // A failed save shows the route's flash, so there is no onError.
+  const fetcher = useAction<PostgrestResponse<{ id: string }>>({
+    onSuccess: () => {
+      if (type !== "modal" || !open) return;
+      onClose?.();
+      toast.success(t`Created tool`);
+    }
+  });
 
   const [modelUploadId, setModelUploadId] = useState<string | null>(null);
   const [modelIsUploading, setModelIsUploading] = useState(false);
@@ -176,18 +187,6 @@ const ToolForm = ({
       toast.error(message);
     }
   });
-
-  useEffect(() => {
-    // Stays mounted while it animates closed: close and toast once.
-    if (type !== "modal" || !open) return;
-
-    if (fetcher.state === "loading" && fetcher.data?.data) {
-      onClose?.();
-      toast.success(t`Created tool`);
-    } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toast.error(t`Failed to create tool: ${fetcher.data.error.message}`);
-    }
-  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
 
   const { id, onIdChange, loading } = useNextItemId("Tool");
   const permissions = usePermissions();
@@ -289,7 +288,7 @@ const ToolForm = ({
                     }
                     value={id}
                     onChange={onIdChange}
-                    isDisabled={loading}
+                    isReadOnly={loading}
                     isUppercase={!allowLowercaseItemIds}
                     autoFocus
                   />
@@ -434,8 +433,8 @@ const ToolForm = ({
                 isLoading={fetcher.state !== "idle"}
                 isDisabled={
                   isEditing
-                    ? !permissions.has({ "parts.tools": "Edit" })
-                    : !permissions.has({ "parts.tools": "Create" })
+                    ? !permissions.has(Permissions.Parts.Tools.Edit)
+                    : !permissions.has(Permissions.Parts.Tools.Create)
                 }
               >
                 <Trans>Save</Trans>

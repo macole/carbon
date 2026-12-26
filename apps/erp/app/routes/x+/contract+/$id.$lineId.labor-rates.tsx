@@ -5,13 +5,15 @@
 import { assertIsPost, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { EntitlementError } from "@carbon/ee/entitlements.server";
+import { Permissions } from "@carbon/database/access";
+import { classify } from "@carbon/database/database-error";
 import { contractRateCeilingValidator } from "@carbon/ee/indirect-rates";
 import {
   deleteContractRateCeiling,
   upsertContractRateCeiling
 } from "@carbon/ee/indirect-rates.server";
 import { requireFeature } from "@carbon/ee/plan.server";
+import { EntitlementError } from "@carbon/errors";
 import { validationError, validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
 import type { ActionFunctionArgs } from "react-router";
@@ -31,9 +33,10 @@ function failure(message: string) {
  *  an Active contract. */
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { api, client, companyId, userId } = await authorize(request, {
-    "sales.serviceContracts": "Edit"
-  });
+  const { api, client, companyId, userId } = await authorize(
+    request,
+    Permissions.Sales.ServiceContracts.Edit
+  );
 
   const { lineId } = params;
   if (!lineId) throw new Error("Could not find lineId");
@@ -60,7 +63,6 @@ export async function action({ request, params }: ActionFunctionArgs) {
     const { id: contractId } = params;
     await requireFeature({
       request,
-      client,
       companyId,
       feature: "GOVERNMENT_CONTRACTING",
       redirectTo: contractId
@@ -85,7 +87,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
           });
           return failure("Failed to delete the ceiling");
         }
-        return done("Ceiling deleted");
+        return await done("Ceiling deleted");
       }
 
       const validation = await validator(contractRateCeilingValidator).validate(
@@ -106,12 +108,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
           error: saved.error
         });
         return failure(
-          saved.error.code === "23505"
+          classify(saved.error)?.kind === "duplicate"
             ? "This line already has a ceiling for the pool"
             : "Failed to save the ceiling"
         );
       }
-      return done("Ceiling saved");
+      return await done("Ceiling saved");
     } catch (err) {
       if (!(err instanceof EntitlementError)) throw err;
       logger.error("Indirect rates are not in the company's plan", {

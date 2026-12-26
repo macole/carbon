@@ -16,15 +16,16 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 import type { z } from "zod";
 import { Hidden, Number, Submit } from "~/components/Form";
 import { usePermissions } from "~/hooks";
+import { itemPurchasingValidator } from "~/modules/items/items.models";
+import type { SupplierPart } from "~/modules/items/types";
 import { useSuppliers } from "~/stores/suppliers";
-import { itemPurchasingValidator } from "../../items.models";
-import type { SupplierPart } from "../../types";
 
 type ItemPurchasingFormProps = {
   initialValues: z.infer<typeof itemPurchasingValidator>;
@@ -72,6 +73,7 @@ const ItemPurchasingForm = ({
   return (
     <Card>
       <ValidatedForm
+        data-testid={getTestId("form", "part.purchasing")}
         method="post"
         validator={itemPurchasingValidator}
         defaultValues={initialValues}

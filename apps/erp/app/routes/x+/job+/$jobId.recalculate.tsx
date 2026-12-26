@@ -6,16 +6,18 @@ import { error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { recalculateJobRequirements } from "~/modules/production/production.service";
 import { getDatabaseClient } from "~/services/database.server";
 import { path, requestReferrer } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { companyId, userId } = await authorize(request, {
-    "production.jobs": "Edit"
-  });
+  const { companyId, userId } = await authorize(
+    request,
+    Permissions.Production.Jobs.Edit
+  );
   const { jobId } = params;
   if (!jobId) throw new Error("Could not find jobId");
 

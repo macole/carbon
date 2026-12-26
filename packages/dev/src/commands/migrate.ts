@@ -26,6 +26,7 @@ import {
   waitForServiceSchemas
 } from "../services/migrations.js";
 import { branchToPrefix } from "../services/portless.js";
+import { dumpServiceSchemas } from "../services/service-schemas.js";
 import { provisionWorktreeData } from "../services/shared-db.js";
 import { currentStack, type Stack } from "../stack.js";
 import type { StackMode } from "../topology.js";
@@ -48,15 +49,14 @@ const MIGRATION_SERVICES: Record<StackMode, string[]> = {
 // What swagger reads: PostgREST through the gateway.
 const API_SERVICES = ["postgrest", "api-gw"];
 
-// In CI, migrate needs only these of crbn-shared: Postgres, Storage, which
+// In CI, migrate needs only these of crbn-shared: Postgres, and Storage, which
 // holds the worktree's tenant and builds the storage schema the migrations
-// write into, and Redis, which the database tests' permission-cache cases
-// reach through the REDIS_URL in .env.local. The pooler, mail, imgproxy and
-// the edge runtime serve the apps.
-const CI_SHARED_SERVICES = ["postgres", "storage", "redis"];
+// write into. The rest serve the apps.
+const CI_SHARED_SERVICES = ["postgres", "storage"];
 
 /** What a standalone migrate boots: crbn-shared's services in shared mode
- *  (empty: all of them), the worktree's before migrating, and the API's after. */
+ *  (empty: all of them), the worktree's before migrating, and the API's, for
+ *  swagger, after. */
 export function standaloneServices(mode: StackMode, ci: boolean) {
   return {
     shared: ci ? CI_SHARED_SERVICES : [],
@@ -65,15 +65,24 @@ export function standaloneServices(mode: StackMode, ci: boolean) {
   };
 }
 
-// Migrate the worktree's database. Against the running stack when its
-// database answers; otherwise boot only the services whose schemas the
-// migrations write into, migrate, and stop them again. `ci` boots fewer of
-// them and leaves them running with PostgREST and the gateway, once the API
-// answers.
-export async function migrate(opts: { regen?: boolean; ci?: boolean } = {}) {
-  const regen = opts.regen ?? true;
+/**
+ * Migrate the worktree's database. Against the running stack when its
+ * database answers; otherwise boot only the services whose schemas the
+ * migrations write into, migrate, and stop them again. `ci` boots fewer of
+ * them. `dumpSchemas` writes the file that stands in for them.
+ */
+export async function migrate(
+  opts: { regen?: boolean; ci?: boolean; dumpSchemas?: boolean } = {}
+) {
   const ci = opts.ci ?? false;
+  const dumpSchemas = opts.dumpSchemas ?? false;
+  const regen = opts.regen ?? true;
   intro("Carbon · dev migrate");
+  if (dumpSchemas && !ci) {
+    throw new Error(
+      "--dump-service-schemas needs a fresh database and a throwaway stack: it runs only with CI set"
+    );
+  }
 
   let stack = await currentStack();
   loadEnvFiles(stack.root);
@@ -99,7 +108,7 @@ export async function migrate(opts: { regen?: boolean; ci?: boolean } = {}) {
   // Compose reads .env.local: without one, no `crbn up` ran here yet.
   if (!existsSync(join(stack.root, ".env.local")))
     stack = await provision(stack);
-  return migrateStandalone(stack, regen, ci);
+  return migrateStandalone(stack, { regen, ci, dumpSchemas });
 }
 
 async function migrateRunning(stack: Stack, regen: boolean, swagger: boolean) {
@@ -135,21 +144,26 @@ async function provision(stack: Stack): Promise<Stack> {
   return currentStack();
 }
 
-async function migrateStandalone(stack: Stack, regen: boolean, ci: boolean) {
+async function migrateStandalone(
+  stack: Stack,
+  {
+    regen,
+    ci,
+    dumpSchemas
+  }: { regen: boolean; ci: boolean; dumpSchemas: boolean }
+) {
   const db = stack.db!;
   // Null after `crbn down --purge`: it releases the slot and keeps .env.local.
   const { ports } = stack;
-  if (ci && !ports) {
-    throw new Error(
-      "in CI, migrate needs this worktree's slot, which `crbn down --purge` released: run `crbn up` first"
-    );
+  if (dumpSchemas && stack.mode !== "shared") {
+    throw new Error("--dump-service-schemas works on a shared-mode stack only");
   }
   const services = standaloneServices(stack.mode, ci);
   log.info(`booting migration services (${stack.project})`);
   await ensureDockerRunning();
   if (stack.mode === "shared") {
     const jwt = readDevJwt();
-    const warning = await bootSharedServices(jwt, services.shared);
+    const warning = await bootSharedServices(jwt, services.shared, { ci });
     if (warning) log.warn(warning);
     await provisionWorktreeData(db.database, jwt);
   } else {
@@ -165,21 +179,17 @@ async function migrateStandalone(stack: Stack, regen: boolean, ci: boolean) {
     void stopStack(stack).finally(() => process.exit(130));
   });
 
-  // Swagger and CI both start the API, so the second call finds it up.
-  let apiStarted = false;
   const startApi = ports
     ? async () => {
-        if (apiStarted) return;
         await bootStack(stack, { services: services.api });
         await waitForApi(ports.PORT_API, readDevJwt().serviceKey);
-        apiStarted = true;
       }
     : undefined;
-  let serving = false;
   try {
     await bootStack(stack, { services: services.migration });
     await waitForPostgres(db);
     await waitForServiceSchemas(db);
+    if (dumpSchemas) await dumpServiceSchemas(stack.root, db);
     await tasks(
       databaseTasks(
         { ...stack, db },
@@ -194,20 +204,10 @@ async function migrateStandalone(stack: Stack, regen: boolean, ci: boolean) {
     if (regen && !ports) {
       log.warn("swagger skipped — this worktree has no slot (run `crbn up`)");
     }
-    if (ci && startApi) {
-      await startApi();
-      serving = true;
-    }
   } finally {
     detach();
-    if (!serving) {
-      log.info("stopping migration services");
-      await stopStack(stack);
-    }
+    log.info("stopping migration services");
+    await stopStack(stack);
   }
-  outro(
-    serving && ports
-      ? `the API answers on :${ports.PORT_API} (run \`crbn down\` to stop)`
-      : "done"
-  );
+  outro("done");
 }

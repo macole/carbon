@@ -2,8 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { formatAddress } from "@carbon/utils";
-import type { SupplierReportContacts } from "../../types";
+import { formatAddress } from "@carbon/utils/address";
+import type { SupplierReportContacts } from "~/modules/purchasing/types";
 
 /**
  * The supplier contact and address columns, by column id. The loader adds

@@ -5,8 +5,9 @@
 import { assertIsPost, error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs } from "react-router";
 import { z } from "zod";
@@ -37,7 +38,7 @@ export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
   const { client, companyId, companyGroupId, userId } = await authorize(
     request,
-    { "purchasing.purchaseOrders": "Create" },
+    Permissions.Purchasing.PurchaseOrders.Create,
     { bypassRls: true }
   );
 
@@ -77,7 +78,7 @@ export async function action({ request }: ActionFunctionArgs) {
     companyId,
     companyGroupId,
     createdBy: userId,
-    customFields: setCustomFields(formData)
+    customFields: setCustomFields(formData, { isCreate: true })
   });
 
   if (result.error || !result.data) {

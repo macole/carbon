@@ -5,19 +5,26 @@
 import { error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { datetime, defaultReportRange, redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
-import { financialReportParamsValidator } from "~/modules/accounting/accounting.models";
+import {
+  financialReportParamsValidator,
+  journalLinesReadGate
+} from "~/modules/accounting/accounting.models";
 import { getAccountLedgerPage } from "~/modules/accounting/accounting.service";
+import { ledgerDrawerDates } from "~/modules/accounting/accounting.utils";
 import { AccountLedgerDrawer } from "~/modules/accounting/ui/Reports";
 import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, companyGroupId, api } = await authorize(request, {
-    "accounting.reporting": "View"
-  });
+  const { client, companyId, companyGroupId, api } = await authorize(
+    request,
+    Permissions.all(Permissions.Accounting.Reporting.View, journalLinesReadGate)
+  );
 
   const { accountId } = params;
   if (!accountId) throw notFound("accountId not found");
@@ -30,14 +37,12 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   );
   const report = parsed.success ? parsed.data : null;
   const companiesParam = report?.companies ?? null;
-  // The report's own default range, so a row opened with no dates in the URL
-  // shows the same window.
-  const range = defaultReportRange(
-    report?.endDate ??
+  const { startDate, endDate } = await ledgerDrawerDates(
+    "incomeStatement",
+    report,
+    async () =>
       datetime.today(await getCompanyTimeZone(client, companyId)).toString()
   );
-  const startDate = report?.startDate ?? range.startDate;
-  const endDate = range.endDate;
   const isConsolidated = companiesParam === "all";
   const selectedCompanyId = isConsolidated
     ? null

@@ -5,11 +5,16 @@
 import { Alert, AlertDescription, AlertTitle } from "@carbon/react";
 import { Trans } from "@lingui/react/macro";
 import { LuTriangleAlert } from "react-icons/lu";
-import type { itemRevisionStatus, plmReleaseControl } from "../../items.models";
+import type {
+  itemRevisionStatus,
+  plmReleaseControl
+} from "~/modules/items/items.models";
 
-// A released (Production) revision should flow changes through a change notice.
-// Only `enforce` hard-locks editing; `warn` keeps editing enabled and shows an
-// advisory; `off` does nothing.
+/**
+ * A released (Production) revision should flow changes through a change notice.
+ * Only `enforce` hard-locks editing; `warn` keeps editing enabled and shows an
+ * advisory; `off` does nothing.
+ */
 export type ReleaseLockProps = {
   revisionStatus?: (typeof itemRevisionStatus)[number] | null;
   releaseControl?: (typeof plmReleaseControl)[number];

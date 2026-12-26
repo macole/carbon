@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -16,7 +17,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useMemo, useRef, useState } from "react";
@@ -36,19 +37,22 @@ import {
   TextArea
 } from "~/components/Form";
 import Grid from "~/components/Grid";
+import Money from "~/components/Money";
 import { useCellSave } from "~/components/Setup";
 import {
   useCompanyToday,
   useCurrencyDecimals,
-  useCurrencyFormatter,
   useDateFormatter,
   usePermissions,
   useUser
 } from "~/hooks";
+import {
+  laborCategoryValidator,
+  rdActivityRoles
+} from "~/modules/projects/projects.models";
+import type { LaborCategoryRate } from "~/modules/projects/types";
+import { useRdActivityRoleLabels } from "~/modules/projects/ui/RdTax/useRdTaxLabels";
 import { path } from "~/utils/path";
-import { laborCategoryValidator, rdActivityRoles } from "../../projects.models";
-import type { LaborCategoryRate } from "../../types";
-import { useRdActivityRoleLabels } from "../RdTax/useRdTaxLabels";
 
 const LABOR_CATEGORY_FORM = "labor-category-form";
 
@@ -77,8 +81,8 @@ const LaborCategoryForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const canSave = isEditing
-    ? permissions.has({ "projects.laborCategories": "Edit" })
-    : permissions.has({ "projects.laborCategories": "Create" });
+    ? permissions.has(Permissions.Projects.LaborCategories.Edit)
+    : permissions.has(Permissions.Projects.LaborCategories.Create);
 
   return (
     <>
@@ -198,7 +202,6 @@ function LaborRatesGrid({
   const { t } = useLingui();
   const today = useCompanyToday();
   const save = useCellSave();
-  const formatRate = useCurrencyFormatter({ rate: true });
   const { formatDate } = useDateFormatter();
   const { company } = useUser();
   const currencyCode = company.baseCurrencyCode;
@@ -301,7 +304,11 @@ function LaborRatesGrid({
             </span>
           ) : (
             <span className="block text-right tabular-nums">
-              {formatRate.format(row.original.costRate)}
+              <Money
+                value={row.original.costRate}
+                currency={currencyCode}
+                rate
+              />
             </span>
           )
       },
@@ -317,12 +324,16 @@ function LaborRatesGrid({
             <span className="block text-right text-muted-foreground">—</span>
           ) : (
             <span className="block text-right tabular-nums">
-              {formatRate.format(row.original.billRate)}
+              <Money
+                value={row.original.billRate}
+                currency={currencyCode}
+                rate
+              />
             </span>
           )
       }
     ],
-    [t, formatDate, formatRate]
+    [t, formatDate, currencyCode]
   );
 
   return (
@@ -333,8 +344,8 @@ function LaborRatesGrid({
       {rows.length === 0 && (
         <p className="text-xs text-muted-foreground">
           <Trans>
-            Time on this category cannot post to an Expense or Contract project
-            until it has a rate.
+            Time on this category cannot post to an Expense or Contract WIP
+            project until it has a rate.
           </Trans>
         </p>
       )}

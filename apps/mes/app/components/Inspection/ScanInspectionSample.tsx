@@ -28,9 +28,10 @@ import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { LuCheck, LuList, LuQrCode, LuX } from "react-icons/lu";
 import { useFetcher } from "react-router";
-import { inspectionSampleValidator } from "~/services/models";
-import type { InspectionTrackedEntity } from "~/services/types";
-import { path } from "~/utils/path";
+import { inspectionSampleValidator } from "#/services/models";
+import type { InspectionTrackedEntity } from "#/services/types";
+import { path } from "#/utils/path";
+import { bySerialNumber } from "#/utils/units";
 
 type Props = {
   inspectionId: string;
@@ -215,7 +216,7 @@ function ScanInspectionSampleBody({
                           <Trans>No remaining entities to inspect.</Trans>
                         </p>
                       ) : (
-                        remaining.map((e) => {
+                        bySerialNumber(remaining).map((e) => {
                           const isSelected = selected?.id === e.id;
                           return (
                             <HStack

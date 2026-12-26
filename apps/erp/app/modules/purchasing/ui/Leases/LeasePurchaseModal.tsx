@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -15,7 +16,7 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { useFetcher } from "react-router";
@@ -34,8 +35,8 @@ import {
   useCurrencyFormatter,
   usePermissions
 } from "~/hooks";
+import { leasePurchaseValidator } from "~/modules/purchasing/purchasing.models";
 import { path } from "~/utils/path";
-import { leasePurchaseValidator } from "../../purchasing.models";
 import LeaseJournalPreview from "./LeaseJournalPreview";
 import type {
   Lease,
@@ -195,7 +196,7 @@ const LeasePurchaseModal = ({
                     <span className="text-xs font-medium text-muted-foreground">
                       <Trans>Purchase Price</Trans>
                     </span>
-                    <Money value={0} currencyCode={currencyCode} />
+                    <Money value={0} currency={currencyCode} />
                   </VStack>
                 </>
               ) : (
@@ -246,7 +247,7 @@ const LeasePurchaseModal = ({
             </Button>
             <Submit
               isDisabled={
-                !permissions.has({ "purchasing.leases": "Edit" }) ||
+                !permissions.has(Permissions.Purchasing.Leases.Edit) ||
                 !exerciseDate ||
                 refusal !== null
               }

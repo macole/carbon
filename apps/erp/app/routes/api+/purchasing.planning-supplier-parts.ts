@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { getLogger } from "@carbon/logger";
 import { cachedClientLoader } from "@carbon/query/cache";
 import type { LoaderFunctionArgs } from "react-router";
@@ -15,9 +16,11 @@ const planningSupplierPartsQueryValidator = z.object({
   itemId: z.string().min(1)
 });
 
-// The purchasing planning drawer's Suppliers tab, read again after a supplier
-// is added there: the item's active supplier parts, as the planning grid's
-// row lists them.
+/**
+ * The purchasing planning drawer's Suppliers tab, read again after a supplier
+ * is added there: the item's active supplier parts, as the planning grid's
+ * row lists them.
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
   const search = new URL(request.url).searchParams;
   const parsed = planningSupplierPartsQueryValidator.safeParse({
@@ -31,9 +34,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
   const { itemId } = parsed.data;
 
-  const { api } = await authorize(request, {
-    "purchasing.materialPlanning": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Purchasing.MaterialPlanning.View
+  );
 
   // Gated on viewing the item, as every supplier part read is: the drawer
   // reads it only after the planner saved one, which needs the item's page.

@@ -4,7 +4,7 @@
 
 import { authorize } from "@carbon/auth/auth.server";
 import { getLogger } from "@carbon/logger";
-import { certificationTextFor } from "@carbon/utils";
+import { certificationTextFor } from "@carbon/utils/timekeeping";
 import { msg } from "@lingui/core/macro";
 import { type LoaderFunctionArgs, useLoaderData } from "react-router";
 import {
@@ -17,10 +17,12 @@ import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "timesheet");
 
-// My Time is personal: it sits outside the Projects and Service modules
-// and needs only an employee role. It shows the user's time of every project
-// type, and a row per service job the user has time on or is assigned to
-// that week (`timesheet.service` saves those).
+/**
+ * My Time is personal: it sits outside the Projects and Service modules
+ * and needs only an employee role. It shows the user's time of every project
+ * type, and a row per service job the user has time on or is assigned to
+ * that week (`timesheet.service` saves those).
+ */
 export const handle: Handle = {
   breadcrumb: [
     { breadcrumb: msg`Projects`, to: path.to.projects },

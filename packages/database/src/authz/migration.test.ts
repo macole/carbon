@@ -68,21 +68,6 @@ describe("unshipped: production gets every rule and helper through a migration",
   });
 
   test(
-    "an edited function outside public is unshipped under its schema",
-    scansRepo,
-    async () => {
-      const helpers = (await loadHelpers()).map((h) =>
-        h.schema === "util" && h.name === "wake_event_queue"
-          ? { ...h, sql: h.sql.replace("SECURITY DEFINER", "SECURITY INVOKER") }
-          : h
-      );
-      expect((await unshipped(manifest, helpers)).helpers).toEqual([
-        "util.wake_event_queue"
-      ]);
-    }
-  );
-
-  test(
     "a generated migration ships its tables and helpers",
     scansRepo,
     async () => {
@@ -136,6 +121,15 @@ describe("unshipped: production gets every rule and helper through a migration",
     const result = await unshipped(manifest, await loadHelpers(), dir);
     expect(result.problems.join("\n")).toContain("GRANT ALL");
     expect(result.tables).toContain("note");
+  });
+
+  test("a generated migration waits at most 5 s for each lock, from its first statement to its last", async () => {
+    const sql = await renderMigration(manifest, await loadHelpers(), ["note"]);
+    const statements = sql
+      .split("\n")
+      .filter((line) => line.trim() && !line.startsWith("--"));
+    expect(statements[0]).toBe("SET lock_timeout = '5s';");
+    expect(statements.at(-1)).toBe("RESET lock_timeout;");
   });
 
   test("a table outside public ships its policies without touching its RLS switch", async () => {

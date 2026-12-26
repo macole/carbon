@@ -5,13 +5,14 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
-import { userContext } from "~/context";
-import { transferToStation } from "~/services/line-feed.server";
+import { userContext } from "#/context";
+import { transferToStation } from "#/services/line-feed.server";
 
 const transferValidator = z.object({
   workCenterId: z.string().min(1),
@@ -28,9 +29,13 @@ const transferValidator = z.object({
  */
 export async function action({ request, context }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await authorize(request, {
-    "inventory.stockTransfers": "Create"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.all(
+      Permissions.Mes.LineFeed.View,
+      Permissions.Inventory.StockTransfers.Create
+    )
+  );
   const locationId = context.get(userContext)?.locationId;
   const validation = await validator(transferValidator).validate(
     await request.formData()

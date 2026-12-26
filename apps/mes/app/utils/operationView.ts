@@ -6,8 +6,7 @@
  * The view resolver (Workstream C). A pure mapping from an operation's classification
  * (`operationType`) to the execution view the operator should land on. The MES operation
  * route calls this and renders the matching component, so a single route + deep link
- * survives a type change. See .ai/specs/2026-07-20-operation-type-consolidation.md and
- * .ai/specs/2026-07-14-mes-execution-views.md §5.1.
+ * survives a type change.
  *
  * Tracking type is orthogonal — it decides per-unit vs. batch cadence *inside* a view,
  * never which view.
@@ -43,7 +42,6 @@ export function resolveOperationView(
 /**
  * Subcontracted work runs at the supplier, never on the shop floor. The boards
  * hide it (get_active_job_operations_by_location); the operation view, the start
- * route and the production-event Start action refuse it with this message.
+ * route and the timer Start (`startOperationTimer`) refuse it with this message.
  */
-export const OUTSIDE_PROCESSING_REFUSAL =
-  "Outside processing is done by the supplier and can't be run on the shop floor";
+export { OUTSIDE_PROCESSING_REFUSAL } from "@carbon/lib/production/shop-floor";

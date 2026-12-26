@@ -7,8 +7,14 @@ import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database, Json } from "@carbon/database";
 import { fetchAllByIds } from "@carbon/database";
 import type { Gate } from "@carbon/database/access";
-import { fkDisplayRegistry } from "@carbon/database/audit.config";
+import { Permissions } from "@carbon/database/access";
+import {
+  type FkDisplayTable,
+  fkDisplayRegistry,
+  isFkDisplayTable
+} from "@carbon/database/audit.config";
 import type { Kysely, KyselyDatabase } from "@carbon/database/client";
+import { fetchAll } from "@carbon/database/fetch-all";
 import {
   needsReconnect,
   readConnections,
@@ -17,15 +23,22 @@ import {
 import { isCompanyAdmin } from "@carbon/ee/permissions.server";
 import { defaultUpgradeMessage, resolveRequirement } from "@carbon/ee/plan";
 import { companyHasFeature } from "@carbon/ee/plan.server";
-import type { CompanyLock, WorkflowIssue } from "@carbon/ee/workflows";
+import type {
+  CompanyLock,
+  WORKFLOW_ENTITY_REGISTRY,
+  WorkflowIssue
+} from "@carbon/ee/workflows";
 import {
-  createWorkflowCatalog,
   INTEGRATION_CONNECTION_INPUT,
   readWorkflowVersion,
   syncWorkflowTriggers,
   validateDefinition
 } from "@carbon/ee/workflows";
-import { requireWorkflowsEntitlement } from "@carbon/ee/workflows.server";
+import {
+  getWorkflowCatalog,
+  requireWorkflowsEntitlement
+} from "@carbon/ee/workflows.server";
+import { EntitlementError } from "@carbon/errors";
 import { trigger } from "@carbon/jobs";
 import {
   CONNECTION_PROVIDER,
@@ -35,10 +48,13 @@ import {
   resolvePieceAuth
 } from "@carbon/jobs/integrations";
 import { getLogger } from "@carbon/logger";
-import { datetime, requireAffected } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { requireAffected } from "@carbon/utils/require-affected";
+import { searchFilter } from "@carbon/utils/supabase";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { sql } from "kysely";
-import type { z } from "zod";
+import { z } from "zod";
+import { DataType } from "~/modules/shared/types";
 import { path } from "~/utils/path";
 import type { Filter, GenericQueryFilters, Paging } from "~/utils/query";
 import { listCount, setGenericQueryFilters } from "~/utils/query";
@@ -53,7 +69,7 @@ export const WORKFLOWS_PAGING: Paging = {
 export async function getWorkflows(
   client: SupabaseClient<Database>,
   companyId: string,
-  args?: GenericQueryFilters & { search: string | null }
+  args?: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("workflow")
@@ -111,6 +127,35 @@ export async function getWorkflow(
     .maybeSingle();
 }
 
+/** Editors look up records as themselves. Running a workflow uses its owner's permissions. */
+export async function checkWorkflowTestAccess(
+  client: SupabaseClient<Database>,
+  {
+    companyId,
+    workflowId,
+    userId,
+    intent
+  }: {
+    companyId: string;
+    workflowId: string;
+    userId: string;
+    intent: "lookup" | "run";
+  }
+) {
+  const workflow = await getWorkflow(client, workflowId, companyId);
+  if (workflow.error || !workflow.data) {
+    return { ok: false, status: 404, message: "Workflow not found" } as const;
+  }
+  if (intent === "run" && workflow.data.ownerId !== userId) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Only the owner of this workflow can test it"
+    } as const;
+  }
+  return { ok: true } as const;
+}
+
 export async function getWorkflowVersions(
   client: SupabaseClient<Database>,
   workflowId: string,
@@ -126,8 +171,10 @@ export async function getWorkflowVersions(
     .order("versionNumber", { ascending: false });
 }
 
-// Flat lookup instead of a nested embed on `getWorkflows` — joined selects across
-// workflow + workflowVersion are the shape that trips TS2589 in this app.
+/**
+ * Flat lookup instead of a nested embed on `getWorkflows` — joined selects across
+ * workflow + workflowVersion are the shape that trips TS2589 in this app.
+ */
 export async function getWorkflowVersionNumbers(
   client: SupabaseClient<Database>,
   versionIds: string[],
@@ -207,8 +254,8 @@ export async function insertWorkflowVersion(
     workflowId: string;
     companyId: string;
     versionNumber: number;
-    nodes: Json;
-    edges: Json;
+    nodes: NonNullable<Json>;
+    edges: NonNullable<Json>;
     formatVersion: number;
     createdBy: string;
   }
@@ -233,8 +280,8 @@ export async function updateWorkflowDefinition(
   definition: {
     versionId: string;
     companyId: string;
-    nodes: Json;
-    edges: Json;
+    nodes: NonNullable<Json>;
+    edges: NonNullable<Json>;
     formatVersion: number;
     updatedBy: string;
   }
@@ -304,15 +351,17 @@ export async function updateWorkflowNodePositions(
   return requireAffected(
     client
       .from("workflowVersion")
-      .update({ nodes: nodes as unknown as Json })
+      .update({ nodes: nodes as unknown as NonNullable<Json> })
       .eq("id", versionId)
       .eq("companyId", companyId)
       .select("id")
   );
 }
 
-// No audit bump: panning the canvas is not an edit to the workflow, and stamping
-// `updatedAt` here would reorder the list on every scroll.
+/**
+ * No audit bump: panning the canvas is not an edit to the workflow, and stamping
+ * `updatedAt` here would reorder the list on every scroll.
+ */
 export async function updateWorkflowCanvasState(
   client: SupabaseClient<Database>,
   {
@@ -436,9 +485,55 @@ export async function getWorkflowLastRuns(
   );
 }
 
-/** Tables in `fkDisplayRegistry` that have no `companyId` column; the resolver
- * skips the tenant filter for these. */
-const CROSS_COMPANY_TABLES = new Set<string>(["user"]);
+const recordRowsSchema = z.array(z.record(z.string(), z.unknown()));
+
+export type WorkflowTable =
+  (typeof WORKFLOW_ENTITY_REGISTRY)[keyof typeof WORKFLOW_ENTITY_REGISTRY]["table"];
+
+function recordLabel(row: Record<string, unknown>, columns: readonly string[]) {
+  return columns
+    .map((column) => row[column])
+    .filter((value) => value !== null && value !== undefined && value !== "")
+    .join(" ");
+}
+
+/** Search the caller's visible records before limiting the result to one page. */
+export async function getWorkflowRecordOptions(
+  client: SupabaseClient<Database>,
+  companyId: string,
+  table: Exclude<WorkflowTable & FkDisplayTable, "user">,
+  { q, selected }: { q?: string | null; selected?: string | null }
+) {
+  const columns: readonly string[] = fkDisplayRegistry[table];
+  if (columns.length === 0) return { data: [], error: null };
+  const records = () =>
+    client
+      .from(table)
+      .select(["id", ...columns].join(", "))
+      .eq("companyId", companyId);
+  const term = q?.trim();
+  const query = term
+    ? records().or(searchFilter([...columns], term))
+    : records();
+
+  // A saved value needs its label even when it falls outside the newest matches.
+  const [page, choice] = await Promise.all([
+    query.order("createdAt", { ascending: false }).order("id").limit(50),
+    selected ? records().eq("id", selected) : null
+  ]);
+  if (page.error) return { data: null, error: page.error };
+  if (choice?.error) return { data: null, error: choice.error };
+  const rows = recordRowsSchema.parse([...page.data, ...(choice?.data ?? [])]);
+  const options = new Map<string, string>();
+  for (const row of rows) {
+    const id = String(row.id);
+    options.set(id, recordLabel(row, columns) || id);
+  }
+  return {
+    data: Array.from(options, ([value, label]) => ({ value, label })),
+    error: null
+  };
+}
 
 /** Resolves record ids to the name a person recognises. Keyed `${table}:${id}`.
  * Tables absent from `fkDisplayRegistry` resolve to nothing and keep their raw id —
@@ -451,15 +546,9 @@ export async function getWorkflowRunRecordNames(
   const names: Record<string, string> = {};
   if (refs.length === 0) return names;
 
-  const registry = fkDisplayRegistry as Record<
-    string,
-    readonly string[] | undefined
-  >;
-
-  const byTable = new Map<string, Set<string>>();
+  const byTable = new Map<FkDisplayTable, Set<string>>();
   for (const ref of refs) {
-    if (!ref.table || !ref.id) continue;
-    if (registry[ref.table] === undefined) continue;
+    if (!ref.table || !ref.id || !isFkDisplayTable(ref.table)) continue;
     const ids = byTable.get(ref.table) ?? new Set<string>();
     ids.add(ref.id);
     byTable.set(ref.table, ids);
@@ -468,28 +557,30 @@ export async function getWorkflowRunRecordNames(
 
   await Promise.all(
     [...byTable.entries()].map(async ([table, ids]) => {
-      const columns = registry[table];
-      if (columns === undefined || columns.length === 0) return;
-      // Table names come only from `fkDisplayRegistry`, never from user input.
-      const baseQuery = client
-        .from(table as never)
-        .select(["id", ...columns].join(", "))
-        .in("id", [...ids]);
-      const rows = CROSS_COMPANY_TABLES.has(table)
-        ? await baseQuery
-        : await baseQuery.eq("companyId", companyId);
+      const columns: readonly string[] = fkDisplayRegistry[table];
+      if (columns.length === 0) return;
+      const select = ["id", ...columns].join(", ");
+      const rows = await fetchAllByIds([...ids], (batch) => {
+        // These tables have no `companyId`; RLS scopes them.
+        const query =
+          table === "user" || table === "account" || table === "company"
+            ? client.from(table).select(select)
+            : client.from(table).select(select).eq("companyId", companyId);
+        return query.in("id", batch).order("id");
+      });
+      if (rows.error) {
+        logger.error("Failed to load workflow record names", {
+          table,
+          companyId,
+          error: rows.error
+        });
+        return;
+      }
 
-      for (const row of (rows.data ?? []) as unknown as Array<
-        Record<string, unknown>
-      >) {
+      for (const row of recordRowsSchema.parse(rows.data ?? [])) {
         const id = row.id;
         if (typeof id !== "string") continue;
-        const display = columns
-          .map((column) => row[column])
-          .filter(
-            (value) => value !== null && value !== undefined && value !== ""
-          )
-          .join(" ");
+        const display = recordLabel(row, columns);
         if (display !== "") names[`${table}:${id}`] = display;
       }
     })
@@ -650,7 +741,7 @@ export async function publishWorkflowVersion(
   // entitlement check sits here inside the server path (backstopping the route's
   // strippable `requireFeature` UX gate). Throws `EntitlementError` on a
   // non-entitled company.
-  await requireWorkflowsEntitlement(client, companyId);
+  await requireWorkflowsEntitlement(companyId);
 
   // A published workflow runs as its owner, so only the owner may publish it, as only the
   // owner may test it ($id.test-run.tsx). The database refuses any API change of ownerId.
@@ -681,7 +772,8 @@ export async function publishWorkflowVersion(
     return { ok: false, issues: [], message: read.message };
   }
 
-  const issues = validateDefinition(read.definition, createWorkflowCatalog());
+  const catalog = await getWorkflowCatalog(client, companyId);
+  const issues = validateDefinition(read.definition, catalog);
   if (issues.length) {
     return { ok: false, issues };
   }
@@ -795,16 +887,13 @@ export async function syncAfterWorkflowDelete(
 
 /** A refusal unless the company's plan includes workflows. */
 export async function refuseUnlessWorkflowsEnabled(ctx: ServiceContext) {
-  const enabled = await companyHasFeature(
-    ctx.asCaller.supabase,
-    ctx.company.id,
-    { feature: "WORKFLOWS" }
-  );
+  const enabled = await companyHasFeature(ctx.company.id, {
+    feature: "WORKFLOWS"
+  });
   if (enabled) return null;
-  return ctx.error(
-    "entitlement",
-    defaultUpgradeMessage(resolveRequirement({ feature: "WORKFLOWS" }))
-  );
+  return new EntitlementError({
+    message: defaultUpgradeMessage(resolveRequirement({ feature: "WORKFLOWS" }))
+  });
 }
 
 const optionsLogger = getLogger("erp", "workflows", "options");
@@ -858,7 +947,7 @@ export type OptionsProvider = {
  * picking it builds a workflow that cannot run.
  */
 const connectionProvider: OptionsProvider = {
-  permission: { "workflows.workflows": "View" },
+  permission: Permissions.Workflows.Workflows.View,
   resolve: async ({ companyId, params }) => {
     const piece = params.piece;
     if (!piece) return { options: [] };
@@ -897,7 +986,7 @@ const connectionProvider: OptionsProvider = {
  * so it cannot reach a vendor a user could not otherwise call.
  */
 const propertyProvider: OptionsProvider = {
-  permission: { "workflows.workflows": "Edit" },
+  permission: Permissions.Workflows.Workflows.Edit,
   resolve: async ({ companyId, params, values }) => {
     const { piece, action: actionName, prop } = params;
     const connectionId = values[INTEGRATION_CONNECTION_INPUT];
@@ -1012,5 +1101,24 @@ function optionRows(answer: unknown): ProviderOption[] {
  */
 export const OPTIONS_PROVIDERS: Record<string, OptionsProvider> = {
   [CONNECTION_PROVIDER]: connectionProvider,
-  [PROPERTY_PROVIDER]: propertyProvider
+  [PROPERTY_PROVIDER]: propertyProvider,
+  "job.numericFields": {
+    permission: Permissions.Production.Jobs.Edit,
+    resolve: async ({ companyId }) => {
+      const client = getCarbonServiceRole();
+      const { data, error } = await fetchAll<ProviderOption>(() =>
+        client
+          .from("customField")
+          .select("value:id,label:name")
+          .eq("companyId", companyId)
+          .eq("table", "job")
+          .eq("active", true)
+          .eq("dataTypeId", DataType.Numeric)
+          .order("name")
+          .order("id")
+      );
+      if (error) throw error;
+      return { options: data ?? [], emptyHref: path.to.customFields };
+    }
+  }
 };

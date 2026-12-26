@@ -5,7 +5,8 @@
 import { authorize } from "@carbon/auth/auth.server";
 import { ProductLabelPDF } from "@carbon/documents/pdf";
 import { getLogger } from "@carbon/logger";
-import { labelSizes, redirect } from "@carbon/utils";
+import { labelSizes } from "@carbon/utils/labels";
+import { redirect } from "@carbon/utils/redirect";
 import { renderToStream } from "@react-pdf/renderer";
 import type { LoaderFunctionArgs } from "react-router";
 import {
@@ -19,7 +20,7 @@ import { getEntityLabelData } from "./labels.server";
 const logger = getLogger("erp", "id-labels-pdf");
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, api } = await authorize(request);
+  const { client, role, companyId, api } = await authorize(request);
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
@@ -30,7 +31,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     throw new Error("Failed to load company");
   }
 
-  const result = await getEntityLabelData(client, companyId, id);
+  const result = await getEntityLabelData(client, role, companyId, id);
 
   if (result.error) {
     return new Response(result.error, { status: 404 });

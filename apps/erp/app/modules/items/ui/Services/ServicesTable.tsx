@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   Button,
@@ -26,7 +27,7 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { distinctItemText } from "@carbon/utils";
+import { distinctItemText } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -66,11 +67,12 @@ import type { BulkActionScope, InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
 import { useBulkFormAction } from "~/hooks/useBulkAction";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
+import { serviceReplenishmentSystems } from "~/modules/items/items.models";
+import type { ServiceListItem } from "~/modules/items/types";
+import { ITEM_LIST_EXPORT_VALUES } from "~/modules/items/ui/item-list-export";
 import { methodType } from "~/modules/shared/shared.models";
 import { usePeople, useSuppliers } from "~/stores";
 import { path } from "~/utils/path";
-import { serviceReplenishmentSystems } from "../../items.models";
-import type { ServiceListItem } from "../../types";
 
 type ServicesTableProps = {
   data: ServiceListItem[];
@@ -146,13 +148,13 @@ const ServicesTable = memo((props: ServicesTableProps) => {
           icon: <LuBookMarked />,
           // The accessor is the raw item id — export the readable id
           // the cell shows instead of a UUID.
-          exportValue: (row) => row.readableIdWithRevision ?? null
+          exportValue: ITEM_LIST_EXPORT_VALUES.id
         }
       },
       exportOnlyColumn<ServiceListItem>({
         id: "itemName",
         header: t`Item Name`,
-        value: (row) => row.name ?? null
+        value: ITEM_LIST_EXPORT_VALUES.itemName
       }),
       {
         accessorKey: "description",
@@ -537,7 +539,7 @@ const ServicesTable = memo((props: ServicesTableProps) => {
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
-            disabled={!permissions.has({ "parts.services": "Full" })}
+            disabled={!permissions.has(Permissions.Parts.Services.Full)}
             onClick={() => {
               setSelectedItem(row);
               deleteItemModal.onOpen();
@@ -576,9 +578,9 @@ const ServicesTable = memo((props: ServicesTableProps) => {
           }
         ]}
         primaryAction={
-          permissions.has({ "parts.services": "Create" }) && (
+          permissions.has(Permissions.Parts.Services.Create) && (
             <div className="flex items-center gap-2">
-              {permissions.has({ "parts.itemGroups": "View" }) && (
+              {permissions.has(Permissions.Parts.ItemGroups.View) && (
                 <Button
                   variant="secondary"
                   leftIcon={<LuGroup />}

@@ -5,10 +5,7 @@
     "@carbon/utils": "workspace:*",
     "@simplewebauthn/types": "^12.0.0",
     "@types/react": "catalog:",
-    "dompurify": "catalog:",
-    "nanoid": "catalog:",
     "sst": "catalog:",
-    "tsup": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
     "zustand": "catalog:"
@@ -56,7 +53,6 @@
   "private": true,
   "scripts": {
     "clean": "rimraf .turbo node_modules",
-    "lint": "oxlint --fix",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
@@ -65,6 +61,7 @@
   "dependencies": {
     "@carbon/documents": "workspace:*",
     "@carbon/env": "workspace:*",
+    "@carbon/errors": "workspace:*",
     "@carbon/kv": "workspace:*",
     "@carbon/lib": "workspace:*",
     "@carbon/logger": "workspace:*",

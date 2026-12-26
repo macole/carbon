@@ -5,24 +5,25 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { indirectPoolValidator } from "@carbon/ee/indirect-rates";
 import { requireFeature } from "@carbon/ee/plan.server";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { IndirectPoolForm } from "~/modules/accounting/ui/IndirectRates";
 import { path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "accounting.indirectPools": "Create"
-  });
+  const { companyId } = await authorize(
+    request,
+    Permissions.Accounting.IndirectPools.Create
+  );
 
   await requireFeature({
     request,
-    client,
     companyId,
     feature: "GOVERNMENT_CONTRACTING",
     redirectTo: path.to.indirectPools

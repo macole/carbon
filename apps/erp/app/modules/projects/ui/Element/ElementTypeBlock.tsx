@@ -5,7 +5,7 @@
 import { ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import { Input, Status } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { useMemo, useState } from "react";
@@ -14,7 +14,6 @@ import { z } from "zod";
 import { DateTime, EmployeeAvatar } from "~/components";
 import { Select } from "~/components/Form";
 import { usePercentFormatter, useQuantityFormatter } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   formatAllocation,
   PARAMETER_ITEM_UNIT_COST,
@@ -29,14 +28,15 @@ import {
   requirementVerificationMethods,
   type TestCaseVerdict,
   testCaseVerdicts
-} from "../../projects.models";
-import type { ProjectElementPage } from "../../projects.service";
+} from "~/modules/projects/projects.models";
+import type { ProjectElementPage } from "~/modules/projects/projects.service";
 import {
   useActiveChangeRequestId,
   withChangeRequest
-} from "../ChangeRequests/useActiveChangeRequest";
-import { useElementField } from "../Elements/ElementProperties";
-import { VerificationStatusText } from "../Elements/VerificationStatus";
+} from "~/modules/projects/ui/ChangeRequests/useActiveChangeRequest";
+import { useElementField } from "~/modules/projects/ui/Elements/ElementProperties";
+import { VerificationStatusText } from "~/modules/projects/ui/Elements/VerificationStatus";
+import { path } from "~/utils/path";
 import {
   PropertyCombobox,
   PropertyField,

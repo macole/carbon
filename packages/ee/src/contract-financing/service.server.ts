@@ -13,20 +13,19 @@
 // as liquidation.
 //
 // Reached only through `@carbon/ee/contract-financing.server` (`./server.ts`).
-// Spec: .ai/specs/2026-10-12-wbs-interop-and-contract-financing.md (Phase B)
 
-import type { Database } from "@carbon/database";
 import type { Kysely, KyselyDatabase, KyselyTx } from "@carbon/database/client";
 import {
   loadContractInvoiceIds,
   loadSalesInvoiceDocumentIds
 } from "@carbon/database/deposit-scope";
 import { toJson } from "@carbon/database/json";
-import { datetime } from "@carbon/utils";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { contractFinancingRequestStatus } from "@carbon/database/lifecycle";
+import { EntitlementError } from "@carbon/errors";
+import { datetime } from "@carbon/utils/datetime";
 import { sql } from "kysely";
 import type { z } from "zod";
-import { EntitlementError, requireEntitlement } from "../entitlements.server";
+import { requireEntitlement } from "../entitlements.server";
 import { companyHasFeature } from "../plan.server";
 import {
   buildPbpRequest,
@@ -47,7 +46,6 @@ import type {
 } from "./models";
 import type { ContractFinancingView, FinancingOverride } from "./types";
 
-type Client = SupabaseClient<Database>;
 type Db = Kysely<KyselyDatabase> | KyselyTx;
 
 const FEATURE = "GOVERNMENT_CONTRACTING" as const;
@@ -97,11 +95,10 @@ async function requireBaseCurrencyContract(db: Db, actor: Actor) {
 // --- Terms, rates and events ---------------------------------------------------
 
 export async function upsertContractFinancing(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & z.infer<typeof contractFinancingTermsValidator>
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   await requireBaseCurrencyContract(db, input);
 
   const existing = await db
@@ -160,11 +157,10 @@ export async function upsertContractFinancing(
 
 /** Adds a rate from a date on, as a contract modification does. */
 export async function addFinancingRate(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & z.infer<typeof contractFinancingRateValidator>
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   const terms = await db
     .selectFrom("customerContractFinancing")
     .select("financingMethod")
@@ -212,11 +208,10 @@ export async function addFinancingRate(
 }
 
 export async function upsertPbpEvent(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & z.infer<typeof pbpEventValidator>
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   const values = {
     sequence: input.sequence,
     eventCode: input.eventCode,
@@ -272,11 +267,10 @@ export async function upsertPbpEvent(
 
 /** Records an event as complete, with its evidence. */
 export async function completePbpEvent(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & z.infer<typeof pbpEventCompleteValidator>
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   await db
     .updateTable("performanceBasedPaymentEvent")
     .set({
@@ -720,11 +714,10 @@ async function progressPaymentLines(
 
 /** Creates a Draft request: an SF 1443, or a PBP request of the complete events. */
 export async function createFinancingRequest(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & z.infer<typeof financingRequestValidator>
 ): Promise<string> {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   if (input.costsThroughDate > input.requestDate) {
     throw new FinancingError("Costs through cannot be after the request date");
   }
@@ -884,7 +877,6 @@ async function loadRequest(db: Db, actor: Actor, requestId: string) {
  * beside the override, so a reviewer sees both.
  */
 export async function overrideRequestLine(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & {
     requestId: string;
@@ -893,7 +885,7 @@ export async function overrideRequestLine(
     reason?: string;
   }
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   await db.transaction().execute(async (trx) => {
     const request = await loadRequest(trx, input, input.requestId);
     if (request.status !== "Draft") {
@@ -961,11 +953,10 @@ export async function overrideRequestLine(
 
 /** Submits a Draft: it takes the next number of the contract's series. */
 export async function submitFinancingRequest(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & { requestId: string }
 ): Promise<number> {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   return db.transaction().execute(async (trx) => {
     const request = await loadRequest(trx, input, input.requestId);
     if (request.status !== "Draft") {
@@ -990,6 +981,11 @@ export async function submitFinancingRequest(
       })
       .where("id", "=", request.id)
       .where("companyId", "=", input.companyId)
+      .where(
+        "status",
+        "in",
+        contractFinancingRequestStatus.from("Submitted", ["Draft"])
+      )
       .execute();
     return Number(series.number);
   });
@@ -997,11 +993,10 @@ export async function submitFinancingRequest(
 
 /** Records what the contracting officer approved (SF 1443 line 27). */
 export async function approveFinancingRequest(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & { requestId: string; approvedAmount: number }
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   await db.transaction().execute(async (trx) => {
     const request = await loadRequest(trx, input, input.requestId);
     if (request.status !== "Submitted") {
@@ -1017,6 +1012,11 @@ export async function approveFinancingRequest(
       })
       .where("id", "=", request.id)
       .where("companyId", "=", input.companyId)
+      .where(
+        "status",
+        "in",
+        contractFinancingRequestStatus.from("Approved", ["Submitted"])
+      )
       .execute();
   });
 }
@@ -1026,11 +1026,10 @@ export async function approveFinancingRequest(
  * gap) or deletes a Draft, which has no number yet.
  */
 export async function withdrawFinancingRequest(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & { requestId: string }
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   await db.transaction().execute(async (trx) => {
     const request = await loadRequest(trx, input, input.requestId);
     if (request.status === "Draft") {
@@ -1055,17 +1054,21 @@ export async function withdrawFinancingRequest(
       })
       .where("id", "=", request.id)
       .where("companyId", "=", input.companyId)
+      .where(
+        "status",
+        "in",
+        contractFinancingRequestStatus.from("Withdrawn", ["Submitted"])
+      )
       .execute();
   });
 }
 
 /** Links the deposit payment that receives an Approved request. */
 export async function linkFinancingPayment(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: Actor & { requestId: string; paymentId: string }
 ) {
-  await requireEntitlement(client, input.companyId, FEATURE);
+  await requireEntitlement(input.companyId, FEATURE);
   await db.transaction().execute(async (trx) => {
     const request = await loadRequest(trx, input, input.requestId);
     if (request.status !== "Approved") {
@@ -1101,7 +1104,33 @@ export async function markFinancingRequestsPaid(
     })
     .where("paymentId", "=", input.paymentId)
     .where("companyId", "=", input.companyId)
-    .where("status", "=", "Approved")
+    .where(
+      "status",
+      "in",
+      contractFinancingRequestStatus.from("Paid", ["Approved"])
+    )
+    .execute();
+}
+
+/** A voided payment leaves the requests it paid owed again, for another payment. */
+export async function reopenFinancingRequests(
+  db: Kysely<KyselyDatabase>,
+  input: { companyId: string; paymentId: string; userId: string }
+) {
+  await db
+    .updateTable("contractFinancingRequest")
+    .set({
+      status: "Approved",
+      updatedBy: input.userId,
+      updatedAt: datetime.timestamp()
+    })
+    .where("paymentId", "=", input.paymentId)
+    .where("companyId", "=", input.companyId)
+    .where(
+      "status",
+      "in",
+      contractFinancingRequestStatus.from("Approved", ["Paid"])
+    )
     .execute();
 }
 
@@ -1111,11 +1140,10 @@ export async function markFinancingRequestsPaid(
  * feature, null.
  */
 export async function getExpectedLiquidation(
-  client: Client,
   db: Kysely<KyselyDatabase>,
   input: { companyId: string; salesInvoiceId: string }
 ): Promise<{ amount: number; customerContractId: string } | null> {
-  if (!(await companyHasFeature(client, input.companyId, { feature: FEATURE })))
+  if (!(await companyHasFeature(input.companyId, { feature: FEATURE })))
     return null;
   const documents = await loadSalesInvoiceDocumentIds(db, input.companyId, [
     input.salesInvoiceId

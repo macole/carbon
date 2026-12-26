@@ -5,6 +5,7 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { indirectRateEntryValidator } from "@carbon/ee/indirect-rates";
 import {
   getIndirectPools,
@@ -14,7 +15,7 @@ import {
 import { validationError, validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
 import { RecordOutlet, VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data, useLoaderData } from "react-router";
@@ -42,12 +43,15 @@ function parseFiscalYear(raw: string | null): number | null {
   return Number.isInteger(year) && year >= 1900 && year <= 9999 ? year : null;
 }
 
-// The page loads without a plan check: a gated company sees the upgrade
-// overlay. Every intent runs an operation, and the ee functions lock.
+/**
+ * The page loads without a plan check: a gated company sees the upgrade
+ * overlay. Every intent runs an operation, and the ee functions lock.
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "accounting.indirectRates": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Accounting.IndirectRates.View
+  );
 
   const { fiscalYear: currentFiscalYear, startMonth } =
     await getCurrentFiscalYear(client, companyId);
@@ -204,7 +208,7 @@ export default function IndirectRatesRoute() {
         onFiscalYearChange={(value) => setParams({ fiscalYear: value })}
         canTrueUp={canTrueUp}
         action={path.to.indirectRates}
-        isDisabled={!permissions.has({ "accounting.indirectRates": "Edit" })}
+        isDisabled={!permissions.has(Permissions.Accounting.IndirectRates.Edit)}
       />
       <RecordOutlet />
     </VStack>

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { useAction } from "@carbon/query";
 import {
   Button,
@@ -29,7 +30,7 @@ import {
   PopoverTrigger,
   toast
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { parseDate } from "@internationalized/date";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
@@ -47,33 +48,37 @@ import {
   LuUser
 } from "react-icons/lu";
 import { EmployeeAvatar } from "~/components";
+import Money from "~/components/Money";
 import {
   useCompanyToday,
   useCurrencyDecimals,
-  useCurrencyFormatter,
   useDateFormatter,
   usePermissions,
   useQuantityFormatter,
   useUser
 } from "~/hooks";
-import { getPriorityIcon } from "~/modules/quality/ui/Issue/IssueIcons";
-import { usePeople } from "~/stores";
-import { path } from "~/utils/path";
 import type {
   ProjectElementEditableField,
   ProjectElementPriority,
   ProjectStateGroup
-} from "../../projects.models";
+} from "~/modules/projects/projects.models";
 import {
   projectElementPriorities,
   projectStateGroups
-} from "../../projects.models";
-import type { ProjectLabel, ProjectMilestone, ProjectState } from "../../types";
+} from "~/modules/projects/projects.models";
+import type {
+  ProjectLabel,
+  ProjectMilestone,
+  ProjectState
+} from "~/modules/projects/types";
 import {
   useActiveChangeRequestId,
   withChangeRequest
-} from "../ChangeRequests/useActiveChangeRequest";
-import { StateIcon } from "../Project/StateIcon";
+} from "~/modules/projects/ui/ChangeRequests/useActiveChangeRequest";
+import { StateIcon } from "~/modules/projects/ui/Project/StateIcon";
+import { getPriorityIcon } from "~/modules/quality/ui/Issue/IssueIcons";
+import { usePeople } from "~/stores";
+import { path } from "~/utils/path";
 import { useElementRoutes } from "./ElementRoutes";
 
 // --- Saving one field ---------------------------------------------------------
@@ -562,7 +567,7 @@ export function useCreateProjectLabel() {
     onError: (data) =>
       toast.error(data.error?.message ?? t`Failed to create the label`)
   });
-  if (!permissions.has({ "projects.projects": "Create" })) return null;
+  if (!permissions.has(Permissions.Projects.Projects.Create)) return null;
   return (name: string, onCreated: (id: string) => void) => {
     onCreatedRef.current = onCreated;
     fetcher.submit(
@@ -934,7 +939,6 @@ export function NumberControl({
   const { company } = useUser();
   const currency = company.baseCurrencyCode;
   const decimals = useCurrencyDecimals(currency);
-  const formatMoney = useCurrencyFormatter();
   const formatQuantity = useQuantityFormatter();
 
   const isHours = field === "estimatedHours";
@@ -948,9 +952,11 @@ export function NumberControl({
           <Icon className="size-3 shrink-0" />
           {value !== null ? (
             <span className="whitespace-nowrap tabular-nums">
-              {isHours
-                ? t`${formatQuantity(value)} h`
-                : formatMoney.format(value)}
+              {isHours ? (
+                t`${formatQuantity(value)} h`
+              ) : (
+                <Money value={value} currency={currency} />
+              )}
             </span>
           ) : (
             isLabelled(variant) && <Placeholder>{label}</Placeholder>

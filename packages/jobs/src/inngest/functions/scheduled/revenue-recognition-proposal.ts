@@ -6,7 +6,7 @@ import { postingOrThrow } from "@carbon/api/postings.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { getCompanyTimeZone } from "@carbon/database";
 import type { KyselyDatabase } from "@carbon/database/client";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { parseDate } from "@internationalized/date";
 import type { Kysely } from "kysely";
 import { getJobDatabaseClient } from "../../../db";
@@ -25,7 +25,7 @@ export function priorMonthEnd(today: string): string {
  * The companies a proposal runs for: only those with an accounting cutover.
  * The synthesizers write rental accruals and contract revenue rows for any
  * company they are pointed at, and a company with no cutover cannot post the
- * run (.ai/specs/implemented/2026-10-08-accounting-cutover.md).
+ * run.
  *
  * One read: `company` joined to its settings. It enumerates `company`, never
  * `companyPlan` — that billing table is empty on every install where nobody
@@ -42,12 +42,15 @@ export function companiesToPropose(db: Kysely<KyselyDatabase>) {
 }
 
 export const revenueRecognitionProposalFunction = inngest.createFunction(
-  { id: "revenue-recognition-proposal", retries: 2 },
-  // Noon UTC on the 1st: every inhabited zone (UTC-11 … UTC+14) is already on
-  // the 1st or 2nd, so priorMonthEnd() names the month that just closed. At
-  // 06:00 UTC a Pacific-time company would still be on the last day of the
-  // prior month and be proposed a run for the month before that.
-  { cron: "0 12 1 * *" },
+  {
+    id: "revenue-recognition-proposal",
+    retries: 2,
+    // Noon UTC on the 1st: every inhabited zone (UTC-11 … UTC+14) is already on
+    // the 1st or 2nd, so priorMonthEnd() names the month that just closed. At
+    // 06:00 UTC a Pacific-time company would still be on the last day of the
+    // prior month and be proposed a run for the month before that.
+    triggers: { cron: "0 12 1 * *" }
+  },
   async ({ step, logger }) => {
     const serviceRole = getCarbonServiceRole();
     const scheduled = await step.run("find-companies", async () => {

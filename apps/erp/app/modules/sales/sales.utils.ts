@@ -4,26 +4,29 @@
 
 import type { Database, Json } from "@carbon/database";
 import type { PageGate } from "@carbon/database/access";
+import { Permissions } from "@carbon/database/access";
+import { invoiceLinePricing } from "@carbon/database/contract-schedule";
+import { equals, round } from "@carbon/database/precision";
+import type { TaxCodeInput } from "@carbon/database/tax-components";
+import {
+  type ValueEdits,
+  withoutLockedValueEdits
+} from "@carbon/documents/template";
 import { getFileExtension } from "@carbon/files";
-import type {
-  DefaultRentalRates,
-  LeasePaymentTerms,
-  RateUnit,
-  RentalBillingCycle,
-  ScopedRentalRate,
-  TaxCodeInput,
-  Timing
-} from "@carbon/utils";
+import type { LeasePaymentTerms, Timing } from "@carbon/utils/lessor-lease";
 import {
   classifyLessorLease,
   classifyRentalLine,
-  defaultRentalRates,
-  equals,
-  invoiceLinePricing,
   leasePaymentTerms,
-  rentalTermMonths,
-  round
-} from "@carbon/utils";
+  rentalTermMonths
+} from "@carbon/utils/lessor-lease";
+import type {
+  DefaultRentalRates,
+  RateUnit,
+  RentalBillingCycle,
+  ScopedRentalRate
+} from "@carbon/utils/rental-periods";
+import { defaultRentalRates } from "@carbon/utils/rental-periods";
 import {
   parseAbsolute,
   parseDate,
@@ -32,7 +35,7 @@ import {
 } from "@internationalized/date";
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import { chargedRateOr } from "../accounting/accounting.utils";
+import { chargedRateOr } from "~/modules/accounting/accounting.utils";
 import type {
   MatchedRule,
   PriceTraceStep,
@@ -59,7 +62,7 @@ export function getEffectiveDefaultMarkups(
   return enabled ? defaultMarkups : {};
 }
 
-// What a quote line price starts from when it is not the item's sale price.
+/** What a quote line price starts from when it is not the item's sale price. */
 export const QUOTE_BASE_PRICE_SOURCES = {
   costPlus: "Cost + Markup",
   supplier: "Supplier Price"
@@ -194,7 +197,7 @@ export function decideRecalcPricing(
   return { mode: "reprice", markups: effectiveDefaults };
 }
 
-// ── Lessor lease classification (spec §4) ──────────────────────────────────
+// ── Lessor lease classification ──────────────────────────────────
 // The shape activation stores on `rentalAgreementLine.classificationInputs`,
 // and the same shape computed here from the agreement terms for a Draft line,
 // so the line form and the Activate preview read one structure either way.
@@ -425,7 +428,7 @@ export type LeaseCommencementPreview = {
   sellingProfit: number;
 };
 
-/** The commencement journal of a Sale line (spec §4): Dr Net
+/** The commencement journal of a Sale line: Dr Net
  *  Investment NI, Dr COGS C − PVres, Cr Lease Revenue PVpay, Cr the unit at
  *  its carrying amount C. Balanced by construction. */
 export function leaseCommencementPreview(
@@ -528,6 +531,32 @@ export function rentalEquipmentStatus(
   return back > 0 ? "Returned" : null;
 }
 
+/** A Draft, or a Cancelled agreement with nothing behind it: cancelled before
+ *  activation, or cancelled after it with no units left. Cancelling an Active
+ *  agreement is refused once anything is on rent, sold, invoiced, recognized
+ *  or commenced as a sale (`cancelBlocker`), and it drops the units that
+ *  never left with their periods; what activation wrote hangs off those
+ *  units. `deleteRentalAgreement` checks the same rule. */
+export function canDeleteRentalAgreement(agreement: {
+  status: Database["public"]["Enums"]["rentalAgreementStatus"] | null;
+  activatedAt: string | null;
+  lineCount: number | null;
+}): boolean {
+  if (agreement.status === "Draft") return true;
+  if (agreement.status !== "Cancelled") return false;
+  return agreement.activatedAt === null || agreement.lineCount === 0;
+}
+
+/** A deposit or refund still on the books. A voided one holds nothing, so it
+ *  neither blocks a delete nor keeps a Draft cancellable. */
+export function holdsDeposit(
+  payments: {
+    status: Database["public"]["Enums"]["paymentStatus"] | null;
+  }[]
+): boolean {
+  return payments.some((payment) => payment.status !== "Voided");
+}
+
 /** The last Posted shipment that delivered the unit and the last Posted receipt that returned it. */
 export function rentalLineDocuments(
   lineId: string,
@@ -578,9 +607,11 @@ export function rentalLineDocuments(
   return { shipment, receipt };
 }
 
-// The surcharge one configuration price adds for a line's configuration: the
-// amount per unit of a numeric value (`value` null), else the amount when the
-// chosen value equals `value` (a list option, or "true" for a boolean).
+/**
+ * The surcharge one configuration price adds for a line's configuration: the
+ * amount per unit of a numeric value (`value` null), else the amount when the
+ * chosen value equals `value` (a list option, or "true" for a boolean).
+ */
 export function configurationSurcharge(
   price: PricingRuleConfigurationPrice,
   configuration: Record<string, unknown>
@@ -594,12 +625,14 @@ export function configurationSurcharge(
   return String(chosen) === price.value ? price.amount : 0;
 }
 
-// A signed per-unit surcharge for one configuration parameter value. `value`
-// is the list option (or "true" for a boolean); null prices a numeric
-// parameter per unit of its value. `label` is the parameter's label when the
-// rule was saved, so the price trace can name it without a lookup. Defined
-// here rather than in sales.models so the pricing engine (and its tests) stay
-// out of the models import graph; pricingRuleValidator reuses it.
+/**
+ * A signed per-unit surcharge for one configuration parameter value. `value`
+ * is the list option (or "true" for a boolean); null prices a numeric
+ * parameter per unit of its value. `label` is the parameter's label when the
+ * rule was saved, so the price trace can name it without a lookup. Defined
+ * here rather than in sales.models so the pricing engine (and its tests) stay
+ * out of the models import graph; pricingRuleValidator reuses it.
+ */
 export const pricingRuleConfigurationPriceValidator = z.object({
   key: z.string().min(1),
   value: z.string().nullable(),
@@ -625,8 +658,10 @@ type PricingRuleRow = Omit<MatchedRule, "configurationPrices"> & {
   configurationPrices: unknown;
 };
 
-// A `pricingRule` row as the engine reads it. Only a Configuration rule
-// carries configuration prices.
+/**
+ * A `pricingRule` row as the engine reads it. Only a Configuration rule
+ * carries configuration prices.
+ */
 export function toMatchedRule(row: PricingRuleRow): MatchedRule {
   return {
     id: row.id,
@@ -805,8 +840,10 @@ export function resolveJobConfiguration(
   };
 }
 
-// A stored line configuration (JSONB), or null when it is empty or not an
-// object.
+/**
+ * A stored line configuration (JSONB), or null when it is empty or not an
+ * object.
+ */
 export function asConfiguration(value: unknown): Configuration | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return Object.keys(value).length > 0 ? (value as Configuration) : null;
@@ -963,9 +1000,11 @@ export async function getDefaultRentalRates(
   return { data: result, error: null };
 }
 
-// Who a price override applies to: one customer, one customer type, or every
-// customer. A row with neither id applies to every customer, so writing one
-// must be asked for (`allCustomers`), never reached by leaving both ids out.
+/**
+ * Who a price override applies to: one customer, one customer type, or every
+ * customer. A row with neither id applies to every customer, so writing one
+ * must be asked for (`allCustomers`), never reached by leaving both ids out.
+ */
 export type PriceOverrideScope = {
   customerId?: string;
   customerTypeId?: string;
@@ -989,9 +1028,11 @@ export function priceOverrideScopeError(
   return null;
 }
 
-// The override scopes whose items a price list shows: the scope's own, and
-// the broader ones it inherits (a customer's type, then all customers), so
-// every item whose price differs for that scope is listed.
+/**
+ * The override scopes whose items a price list shows: the scope's own, and
+ * the broader ones it inherits (a customer's type, then all customers), so
+ * every item whose price differs for that scope is listed.
+ */
 export function priceListOverrideScopes(
   scope: PriceOverrideScope,
   customerTypeIdOfCustomer: string | null
@@ -1033,15 +1074,17 @@ export function customerPortalServesFile(path: string) {
   return CUSTOMER_PORTAL_FILE_TYPES.has(getFileExtension(fileName));
 }
 
-// Sales orders the portal never lists: not yet confirmed, or called off.
+/** Sales orders the portal never lists: not yet confirmed, or called off. */
 export const CUSTOMER_PORTAL_HIDDEN_ORDER_STATUSES = [
   "Draft",
   "Needs Approval",
   "Cancelled"
 ] as const;
 
-// A portal set to expire on a day stops working at the start of that day in
-// the company's timezone. A blank date stores no expiry.
+/**
+ * A portal set to expire on a day stops working at the start of that day in
+ * the company's timezone. A blank date stores no expiry.
+ */
 export function customerPortalExpiresAt(
   date: string | undefined,
   timeZone: string
@@ -1050,7 +1093,7 @@ export function customerPortalExpiresAt(
   return toZoned(parseDate(date), timeZone).toAbsoluteString();
 }
 
-// The day a stored expiry falls on in the company's timezone, for the form.
+/** The day a stored expiry falls on in the company's timezone, for the form. */
 export function customerPortalExpiryDate(
   expiresAt: string | null,
   timeZone: string
@@ -1072,8 +1115,10 @@ export function customerPortalExpired(
 
 export type CustomerPortalRefusal = "expired";
 
-// Why an open portal link must not be served, or null when it may be. Every
-// share route answers through this, so a new route cannot skip a check.
+/**
+ * Why an open portal link must not be served, or null when it may be. Every
+ * share route answers through this, so a new route cannot skip a check.
+ */
 export function customerPortalRefusal(
   portal: { expiresAt: string | null },
   nowInstant: string
@@ -1082,9 +1127,11 @@ export function customerPortalRefusal(
   return null;
 }
 
-// A new expiry that has already passed would make a link that never works.
-// Saving a portal whose stored expiry has passed, without changing it, is
-// allowed, so an expired portal can still be edited.
+/**
+ * A new expiry that has already passed would make a link that never works.
+ * Saving a portal whose stored expiry has passed, without changing it, is
+ * allowed, so an expired portal can still be edited.
+ */
 export function customerPortalExpiryRefused(
   expiresAt: string | null,
   storedExpiresAt: string | null,
@@ -1099,9 +1146,11 @@ export function customerPortalExpiryRefused(
   );
 }
 
-// The first day the Expires On picker offers: tomorrow in the company's
-// calendar, or the portal's own stored date when that has already passed, so
-// an expired portal can be edited without changing it.
+/**
+ * The first day the Expires On picker offers: tomorrow in the company's
+ * calendar, or the portal's own stored date when that has already passed, so
+ * an expired portal can be edited without changing it.
+ */
 export function customerPortalEarliestExpiry(
   companyToday: string,
   storedExpiresOn?: string
@@ -1113,10 +1162,10 @@ export function customerPortalEarliestExpiry(
 }
 
 /** `sales.createContractFromSalesOrder`: it marks the order's lines invoiced and makes a contract. */
-export const createContractFromSalesOrderPermission = {
-  "sales.salesOrders": "Edit",
-  "sales.serviceContracts": "Create"
-} satisfies PageGate;
+export const createContractFromSalesOrderPermission = Permissions.all(
+  Permissions.Sales.SalesOrders.Edit,
+  Permissions.Sales.ServiceContracts.Create
+) satisfies PageGate;
 
 type DeliveryDateStatus = Database["public"]["Enums"]["deliveryDateStatus"];
 type SalesOrderLineType = Database["public"]["Enums"]["salesOrderLineType"];
@@ -1126,6 +1175,26 @@ export const DELIVERY_CHECKED_LINE_TYPES: ReadonlySet<SalesOrderLineType> =
   new Set<SalesOrderLineType>(["Part", "Material", "Tool", "Consumable"]);
 type DeliveryDateConstraint =
   Database["public"]["Enums"]["deliveryDateConstraint"];
+
+/**
+ * Splits delivery checks into rounds that hold at most one check per item
+ * and location. The engine lets checks of one item and location in one call
+ * claim stock from each other, as the lines of one order do; a quote's
+ * quantity breaks are alternatives, so each must be checked alone. Pure.
+ */
+export function deliveryCheckRounds<
+  T extends { itemId: string | null; locationId: string | null }
+>(checks: T[]): T[][] {
+  const rounds: T[][] = [];
+  const countByKey = new Map<string, number>();
+  for (const check of checks) {
+    const key = `${check.itemId}:${check.locationId}`;
+    const round = countByKey.get(key) ?? 0;
+    countByKey.set(key, round + 1);
+    (rounds[round] ??= []).push(check);
+  }
+  return rounds;
+}
 
 export type StoredDeliveryDate = {
   deliveryDateStatus: DeliveryDateStatus | null;
@@ -1144,7 +1213,7 @@ export type DeliveryDateColumns = {
 
 /**
  * The columns one delivery date check writes on a sales order line, and
- * whether the write records a newly kept date (spec section 7):
+ * whether the write records a newly kept date:
  * 1. No result (the line is not checked): clear the result, keep who kept a
  *    date. Nothing is written when no result was stored either.
  * 2. Pending: the capacity check still runs; keep who kept a date.
@@ -1397,4 +1466,104 @@ export function contractInvoiceTotals(args: {
       taxPercents
     };
   });
+}
+
+/** One drafted invoice line, as the agreement's edit needs it. */
+export type RentalInvoiceEditLine = {
+  /** The invoice line's id: the key of its row in the invoice's edit. */
+  id: string;
+  rentalAgreementLineId: string | null;
+  rentalLineType: Database["public"]["Enums"]["rentalInvoiceLineType"] | null;
+  /** A rent line's period without its unit (`rentLinePeriodText`); null with
+   *  no period. */
+  periodText: string | null;
+};
+
+/** One line of a rental invoice that is not drafted yet, as its preview prints it. */
+export type RentalInvoicePreviewLine = RentalInvoiceEditLine & {
+  description: string;
+  unitPrice: number;
+  taxPercent: number;
+  taxCodeId: string | null;
+};
+
+/**
+ * The agreement edit's values as one drafted invoice prints them: each rent
+ * line of a unit with a saved row gets every value of that row. Changed wording
+ * prints the line's period (not its unit) below it, unless the row sets its own
+ * Line Details.
+ * The values the edit type locks, the invoice's dates among them, are dropped.
+ */
+export function rentalInvoiceValueEdits(
+  edits: ValueEdits | undefined,
+  lines: RentalInvoiceEditLine[]
+): ValueEdits {
+  const rows: Record<string, Record<string, string>> = {};
+  for (const line of lines) {
+    if (line.rentalLineType !== "Rent") continue;
+    const saved = edits?.rows?.[`line:${line.rentalAgreementLineId}`];
+    if (!saved) continue;
+    // The wording names the unit, so its details are the period alone; a line
+    // with no period (a Draft agreement's sample) gets none.
+    const period =
+      "line.description" in saved && !("line.details" in saved)
+        ? line.periodText
+        : null;
+    rows[`line:${line.id}`] = period
+      ? { ...saved, "line.details": period }
+      : saved;
+  }
+  return withoutLockedValueEdits("rentalAgreementInvoice", {
+    document: edits?.document,
+    rows
+  });
+}
+
+/** Where the dialog starts: 1 while a Pending period is left, else 0 (the
+ *  due charges alone). A unit treated as a sale is never invoiced early, so
+ *  its periods do not count. */
+export function initialInvoicePeriods(
+  lines: { id: string | null; lessorClassification: string | null }[],
+  periods: {
+    status: string | null;
+    isAdjustment: boolean | null;
+    rentalAgreementLineId: string | null;
+  }[]
+): number {
+  const saleLineIds = new Set(
+    lines
+      .filter((line) => line.lessorClassification === "Sale")
+      .map((line) => line.id)
+  );
+  const hasPendingPeriod = periods.some(
+    (period) =>
+      period.status === "Pending" &&
+      !period.isAdjustment &&
+      !saleLineIds.has(period.rentalAgreementLineId)
+  );
+  return hasPendingPeriod ? 1 : 0;
+}
+
+/**
+ * The refusal for confirming a service contract whose first unbilled day is
+ * more than a year before `today`: confirming invoices every period since then
+ * at once, so a mistyped start year drafts hundreds of invoices. A contract
+ * invoiced elsewhere before sets Billed Through to move that day.
+ *
+ * @returns The message, or null when the contract may be confirmed.
+ */
+export function contractBackBillingRefusal(args: {
+  startDate: string;
+  billedThrough: string | null;
+  today: string;
+}): string | null {
+  const firstUnbilled = args.billedThrough
+    ? parseDate(args.billedThrough).add({ days: 1 })
+    : parseDate(args.startDate);
+  if (
+    firstUnbilled.compare(parseDate(args.today).subtract({ years: 1 })) >= 0
+  ) {
+    return null;
+  }
+  return `Confirming would invoice every billing period from ${firstUnbilled.toString()} to today at once. Correct the start date, or set Billed Through to the last day already invoiced.`;
 }

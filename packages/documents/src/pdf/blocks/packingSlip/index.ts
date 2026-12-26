@@ -7,6 +7,8 @@ export type {
   BlockRenderer,
   PackingSlipData,
   PackingSlipDocumentType,
-  PackingSlipRentalUnit
+  PackingSlipItemFacts,
+  PackingSlipRentalUnit,
+  PackingSlipTrackedEntity
 } from "./types";
 export { buildPackingSlipVars } from "./vars";

@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -18,6 +19,7 @@ import {
   DropdownMenuIcon,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  ErrorReason,
   HStack,
   IconButton,
   MENU_ITEM_SHORTCUTS,
@@ -34,12 +36,9 @@ import {
   Tr,
   toast
 } from "@carbon/react";
-import {
-  datetime,
-  fromLocalDateTime,
-  redirect,
-  toLocalDateTime
-} from "@carbon/utils";
+import { fromLocalDateTime, toLocalDateTime } from "@carbon/utils/date";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { CalendarDateTime } from "@internationalized/date";
 import {
   getDayOfWeek,
@@ -107,9 +106,10 @@ function formatDay(dateStr: string, locale: string) {
 }
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, api } = await authorize(request, {
-    "people.employees": "View"
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    Permissions.People.Employees.View
+  );
 
   const { personId } = params;
   if (!personId) throw new Error("Could not find personId");
@@ -162,9 +162,21 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     saturday: boolean;
   } | null;
 
+  // Both reads share the Timecards gate, so a refused caller is told which pages it needs.
+  const needsAccess =
+    entries.error?.category === "forbidden"
+      ? (entries.error.reason ?? null)
+      : null;
+  if (!needsAccess && (entries.error || openEntry.error)) {
+    throw new Error("Failed to load the time cards", {
+      cause: entries.error ?? openEntry.error
+    });
+  }
+
   return {
+    needsAccess,
     entries: entries.data ?? [],
-    openEntry: openEntry.data,
+    openEntry: openEntry.data ?? null,
     weekOffset,
     weekStart,
     weekEnd,
@@ -260,6 +272,23 @@ function getShiftTimesForDate(
 }
 
 export default function PersonTimecardRoute() {
+  const { needsAccess } = useLoaderData<typeof loader>();
+  if (!needsAccess) return <PersonTimecards />;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <Trans>Timecards</Trans>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="text-sm text-muted-foreground">
+        <ErrorReason reason={needsAccess} />
+      </CardContent>
+    </Card>
+  );
+}
+
+function PersonTimecards() {
   const { t } = useLingui();
   const { locale } = useLocale();
   const { formatDate } = useDateFormatter();
@@ -390,10 +419,14 @@ export default function PersonTimecardRoute() {
         </HStack>
         {openEntry && (
           <Badge variant="green" className="w-fit">
-            <Trans>
-              Clocked in since{" "}
-              <DateTime value={openEntry.clockIn} variant="time" />
-            </Trans>
+            {/* One inline run: in the badge's flex box, text beside an element
+                loses its trailing space ("since7:38 AM"). */}
+            <span>
+              <Trans>
+                Clocked in since{" "}
+                <DateTime value={openEntry.clockIn} variant="time" />
+              </Trans>
+            </span>
           </Badge>
         )}
       </CardHeader>
@@ -442,9 +475,9 @@ export default function PersonTimecardRoute() {
         <TableBase className="table-fixed w-full max-md:table-auto max-md:min-w-[36rem]">
           <colgroup>
             <col className="w-[16%]" />
-            <col className="w-[28%]" />
-            <col className="w-[28%]" />
-            <col className="w-[12%]" />
+            <col className="w-[27%]" />
+            <col className="w-[27%]" />
+            <col className="w-[14%]" />
             <col className="w-[16%]" />
           </colgroup>
           <Thead>
@@ -653,7 +686,7 @@ export default function PersonTimecardRoute() {
                         </Badge>
                       )}
                     </Td>
-                    <Td className="text-center">
+                    <Td className="text-center whitespace-nowrap">
                       {formatDuration(entry.clockIn, entry.clockOut)}
                     </Td>
                     <Td className="text-right">

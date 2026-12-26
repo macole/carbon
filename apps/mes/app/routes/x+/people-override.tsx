@@ -6,10 +6,12 @@ import { assertIsPost } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { setPeopleOverride } from "~/services/people.server";
+import { setPeopleOverride } from "#/services/people.server";
 
-// Dismisses the people-assignment station default for the given date (session
-// cookie); the operations loader stops defaulting the work-center filter.
+/**
+ * Dismisses the people-assignment station default for the given date (session
+ * cookie); the operations loader stops defaulting the work-center filter.
+ */
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
   await authorize(request, {});

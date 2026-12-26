@@ -6,7 +6,7 @@ import { authorize } from "@carbon/auth/auth.server";
 import { getLogger } from "@carbon/logger";
 import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { searchRequestCatalog } from "~/services/material-request.service";
+import { searchRequestCatalog } from "#/services/material-request.service";
 
 const logger = getLogger("mes", "material-request-catalog");
 
@@ -22,5 +22,5 @@ export async function loader({ request }: LoaderFunctionArgs) {
     });
     return data({ items: [] }, 500);
   }
-  return { items: items.data };
+  return { items: items.data ?? [] };
 }

@@ -6,6 +6,7 @@ import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import type { Database } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
 import { storage } from "@carbon/files";
 import type { JSONContent } from "@carbon/react";
 import {
@@ -15,7 +16,8 @@ import {
   RecordOutlet,
   VStack
 } from "@carbon/react";
-import { isServiceJobLocked, redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
+import { isServiceJobLocked } from "@carbon/utils/service-job";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -54,9 +56,10 @@ async function getServiceJobFiles(
 }
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api, client, companyId } = await authorize(request, {
-    "service.jobs": "View"
-  });
+  const { api, client, companyId } = await authorize(
+    request,
+    Permissions.Service.Jobs.View
+  );
 
   const { jobId } = params;
   if (!jobId) throw new Error("Could not find jobId");

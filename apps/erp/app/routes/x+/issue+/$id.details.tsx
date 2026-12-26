@@ -5,10 +5,11 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
 import { Spinner, VStack } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import { Suspense } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -34,9 +35,9 @@ import { requireUnlocked } from "~/utils/lockedGuard.server";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, api } = await authorize(
+  const { client, api, companyId } = await authorize(
     request,
-    { "quality.issues": "View" },
+    Permissions.Quality.Issues.View,
     { bypassRls: true }
   );
 
@@ -53,6 +54,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     throw new Error(nonConformance.error.message);
   }
 
+  // bypassRls makes the service-role client, so the URL id is only proven to
+  // name a row, not one in the caller's company. Mirror the parent issue
+  // loader and reject a row from another company before returning it.
+  if (nonConformance.data.companyId !== companyId) {
+    throw redirect(path.to.issues);
+  }
+
   return {
     nonConformance: nonConformance.data,
     actionTasks: api.quality.getIssueActionTasks({ id }),
@@ -62,16 +70,18 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "quality.issues": "Edit"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Quality.Issues.Edit
+  );
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
 
-  const { client: viewClient } = await authorize(request, {
-    "quality.issues": "View"
-  });
+  const { client: viewClient } = await authorize(
+    request,
+    Permissions.Quality.Issues.View
+  );
   const issue = await getIssue(viewClient, id);
   await requireUnlocked({
     request,

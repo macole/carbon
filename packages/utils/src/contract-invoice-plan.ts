@@ -4,14 +4,11 @@
 
 // Which drafted contract invoices a person must review before invoice
 // automation posts them. Pure, so the generator and its tests agree.
-// Spec: `.ai/specs/implemented/2026-09-22-revenue-recognition-rentals-and-contracts.md` Part III
 
 import {
   type InvoiceAutomation,
   rentalHoldRebill
 } from "./rental-invoice-plan";
-
-export { rentalHoldRebill as recurringHoldRebill } from "./rental-invoice-plan";
 
 export const CONTRACT_HOLD_ADJUSTMENT =
   "Includes a credit for a contract change";

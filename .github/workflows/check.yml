@@ -1,136 +1,238 @@
 name: Checks
 
-# Pull requests only: a merge to main already passed these on its PR, and a
-# push to main goes straight to Build images.
+# Pull requests, each checking what its change affects (`--affected`). A merge
+# to main runs nothing: its pull request passed these. Each night main runs
+# Lint, Typecheck and Test in full, unless main has not changed since the night
+# before. That catches what `--affected` missed and what two pull requests
+# break only together, and saves Turborepo's cache for main, the one cache
+# besides its own a pull request can restore. A night that fails can be
+# posted to Slack (nightly-alert.yml).
 on:
   pull_request:
     branches: [main]
+    # ready_for_review: "Working files" below only runs on a ready pull request.
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on main is not cancelled: only a finished run saves its cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Three jobs that need the workspace installed, started together: a job is a
+env:
+  # Each run saves a copy of the cache it restored, so what no run still writes
+  # has to leave it.
+  TURBO_CACHE_MAX_AGE: 7d
+  # What `--affected` compares: HEAD is the pull request merged into its base,
+  # and the checkout's depth 2 keeps that base (HEAD^1). A task runs when a file
+  # its `inputs` match changed, in its package or one it depends on
+  # (futureFlags.affectedUsingTaskInputs in turbo.json); a change to a root file
+  # such as package.json or turbo.json runs every task.
+  TURBO_SCM_BASE: HEAD^1
+  TURBO_SCM_HEAD: HEAD
+
+# Four jobs that need the workspace installed, started together: a job is a
 # fresh runner, and its setup (about a minute) cost more than most checks.
 # Test is the longest, so nothing waits in front of it.
 jobs:
+  # The night's run, when main has not changed since the last one tested it,
+  # has nothing to check: every job below is skipped.
+  nightly:
+    name: Anything to check tonight
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.changed.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: .github/scripts/nightly-changed.sh check.yml >> "$GITHUB_OUTPUT"
+
   lint:
     name: Lint
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     steps:
       # These jobs run the pull request's code, so the token is not left in
-      # .git/config for it to read. The one later git call (Guarded code's
-      # fetch of the base branch) reads the public repo, so needs no token.
+      # .git/config for it to read.
+      # HEAD is the pull request merged into its base; depth 2 keeps that base
+      # (HEAD^1), which Guarded code diffs against.
       - &checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - &pnpm
-        uses: pnpm/action-setup@v6
-      # No pnpm store cache: it is keyed on the lockfile, as node_modules
-      # below is, so it only ever restored what node_modules already had.
-      - &node
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-      # Restore only: Dependency cache (dependency-cache.yml) saves it on
-      # main, where every pull request can read it. A changed lockfile
-      # restores the newest copy, and the install adds the difference.
-      - &node-modules
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            node_modules
-            apps/*/node_modules
-            docs/node_modules
-            packages/*/node_modules
-          key: node-modules-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            node-modules-
-      # Turborepo's local cache, carried between runs: the postinstall
-      # (fonts), the MCP manifest, typecheck and test restore instead of
-      # re-running for packages whose inputs did not change. Keyed per job so
-      # each job saves its own tasks; it only ever grows, so bump the prefix
-      # to reset it.
-      - &turbo
-        uses: actions/cache@v6
-        with:
-          path: .turbo/cache
-          key: turbo-v1-${{ github.job }}-${{ github.sha }}
-          restore-keys: |
-            turbo-v1-${{ github.job }}-
+          fetch-depth: 2
+      # None of the three reads what another writes.
+      - &setup
+        parallel:
+          - uses: pnpm/action-setup@v6
+          # No cache of the pnpm store or node_modules, here or in the other pull
+          # request workflows: restoring one takes as long as downloading it.
+          - uses: actions/setup-node@v7
+            with:
+              node-version-file: .nvmrc
+              package-manager-cache: false
+          # Turborepo's local cache, carried between runs: the postinstall
+          # (fonts), the MCP manifest, typecheck and test restore instead of
+          # re-running for packages whose inputs did not change. Keyed per job
+          # so each job saves its own tasks. The slash ends the job's name: a
+          # restore key matches by prefix, so `test-` also takes `test-weight-`.
+          - uses: actions/cache@v6
+            with:
+              path: .turbo/cache
+              key: turbo-v1-${{ github.job }}/${{ github.sha }}
+              restore-keys: |
+                turbo-v1-${{ github.job }}/
       # Always install so the postinstall generates the gitignored font data.
       - &install
         run: pnpm install --frozen-lockfile
 
+      # One after another: they share the runner's 4 cores, so together they
+      # finish no sooner.
       - run: pnpm exec oxlint
       - run: pnpm exec oxfmt --check
       - name: Conformance checks
+        run: pnpm --filter @carbon/checks gate
+      # .ai/ holds one person's specs, plans and run logs and is git-ignored, so
+      # a file arrives from it only by `git add -f` or from a branch older than
+      # that. A draft may still carry one; a ready pull request may not.
+      # HEAD^1 is the base (see the checkout above).
+      - name: Working files
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft }}
         run: |
-          pnpm --filter @carbon/config build
-          pnpm --filter @carbon/checks exec vitest run src/run.test.ts
+          added=$(git diff --name-only --diff-filter=A HEAD^1 HEAD -- .ai)
+          if [ -n "$added" ]; then
+            echo "::error::This pull request adds files under .ai/, which is git-ignored. Copy what a reviewer needs into the PR body, then remove them (git rm --cached):"
+            echo "$added"
+            exit 1
+          fi
       # A warning, never a failure: when the pull request changes a
-      # race-protected function (packages/checks/guarded-code.json), it names
-      # the database tests that prove its fix. The checkout is one commit
-      # deep, so the base branch is fetched to diff against.
+      # race-protected function (ci/checks/guarded-code.json), it names
+      # the database tests that prove its fix.
       - name: Guarded code
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags --depth=200 origin "$BASE_REF"
-          pnpm --filter @carbon/checks guarded-code "origin/$BASE_REF"
-      - name: Lingui
-        if: ${{ !cancelled() }}
-        run: pnpm run lingui:check
-      # Validate the committed record before Catalog can restore or rewrite it.
-      - name: Manifest digest
+        run: pnpm --filter @carbon/checks guarded-code HEAD^1
+      # The published operations' contract (BACKWARD_COMPATIBILITY.md): one
+      # line per operation, its name, input and response hashes and
+      # permission. Generated, never committed: the job summary lists the
+      # lines this pull request changes against its base, for review. The
+      # base's is generated only when the pull request changes what
+      # generate:mcp reads (its inputs in turbo.json). A base whose contract
+      # does not generate is main's fault, so it costs only the list; this
+      # pull request's own must generate. Built here, not restored from
+      # Turborepo's cache, and last for this pull request: Catalog reads the
+      # manifest it writes.
+      - name: API contract changes
         if: ${{ !cancelled() }}
         run: |
           digest=apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
-          if ! git cat-file -e "HEAD:$digest"; then
-            echo "::error::The API manifest digest must be committed. Run pnpm generate:mcp and commit $digest." >&2
-            exit 1
+          base="$RUNNER_TEMP/base-digest.json"
+          affected=$(pnpm --silent exec turbo run generate:mcp --affected --dry=json | jq '.tasks | length')
+          if [ "$affected" != 0 ]; then
+            head=$(git rev-parse HEAD)
+            git checkout --quiet --detach HEAD^1
+            if pnpm --silent run generate:mcp > /dev/null; then
+              cp "$digest" "$base"
+            else
+              echo "::warning::The base's API contract does not generate, so this pull request's changes to it are not listed."
+            fi
+            git checkout --quiet --force --detach "$head"
           fi
-          pnpm run check:manifest
+          pnpm run generate:mcp
+          if [ -f "$base" ] && ! diff -q "$base" "$digest" > /dev/null; then
+            {
+              echo "### API contract changes"
+              echo "Each published operation this pull request adds, removes or changes (\`tool-manifest.digest.json\`, from \`pnpm generate:mcp\`):"
+              echo '```diff'
+              diff "$base" "$digest" | grep -E '^[<>]' | sed 's/^</-/; s/^>/+/'
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::This pull request changes the API contract: the job summary lists each operation."
+          fi
       - name: Catalog
         if: ${{ !cancelled() }}
-        run: pnpm run check:workflow-catalog
+        run: pnpm exec oxnode scripts/check-workflow-catalog.ts
       - name: Audit
         if: ${{ !cancelled() }}
         run: pnpm audit --audit-level=critical
 
   typecheck:
     name: Typecheck
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - *checkout
-      - *pnpm
-      - *node
-      - *node-modules
-      - *turbo
+      - *setup
       - *install
       - run: pnpm run typegen
-      - run: pnpm run typecheck
+      # The docs site is the Docs workflow's (docs.yml); the ERP has its own job.
+      # Nightly, everything: the cache it saves is what pull requests restore.
+      - run: pnpm run typecheck --filter='!docs' --filter='!erp' ${{ github.event_name == 'pull_request' && '--affected' || '' }}
+
+  # The ERP's typecheck on a runner of its own: beside the tests typecheck the
+  # two need about 14 GB of the runner's 16, and heavy-lock, which made them
+  # take turns, does nothing in CI.
+  typecheck-erp:
+    name: Typecheck (ERP)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: pnpm run typegen
+      - run: pnpm exec turbo run typecheck --filter=erp ${{ github.event_name == 'pull_request' && '--affected' || '' }}
 
   test:
     name: Test
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - *checkout
-      - *pnpm
-      - *node
-      - *node-modules
-      - *turbo
+      - *setup
       - *install
-      - run: pnpm test
+      - run: pnpm test ${{ github.event_name == 'pull_request' && '--affected' || '' }}
+
+  # A unit test the pull request adds must catch a mistake no other test does:
+  # mutants of the code it uses run until one only it catches, and a new test
+  # that catches none, or only what another test catches, fails.
+  # HEAD^1 is the base (see the checkout in Lint). Its own runner: one Vitest
+  # instance per package runs every mutant, served from memory.
+  test-weight:
+    name: Test weight
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    # The check stops itself at 240 s (--budget); this catches a hang.
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: pnpm --filter @carbon/checks test-weight HEAD^1
 
   edge-functions:
     name: Edge Functions
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -162,7 +264,7 @@ jobs:
     name: Label
     needs: [lint, typecheck, test, edge-functions]
     if: >-
-      !cancelled() &&
+      !cancelled() && github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5

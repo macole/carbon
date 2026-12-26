@@ -10,6 +10,8 @@ import { SAMPLE_JOB_TRAVELER } from "./jobTraveler.samples";
 import JobTravelerPDF from "./JobTravelerPDF";
 import { SAMPLE_PACKING_SLIP } from "./packingSlip.samples";
 import PackingSlipPDF from "./PackingSlipPDF";
+import { SAMPLE_PRODUCTION_RECORD } from "./productionRecord.samples";
+import ProductionRecordPDF from "./ProductionRecordPDF";
 import ProductLabelPDF from "./ProductLabelPDF";
 import { SAMPLE_PURCHASE_ORDER } from "./purchaseOrder.samples";
 import PurchaseOrderPDF from "./PurchaseOrderPDF";
@@ -25,6 +27,8 @@ import SalesOrderPDF from "./SalesOrderPDF";
 import { SAMPLE_SALES_RETURN_ORDER } from "./salesReturnOrder.samples";
 import SalesReturnOrderPDF from "./SalesReturnOrderPDF";
 import { SAMPLE_SALES_INVOICE } from "./samples";
+import { SAMPLE_SERVICE_JOB_ESTIMATE } from "./serviceJobEstimate.samples";
+import ServiceJobEstimatePDF from "./ServiceJobEstimatePDF";
 import { SAMPLE_STOCK_TRANSFER } from "./stockTransfer.samples";
 import StockTransferPDF from "./StockTransferPDF";
 import { SAMPLE_TRACKING_LABEL } from "./trackingLabel.samples";
@@ -42,6 +46,10 @@ export const DOCUMENT_PDFS: Record<DocumentTemplateType, PreviewEntry> = {
   salesReturnOrder: {
     Component: SalesReturnOrderPDF,
     sample: SAMPLE_SALES_RETURN_ORDER
+  },
+  serviceJobEstimate: {
+    Component: ServiceJobEstimatePDF,
+    sample: SAMPLE_SERVICE_JOB_ESTIMATE
   },
   purchaseOrder: {
     Component: PurchaseOrderPDF,
@@ -64,6 +72,10 @@ export const DOCUMENT_PDFS: Record<DocumentTemplateType, PreviewEntry> = {
   jobTraveler: {
     Component: JobTravelerPDF,
     sample: SAMPLE_JOB_TRAVELER
+  },
+  productionRecord: {
+    Component: ProductionRecordPDF,
+    sample: SAMPLE_PRODUCTION_RECORD
   },
   issue: { Component: IssuePDF, sample: SAMPLE_ISSUE },
   trackingLabel: {

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -16,7 +17,8 @@ import {
   toast,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import {
@@ -29,8 +31,8 @@ import {
   TextArea
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
+import { serviceJobTimeValidator } from "~/modules/service/service.models";
 import { path } from "~/utils/path";
-import { serviceJobTimeValidator } from "../../service.models";
 
 type ServiceJobTimeFormProps = {
   initialValues: z.infer<typeof serviceJobTimeValidator>;
@@ -53,7 +55,8 @@ const ServiceJobTimeForm = ({
   const { t } = useLingui();
   const permissions = usePermissions();
   const isEditing = !!initialValues.id;
-  const isDisabled = isLocked || !permissions.has({ "service.jobs": "Edit" });
+  const isDisabled =
+    isLocked || !permissions.has(Permissions.Service.Jobs.Edit);
 
   // A route sends a service function's result as `{ data, error }`.
   const fetcher = useAction<{ data: { warning?: string | null } | null }>({
@@ -74,6 +77,7 @@ const ServiceJobTimeForm = ({
       <DrawerContent>
         <ValidatedForm
           defaultValues={initialValues}
+          data-testid={getTestId("form", "serviceJob.time")}
           validator={serviceJobTimeValidator}
           method="post"
           action={

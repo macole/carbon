@@ -11,9 +11,10 @@ import {
 } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
 import { useCompanySettings } from "~/hooks";
@@ -21,13 +22,15 @@ import {
   SUPPLIER_CONTACT_EMAIL_REQUIRED,
   supplierContactValidator
 } from "~/modules/purchasing/purchasing.models";
-import { updateSupplierContact } from "~/modules/purchasing/purchasing.service";
 import SupplierContactForm from "~/modules/purchasing/ui/Supplier/SupplierContactForm";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "purchasing.suppliers": "View" });
+  const { api } = await authorize(
+    request,
+    Permissions.Purchasing.Suppliers.View
+  );
 
   const { supplierId, supplierContactId } = params;
   if (!supplierId) throw notFound("supplierId not found");
@@ -53,9 +56,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await authorize(request, {
-    "purchasing.suppliers": "Edit"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Purchasing.Suppliers.Edit
+  );
 
   const { supplierId, supplierContactId } = params;
   if (!supplierId) throw notFound("supplierId not found");
@@ -78,9 +82,9 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (contactId === undefined)
     throw badRequest("contactId is undefined from form data");
 
-  const update = await updateSupplierContact(client, {
-    companyId,
+  const update = await api.purchasing.updateSupplierContact({
     contactId,
+    supplierContactId,
     contact,
     supplierLocationId,
     customFields: setCustomFields(formData)

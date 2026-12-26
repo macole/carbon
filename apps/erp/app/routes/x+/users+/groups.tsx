@@ -5,6 +5,7 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { RecordOutlet, VStack } from "@carbon/react";
 import { msg } from "@lingui/core/macro";
 import { arrayToTree } from "performant-array-to-tree";
@@ -23,19 +24,17 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "users.groups": "View" });
+  const { api } = await authorize(request, Permissions.Users.Groups.View);
 
   const url = new URL(request.url);
   const searchParams = new URLSearchParams(url.search);
   const search = searchParams.get("search");
-  const uid = searchParams.get("uid");
   const { sorts, filters } = getGenericQueryFilters(searchParams);
 
   // The list is a tree (`arrayToTree`), and a page cut can split a group from
   // its parent, so it loads once: the first SINGLE_LOAD_LIMIT groups.
   const groups = await api.users.getGroups({
     search,
-    uid,
     limit: SINGLE_LOAD_LIMIT,
     offset: 0,
     sorts,

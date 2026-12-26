@@ -10,8 +10,8 @@ import type { CSSProperties } from "react";
 import { memo, useState } from "react";
 import { LuPencil } from "react-icons/lu";
 import type { EditableTableCellComponent } from "~/components/Editable";
+import { getAccessorKey, getColumnLabel } from "~/components/Table/utils";
 import { useMovingCellRef } from "~/hooks";
-import { getAccessorKey, getColumnLabel } from "../utils";
 import { CellContent } from "./CellContent";
 
 const logger = getLogger("erp", "cell");
@@ -138,7 +138,8 @@ const Cell = <T extends object>({
             : null}
         </div>
       ) : (
-        <div ref={ref}>
+        // Ellipsis on the text's own box; the padding keeps focus rings unclipped.
+        <div ref={ref} className="-m-1.5 truncate p-1.5">
           <CellContent cell={cell} />
           {showEditAffordance && (
             <LuPencil

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Checkbox,
   MENU_ITEM_SHORTCUTS,
@@ -21,15 +22,16 @@ import {
 } from "react-icons/lu";
 import { useNavigate } from "react-router";
 import { Empty, Hyperlink, New, Table } from "~/components";
+import Money from "~/components/Money";
 import {
   useCompanyToday,
-  useCurrencyFormatter,
   usePermissions,
-  useUrlParams
+  useUrlParams,
+  useBaseCurrency
 } from "~/hooks";
+import type { LaborCategory } from "~/modules/projects/types";
+import { useRdActivityRoleLabels } from "~/modules/projects/ui/RdTax/useRdTaxLabels";
 import { path } from "~/utils/path";
-import type { LaborCategory } from "../../types";
-import { useRdActivityRoleLabels } from "../RdTax/useRdTaxLabels";
 
 type LaborCategoryRow = LaborCategory & {
   rates?: {
@@ -62,7 +64,7 @@ const LaborCategoriesTable = memo(
     const navigate = useNavigate();
     const permissions = usePermissions();
     const today = useCompanyToday();
-    const formatRate = useCurrencyFormatter({ rate: true });
+    const baseCurrency = useBaseCurrency();
     const roleLabels = useRdActivityRoleLabels();
 
     const columns = useMemo<ColumnDef<LaborCategoryRow>[]>(
@@ -81,7 +83,7 @@ const LaborCategoriesTable = memo(
           accessorKey: "description",
           header: t`Description`,
           cell: ({ row }) => (
-            <span className="line-clamp-1">
+            <span className="block truncate">
               {row.original.description ?? ""}
             </span>
           ),
@@ -94,7 +96,11 @@ const LaborCategoriesTable = memo(
             const rate = currentRate(row.original, today);
             return rate ? (
               <span className="tabular-nums">
-                {formatRate.format(Number(rate.costRate))}
+                <Money
+                  value={Number(rate.costRate)}
+                  currency={baseCurrency}
+                  rate
+                />
               </span>
             ) : (
               <span className="text-muted-foreground">—</span>
@@ -114,7 +120,7 @@ const LaborCategoriesTable = memo(
               <span className="text-muted-foreground">—</span>
             ) : (
               <span className="tabular-nums">
-                {formatRate.format(Number(billRate))}
+                <Money value={Number(billRate)} currency={baseCurrency} rate />
               </span>
             );
           },
@@ -145,14 +151,14 @@ const LaborCategoriesTable = memo(
           meta: { icon: <LuCheck /> }
         }
       ],
-      [t, today, formatRate, roleLabels]
+      [t, today, roleLabels, baseCurrency]
     );
 
     const renderContextMenu = useCallback(
       (row: LaborCategoryRow) => (
         <MenuItem
           shortcut={MENU_ITEM_SHORTCUTS.edit}
-          disabled={!permissions.has({ "projects.laborCategories": "Edit" })}
+          disabled={!permissions.has(Permissions.Projects.LaborCategories.Edit)}
           onClick={() => navigate(path.to.laborCategory(row.id))}
         >
           <MenuIcon icon={<LuPencil />} />
@@ -168,7 +174,7 @@ const LaborCategoriesTable = memo(
         columns={columns}
         count={count}
         primaryAction={
-          permissions.has({ "projects.laborCategories": "Create" }) && (
+          permissions.has(Permissions.Projects.LaborCategories.Create) && (
             <New label={t`Labor Category`} to={path.to.newLaborCategory} />
           )
         }

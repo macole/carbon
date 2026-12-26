@@ -2,7 +2,7 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
-import { equals, round } from "@carbon/utils";
+import { equals, round } from "@carbon/database/precision";
 import { CalendarDate, endOfMonth } from "@internationalized/date";
 import {
   BASE_TYPE_BUCKETS,
@@ -15,7 +15,6 @@ import {
 // The pure indirect rate engine (Government Contracting Phase 5b). It reads
 // nothing: the loaders in `loaders.server.ts` build its input, and the runs in
 // `service.server.ts` write its output.
-// Plan: .ai/plans/2026-10-09-government-contracting-phase-5b.md (B2–B4, B7)
 
 export type PoolDef = {
   id: string;
@@ -36,7 +35,7 @@ export type PoolMapping = {
   role: "Cost" | "Base";
 };
 
-// YTD, debit-positive. dims holds the line's value per mapped dimension id.
+/** YTD, debit-positive. dims holds the line's value per mapped dimension id. */
 export type GlCell = {
   accountId: string;
   dims: Record<string, string>;
@@ -46,7 +45,9 @@ export type GlCell = {
 
 export type BurdenedCostObjective = (typeof BURDENED_COST_OBJECTIVES)[number];
 
-// YTD project ledger cost by objective and bucket. A LaborHours cell carries hours in amount.
+/**
+ * YTD project ledger cost by objective and bucket. A LaborHours cell carries hours in amount.
+ */
 export type ProjectCell = {
   costObjective: BurdenedCostObjective;
   bucket: BaseBucket;
@@ -158,7 +159,7 @@ export function sortPools<T extends Pick<PoolDef, "sequence">>(
 }
 
 /**
- * The YTD Actual rate of every pool, in cascade order (B2, B3, B7).
+ * The YTD Actual rate of every pool, in cascade order.
  * `elements` is the YTD project cost of every burdened element, as the burden
  * run reads it. `absorbedOverhead` is the YTD debit-positive total of the
  * overhead absorption account (negative while it holds credits).
@@ -166,7 +167,7 @@ export function sortPools<T extends Pick<PoolDef, "sequence">>(
  * The burden an earlier pool carries into a later one (3.2, 3.3) is the burden
  * it applies to the projects: `projectBurdenTargets` of each element at the
  * rates computed so far. So a base takes an earlier pool's own carried-in
- * burden, net of the absorbed overhead of an offset pool (B7), and the rate
+ * burden, net of the absorbed overhead of an offset pool, and the rate
  * run's base is the base the burden run applies the rate to.
  */
 export function computePoolRates({
@@ -241,7 +242,7 @@ export function computePoolRates({
       if (projectCellInBase(pool, cell)) baseAmount += cell.amount;
     }
 
-    // 3. Carry-in from every earlier pool (B3). `rateOf` holds the earlier
+    // 3. Carry-in from every earlier pool. `rateOf` holds the earlier
     // pools only, so the targets are their burden on each element.
     const applied = elements.map((element) => ({
       element,
@@ -321,7 +322,7 @@ export function computePoolRates({
       ...carriedLines
     ];
 
-    // 5. Absorbed overhead (B7): shown as a line, never in the numerator.
+    // 5. Absorbed overhead: shown as a line, never in the numerator.
     if (pool.offsetAbsorbedOverhead) {
       lines.push({
         lineType: "Absorbed Overhead",
@@ -381,10 +382,12 @@ export function periodRateFrom(
 }
 
 // ---------------------------------------------------------------------------
-// Burden and burden billing (B5, B7, B8)
+// Burden and burden billing
 // ---------------------------------------------------------------------------
 
-// YTD cost of one element (null = project level), by bucket. Hours in the LaborHours bucket.
+/**
+ * YTD cost of one element (null = project level), by bucket. Hours in the LaborHours bucket.
+ */
 export type ElementCells = {
   projectId: string;
   projectElementId: string | null;
@@ -392,7 +395,7 @@ export type ElementCells = {
   buckets: Partial<
     Record<BaseBucket, { amount: number; unallowableAmount: number }>
   >;
-  absorbedOverhead: number; // YTD Overhead ledger rows of the element (B7)
+  absorbedOverhead: number; // YTD Overhead ledger rows of the element
 };
 
 export type PostedBurden = {
@@ -415,7 +418,7 @@ export type BurdenTarget = { allowable: number; unallowable: number };
 
 /**
  * The YTD burden one element should carry per pool, split by the unallowable
- * flag of its base (B8). Only pools that apply to projects and have a rate count.
+ * flag of its base. Only pools that apply to projects and have a rate count.
  */
 export function projectBurdenTargets(
   pools: PoolDef[],
@@ -429,7 +432,7 @@ export function projectBurdenTargets(
     if (!pool.appliesToProjects) continue;
     const rate = rates.get(pool.id);
     if (rate === undefined) continue;
-    // IR&D and B&P cost belongs in the G&A pool, so G&A burdens none of it (B2).
+    // IR&D and B&P cost belongs in the G&A pool, so G&A burdens none of it.
     if (
       pool.poolType === "G&A" &&
       isIndependentResearch(element.costObjective)
@@ -540,7 +543,7 @@ export type BillingInput = {
     feePercent: number;
     // Σ ledger cost of the line's billable items that are not Written Off, by fiscal year and bucket
     baseByYear: Map<number, Partial<Record<BaseBucket, number>>>;
-    // The Overhead ledger rows among them, by fiscal year (B7): already billed at cost
+    // The Overhead ledger rows among them, by fiscal year: already billed at cost
     absorbedOverheadByYear: Map<number, number>;
     ceilings: Map<string, number>; // poolId → ceiling rate
     existing: Map<string, number>; // `${poolId}|${fiscalYear}` → Σ amount of the line's burden items

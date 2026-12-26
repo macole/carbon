@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   HStack,
@@ -14,6 +15,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
 import { useFetcher } from "react-router";
@@ -40,8 +42,8 @@ const TrainingForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.has({ "resources.training": "Edit" })
-    : !permissions.has({ "resources.training": "Create" });
+    ? !permissions.has(Permissions.Resources.Training.Edit)
+    : !permissions.has(Permissions.Resources.Training.Create);
 
   return (
     <ModalDrawerProvider type="modal">
@@ -63,6 +65,7 @@ const TrainingForm = ({
             defaultValues={initialValues}
             fetcher={fetcher}
             className="flex flex-col h-full"
+            data-testid={getTestId("form", "training")}
           >
             <ModalDrawerHeader>
               <ModalDrawerTitle>

@@ -3,13 +3,13 @@
   "dependencies": {
     "@carbon/env": "workspace:*",
     "@lingui/core": "catalog:",
+    "@lingui/message-utils": "catalog:",
     "@lingui/react": "catalog:"
   },
   "devDependencies": {
     "@carbon/config": "workspace:*",
     "@types/react": "catalog:",
     "react": "catalog:",
-    "tsup": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
@@ -24,7 +24,6 @@
   "private": true,
   "scripts": {
     "clean": "rimraf .turbo node_modules",
-    "lint": "oxlint --fix",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

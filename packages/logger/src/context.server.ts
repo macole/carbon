@@ -19,7 +19,7 @@ import { nameRequestSpan } from "./span";
  * React Router already gives each request a `RouterContextProvider` and hands it
  * to middleware, loaders and actions. What it does not give you is a way to read
  * it from a plain service function — so anything that wants request-scoped state
- * (`requirePermissions`, a logger, a DB client) has to take `context` as an
+ * (`authorize`, a logger, a DB client) has to take `context` as an
  * argument, which for an existing codebase means touching every call site.
  *
  * Storing the provider itself in an AsyncLocalStorage closes that gap: ALS
@@ -204,11 +204,6 @@ export function oncePerRead<T>(key: string, compute: () => T): T {
   const provider = storage.getStore();
   if (!provider?.get(isReadRequestContext)) return compute();
   return oncePerRequest(key, compute);
-}
-
-/** Test seam: how many values the current request has memoized. */
-export function requestMemoSize(): number {
-  return storage.getStore()?.get(memoContext)?.size ?? 0;
 }
 
 /** Test seam: run `fn` inside a fresh request scope, as the middleware would. */

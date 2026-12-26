@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { Badge, MENU_ITEM_SHORTCUTS, MenuIcon, MenuItem } from "@carbon/react";
 import { getLocalTimeZone, parseDate, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
@@ -34,7 +35,8 @@ import { trackedEntityStatus } from "~/modules/inventory/inventory.models";
 import {
   type BatchPropertyColumn,
   batchPropertyExportValue,
-  batchPropertyValue
+  batchPropertyValue,
+  trackedEntityItemId
 } from "~/modules/inventory/inventory.utils";
 import type { TrackedEntity } from "~/modules/inventory/types";
 import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
@@ -80,6 +82,21 @@ const TrackedEntitiesTable = memo(
     const permissions = usePermissions();
     const numberFormatter = useNumberFormatter();
     const [items] = useItems();
+    const itemReadableIds = useMemo(
+      () =>
+        new Map(items.map((item) => [item.id, item.readableIdWithRevision])),
+      [items]
+    );
+    const entityItemLabel = useCallback(
+      (entity: TrackedEntity) => {
+        const itemId = trackedEntityItemId(entity);
+        return (
+          (itemId ? itemReadableIds.get(itemId) : undefined) ??
+          entity.sourceDocumentReadableId
+        );
+      },
+      [itemReadableIds]
+    );
 
     // Edit-expiry modal state. Holds the entity being edited so the modal
     // can pre-fill its form. Lives at table level so the row context-menu
@@ -95,14 +112,14 @@ const TrackedEntitiesTable = memo(
     const columns = useMemo<ColumnDef<(typeof data)[number]>[]>(
       () => [
         {
-          accessorKey: "sourceDocumentId",
+          accessorKey: "itemId",
           header: t`Entity`,
           cell: ({ row }) => (
             <Hyperlink
               to={`${path.to.traceabilityGraph}?trackedEntityId=${row.original.id}`}
             >
               <div className="flex flex-col items-start gap-0">
-                <span>{row.original.sourceDocumentReadableId}</span>
+                <span>{entityItemLabel(row.original)}</span>
                 <span className="text-xs text-muted-foreground">
                   {row.original.id}
                 </span>
@@ -112,7 +129,8 @@ const TrackedEntitiesTable = memo(
           meta: {
             mobile: "P1",
             icon: <LuBookMarked />,
-
+            // Without this the exporter writes the item's name, not its number.
+            exportValue: (row) => entityItemLabel(row),
             filter: {
               type: "static",
               options: items.map((i) => ({
@@ -268,6 +286,7 @@ const TrackedEntitiesTable = memo(
       [
         numberFormatter,
         items,
+        entityItemLabel,
         t,
         nearExpiryWarningDays,
         formatDate,
@@ -290,7 +309,9 @@ const TrackedEntitiesTable = memo(
           <>
             <MenuItem
               shortcut={MENU_ITEM_SHORTCUTS.view}
-              disabled={!permissions.has({ "inventory.traceability": "View" })}
+              disabled={
+                !permissions.has(Permissions.Inventory.Traceability.View)
+              }
               onClick={() => {
                 navigate(
                   `${path.to.traceabilityGraph}?trackedEntityId=${row.id}`
@@ -303,7 +324,7 @@ const TrackedEntitiesTable = memo(
             <MenuItem
               shortcut={MENU_ITEM_SHORTCUTS.edit}
               disabled={
-                !permissions.has({ "inventory.trackedEntities": "Edit" }) ||
+                !permissions.has(Permissions.Inventory.TrackedEntities.Edit) ||
                 row.status === "Consumed"
               }
               onClick={() => editExpiry.open(row)}
@@ -314,7 +335,7 @@ const TrackedEntitiesTable = memo(
             {row.status === "Scrapped" && (
               <MenuItem
                 disabled={
-                  !permissions.has({ "inventory.quantities": "Edit" }) ||
+                  !permissions.has(Permissions.Inventory.Quantities.Edit) ||
                   !row.itemId
                 }
                 onClick={() => unscrap.open(row)}
@@ -346,7 +367,7 @@ const TrackedEntitiesTable = memo(
             onClose={editExpiry.close}
             trackedEntityId={editingExpiry.id}
             expirationDate={editingExpiry.expirationDate ?? null}
-            label={editingExpiry.sourceDocumentReadableId ?? editingExpiry.id}
+            label={entityItemLabel(editingExpiry) ?? editingExpiry.id}
           />
         )}
         {unscrapping &&
@@ -361,7 +382,7 @@ const TrackedEntitiesTable = memo(
               quantity={Number(unscrapping.quantity)}
               label={
                 unscrapping.readableId ??
-                unscrapping.sourceDocumentReadableId ??
+                entityItemLabel(unscrapping) ??
                 unscrapping.id
               }
             />

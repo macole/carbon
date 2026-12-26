@@ -5,9 +5,10 @@
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { anyOf } from "@carbon/database/access";
+import { Permissions } from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import { validationError, validator } from "@carbon/form";
-import { redirect, round } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type {
   ActionFunctionArgs,
@@ -33,9 +34,11 @@ import type { Handle } from "~/utils/handle";
 import { recordMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
-// The memo detail page is one shared URL (so every inbound path.to.memo(id)
-// link keeps working), but its crumb is party-aware: supplier memos are Vendor
-// Credits (AP), customer memos are Credit Memos (AR), followed by the memo id.
+/**
+ * The memo detail page is one shared URL (so every inbound path.to.memo(id)
+ * link keeps working), but its crumb is party-aware: supplier memos are Vendor
+ * Credits (AP), customer memos are Credit Memos (AR), followed by the memo id.
+ */
 export const handle: Handle = {
   breadcrumb: (_params: unknown, data: unknown) => {
     const memo = (
@@ -61,7 +64,10 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
 export async function loader({ request, params }: LoaderFunctionArgs) {
   const { client, companyId, api } = await authorize(
     request,
-    anyOf(["invoicing.supplierCredits", "invoicing.creditMemos"], "View")
+    Permissions.some(
+      Permissions.Invoicing.SupplierCredits.View,
+      Permissions.Invoicing.CreditMemos.View
+    )
   );
   const { memoId } = params;
   if (!memoId) throw notFound("Missing memoId");
@@ -101,7 +107,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
   const { client, companyId, companyGroupId, userId } = await authorize(
     request,
-    anyOf(["invoicing.supplierCredits", "invoicing.creditMemos"], "Edit")
+    Permissions.some(
+      Permissions.Invoicing.SupplierCredits.Edit,
+      Permissions.Invoicing.CreditMemos.Edit
+    )
   );
   const { memoId } = params;
   if (!memoId) throw notFound("Missing memoId");

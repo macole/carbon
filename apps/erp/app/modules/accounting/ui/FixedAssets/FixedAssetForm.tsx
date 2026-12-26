@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -15,6 +16,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { useFetcher } from "react-router";
@@ -31,14 +33,14 @@ import {
   WorkCenter
 } from "~/components/Form";
 import { usePermissions, useSettings } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   depreciationMethods,
   fixedAssetValidator,
   macrsConventions,
   macrsPropertyClasses,
   taxDepreciationMethods
-} from "../../accounting.models";
+} from "~/modules/accounting/accounting.models";
+import { path } from "~/utils/path";
 
 type FixedAssetFormProps = {
   initialValues: z.infer<typeof fixedAssetValidator>;
@@ -60,8 +62,8 @@ const FixedAssetForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.has({ "accounting.assets": "Edit" })
-    : !permissions.has({ "accounting.assets": "Create" });
+    ? !permissions.has(Permissions.Accounting.Assets.Edit)
+    : !permissions.has(Permissions.Accounting.Assets.Create);
 
   const { assetClasses } = useAssetClasses();
 
@@ -123,6 +125,7 @@ const FixedAssetForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "fixedAsset")}
             validator={fixedAssetValidator}
             method="post"
             action={

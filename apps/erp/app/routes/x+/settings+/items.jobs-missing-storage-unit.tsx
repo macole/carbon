@@ -5,6 +5,7 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import {
   Drawer,
   DrawerBody,
@@ -12,7 +13,7 @@ import {
   DrawerHeader,
   DrawerTitle
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans } from "@lingui/react/macro";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useNavigate } from "react-router";
@@ -23,9 +24,10 @@ import { path } from "~/utils/path";
 import { pageInMemory } from "~/utils/query";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { companyId } = await authorize(request, {
-    "settings.items": "View"
-  });
+  const { companyId } = await authorize(
+    request,
+    Permissions.Settings.Items.View
+  );
 
   const jobs = await getOpenJobsMissingStorageUnit(
     getDatabaseClient(),

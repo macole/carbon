@@ -2,7 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import type { LabelDpi } from "@carbon/utils";
+import type { LabelDpi } from "@carbon/utils/labels";
 
 export type ContextAssignment = {
   printerRouteId: string | null;
@@ -37,6 +37,12 @@ export type PrinterRoute = {
   /** The API key itself is in Supabase Vault and never leaves the server. */
   hasApiKey: boolean;
 };
+
+/** A printer as every screen sees it, to pick one: its URL and key stay on the server. */
+export type PrinterChoice = Pick<
+  PrinterRoute,
+  "id" | "name" | "format" | "locationId" | "mediaSizeId" | "dpi"
+>;
 
 export type PrintJobStatus =
   | "generating"

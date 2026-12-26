@@ -3,8 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
-import { ITEM_TYPE_PAGES } from "@carbon/database/access";
-import { ValidatedForm } from "@carbon/form";
+import { useAutofillQuery, ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
   Button,
@@ -27,7 +26,6 @@ import {
   Thead,
   Tr,
   toast,
-  toastError,
   VStack
 } from "@carbon/react";
 import {
@@ -37,8 +35,9 @@ import {
   CarouselNext,
   CarouselPrevious
 } from "@carbon/react/Carousel";
+import { getTestId } from "@carbon/testing";
 
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useMemo, useState } from "react";
@@ -60,15 +59,14 @@ import {
   UnitOfMeasure
 } from "~/components/Form";
 import Grid from "~/components/Grid";
+import Money from "~/components/Money";
+import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
 import {
-  useCurrencyDecimals,
-  useCurrencyFormatter,
-  usePermissions,
-  useUser
-} from "~/hooks";
+  itemPageGate,
+  supplierPartValidator
+} from "~/modules/items/items.models";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
-import { supplierPartValidator } from "../../items.models";
 
 /** The item types a supplier part can be saved for: each has a purchasing route. */
 export const supplierPartItemTypes = [
@@ -118,7 +116,8 @@ type PurchaseHistoryItem = {
 
 type SupplierPartFormProps = {
   initialValues: z.infer<typeof supplierPartValidator>;
-  type: SupplierPartItemType;
+  // Left out with `selectItem`: the picked item decides it.
+  type?: SupplierPartItemType;
   unitOfMeasureCode: string;
   priceBreaks?: PriceBreak[];
   purchasingHistory?: PurchaseHistoryItem[];
@@ -160,19 +159,28 @@ const SupplierPartForm = ({
   );
   const currencyDecimals = useCurrencyDecimals(currencyCode);
 
-  const onSupplierChange = async (supplierId: string | undefined) => {
-    if (!supplierId || !carbon) return;
-    const { data, error } = await carbon
-      .from("supplier")
-      .select("currencyCode")
-      .eq("id", supplierId)
-      .single();
-    if (error) {
-      toastError(t`Error fetching supplier data`, error);
-      return;
+  // Picking a supplier fills its currency.
+  const [supplierId, setSupplierId] = useState(initialValues.supplierId);
+  const supplierAutofill = useAutofillQuery({
+    key: ["supplier-part-supplier", supplierId],
+    enabled: !!supplierId,
+    query: async () => {
+      const { data, error } = await carbon
+        .from("supplier")
+        .select("currencyCode")
+        .eq("id", supplierId ?? "")
+        .single();
+      if (error) throw error;
+      return data;
+    },
+    values: { currencyCode },
+    fields: (supplier) => ({
+      currencyCode: supplier.currencyCode ?? baseCurrency
+    }),
+    onFill: (patch) => {
+      if (patch.currencyCode) setCurrencyCode(patch.currencyCode);
     }
-    setCurrencyCode(data.currencyCode ?? baseCurrency);
-  };
+  });
 
   let { itemId } = useParams();
 
@@ -210,16 +218,19 @@ const SupplierPartForm = ({
   );
 
   const isEditing = initialValues.id !== undefined;
-  const isDisabled = isEditing
-    ? !permissions.has({ [ITEM_TYPE_PAGES[type]]: "Edit" })
-    : !permissions.has({ [ITEM_TYPE_PAGES[type]]: "Create" });
+  // Until an item is picked there is no gate to read; Save waits for the item.
+  const isDisabled = itemType
+    ? !permissions.has(itemPageGate(itemType, isEditing ? "Edit" : "Create"))
+    : false;
 
-  const action = getAction(
-    isEditing,
-    itemType,
-    selectItem ? selectedItemId : itemId,
-    initialValues.id
-  );
+  const action = itemType
+    ? getAction(
+        isEditing,
+        itemType,
+        selectItem ? selectedItemId : itemId,
+        initialValues.id
+      )
+    : undefined;
   const createdMessage = {
     Part: t`Part supplier created`,
     Material: t`Material supplier created`,
@@ -230,7 +241,11 @@ const SupplierPartForm = ({
   const fetcher = useAction({
     onSuccess: () => {
       toast.success(
-        isEditing ? t`Supplier part updated` : createdMessage[itemType]
+        isEditing
+          ? t`Supplier part updated`
+          : itemType
+            ? createdMessage[itemType]
+            : t`Supplier part created`
       );
       onSaved?.();
       onClose();
@@ -246,6 +261,7 @@ const SupplierPartForm = ({
     >
       <DrawerContent size="md">
         <ValidatedForm
+          data-testid={getTestId("form", "supplier.part")}
           defaultValues={initialValues}
           validator={supplierPartValidator}
           method="post"
@@ -281,7 +297,8 @@ const SupplierPartForm = ({
                   name="supplierId"
                   label={t`Supplier`}
                   isReadOnly={selectItem}
-                  onChange={(value) => onSupplierChange(value?.value)}
+                  isLoading={supplierAutofill.isFetching}
+                  onChange={(value) => setSupplierId(value?.value ?? "")}
                 />
                 <Input
                   name="supplierPartId"
@@ -351,6 +368,7 @@ const SupplierPartForm = ({
               <Submit
                 isDisabled={
                   isDisabled ||
+                  !itemType ||
                   hasInvalidPriceBreaks ||
                   (selectItem && !selectedItemId) ||
                   fetcher.state !== "idle"
@@ -474,11 +492,7 @@ function PurchaseHistoryPrice({
   price: number;
   currencyCode: string;
 }) {
-  const formatter = useCurrencyFormatter({
-    rate: true,
-    currency: currencyCode
-  });
-  return <>{formatter.format(price)}</>;
+  return <Money value={price} currency={currencyCode} rate />;
 }
 
 function PriceBreaks({
@@ -495,11 +509,6 @@ function PriceBreaks({
   const currencyDecimals = useCurrencyDecimals(currencyCode);
   const { t } = useLingui();
   // supplierUnitPrice is a RATE, not a settlement amount — see numeric-precision.md
-  const formatter = useCurrencyFormatter({
-    rate: true,
-    currency: currencyCode
-  });
-
   const removeRow = useCallback(
     (index: number) => {
       onChange((prev) => prev.filter((_, i) => i !== index));
@@ -549,7 +558,13 @@ function PriceBreaks({
       {
         accessorKey: "supplierUnitPrice",
         header: t`Unit Price`,
-        cell: ({ row }) => formatter.format(row.original.supplierUnitPrice)
+        cell: ({ row }) => (
+          <Money
+            value={row.original.supplierUnitPrice}
+            currency={currencyCode}
+            rate
+          />
+        )
       }
     ];
 
@@ -578,7 +593,7 @@ function PriceBreaks({
     }
 
     return cols;
-  }, [isDisabled, removeRow, formatter, t]);
+  }, [isDisabled, removeRow, t, currencyCode]);
 
   return (
     <div className="space-y-3 w-full">

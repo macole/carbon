@@ -5,8 +5,10 @@
 import { error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { useRouteDialog } from "@carbon/react";
-import { getDatabaseErrorMessage, redirect } from "@carbon/utils";
+import { getDatabaseErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
@@ -15,7 +17,7 @@ import { deleteIssueType } from "~/modules/quality/quality.service";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "quality.issueTypes": "View" });
+  const { api } = await authorize(request, Permissions.Quality.IssueTypes.View);
   const { id } = params;
   if (!id) throw notFound("id not found");
 
@@ -36,7 +38,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await authorize(request, { "quality.issueTypes": "Full" });
+  const { client } = await authorize(
+    request,
+    Permissions.Quality.IssueTypes.Full
+  );
 
   const { id } = params;
   if (!id) {

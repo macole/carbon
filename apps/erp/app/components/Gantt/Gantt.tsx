@@ -29,7 +29,8 @@ import {
   useShortcutKeys,
   useViewport
 } from "@carbon/react";
-import { formatDurationMilliseconds, lerp } from "@carbon/utils";
+import { formatDurationMilliseconds } from "@carbon/utils/duration";
+import { lerp } from "@carbon/utils/math";
 import { plural } from "@lingui/core/macro";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import type { Virtualizer } from "@tanstack/react-virtual";
@@ -223,9 +224,10 @@ const Gantt = ({
   // The min is px-derived too, so it stays below the default on wide monitors
   // (a fixed 20% floor would otherwise clamp the 360px default up).
   const panelGroupWidth = useElementWidth(panelGroupRef);
+  // Capped at half: a narrow first measure must not leave the timeline a sliver.
   const treeDefaultSize =
     panelGroupWidth > 0
-      ? Math.min(90, Math.max(10, (TREE_DEFAULT_WIDTH / panelGroupWidth) * 100))
+      ? Math.min(50, Math.max(10, (TREE_DEFAULT_WIDTH / panelGroupWidth) * 100))
       : undefined;
   const treeMinSize =
     panelGroupWidth > 0

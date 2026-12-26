@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { equals } from "@carbon/database/precision";
 import {
   Button,
   cn,
@@ -11,12 +12,8 @@ import {
   MenuItem,
   useDisclosure
 } from "@carbon/react";
-import {
-  equals,
-  INPUT_FORMAT,
-  INPUT_STEP,
-  timesheetCellReasons
-} from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
+import { timesheetCellReasons } from "@carbon/utils/timekeeping";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestSingleResponse } from "@supabase/supabase-js";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -43,10 +40,10 @@ import {
 } from "~/components/Setup";
 import { useDateFormatter, useQuantityFormatter } from "~/hooks";
 import { useDrawerItem } from "~/hooks/useDrawerItem";
+import type { TimesheetEntryStatus as TimesheetEntryStatusType } from "~/modules/projects/projects.models";
+import { TimesheetEntryStatus } from "~/modules/projects/ui/Element/TimesheetEntryStatus";
+import { useRdActivityRoleLabels } from "~/modules/projects/ui/RdTax/useRdTaxLabels";
 import { path } from "~/utils/path";
-import type { TimesheetEntryStatus as TimesheetEntryStatusType } from "../../projects.models";
-import { TimesheetEntryStatus } from "../Element/TimesheetEntryStatus";
-import { useRdActivityRoleLabels } from "../RdTax/useRdTaxLabels";
 import { CertificationModal } from "./CertificationModal";
 import {
   TimesheetChangeModal,

@@ -13,8 +13,7 @@
  * `index` is the 0-based axis position and is the key written to
  * `jobOperationStepRecord.index` / the inspection result record, identical to the
  * convention the Operation view already uses. This is what isolates unit i's
- * step records from every other unit. See .ai/specs/2026-07-14-mes-execution-views.md
- * §2 ("unit axis").
+ * step records from every other unit.
  */
 export type Unit<E> = {
   index: number;
@@ -43,4 +42,24 @@ export function deriveUnits<E>(
     index,
     entity: list[index] ?? null
   }));
+}
+
+const serialOrder = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base"
+});
+
+/**
+ * Units as an operator looks for one: by serial number, unnumbered units last.
+ * The unit axis differs, as a unit can be numbered after it is created. Step
+ * records are keyed by the axis, so never take an index from this list.
+ */
+export function bySerialNumber<E extends { readableId?: string | null }>(
+  entities: readonly E[]
+): E[] {
+  return [...entities].sort(
+    (a, b) =>
+      Number(!a.readableId) - Number(!b.readableId) ||
+      serialOrder.compare(a.readableId ?? "", b.readableId ?? "")
+  );
 }

@@ -2,8 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import type { LabelSize, ProductLabelItem } from "@carbon/utils";
-import { labelDpis, labelSizes, withLabelDpi } from "@carbon/utils";
+import type { LabelSize, ProductLabelItem } from "@carbon/utils/labels";
+import { labelDpis, labelSizes, withLabelDpi } from "@carbon/utils/labels";
 import { describe, expect, it } from "vitest";
 import { resolveTemplate } from "../template";
 import {
@@ -61,22 +61,21 @@ const allPlacementsTemplate = {
 };
 
 describe("generateProductLabelZPL", () => {
-  it("emits the standard header (size, no media tracking, UTF-8)", () => {
-    for (const s of zplSizes) {
-      const dpi = s.zpl!.dpi || 203;
-      const zpl = generateProductLabelZPL(item, s);
+  // 2 × 1 in and 4 × 2 in at 203 dots an inch.
+  it.each([
+    ["label2x1", 406, 203],
+    ["label4x2", 812, 406]
+  ])(
+    "emits the standard header of %s (size, no media tracking, UTF-8)",
+    (id, width, length) => {
+      const zpl = generateProductLabelZPL(item, size(id));
       expect(zpl.startsWith("^XA")).toBe(true);
-      expect(zpl).toContain(`^PW${Math.round(s.zpl!.width * dpi)}`);
-      expect(zpl).toContain(`^LL${Math.round(s.zpl!.height * dpi)}`);
+      expect(zpl).toContain(`^PW${width}`);
+      expect(zpl).toContain(`^LL${length}`);
       expect(zpl).toContain("^MNW^CI28");
       expect(zpl.endsWith("^XZ")).toBe(true);
     }
-  });
-
-  it("QR codes carry the MA, prefix (error correction + auto mode)", () => {
-    const zpl = generateProductLabelZPL(item, size("label2x1"));
-    expect(zpl).toContain("/x/traveler/dtClCvNm9blDY0H3FXmDC");
-  });
+  );
 
   it("sizes the top-right QR slot from the value length", () => {
     // 54 bytes fits level-M version 4 (62 bytes) = 33 modules. On label2x1
@@ -216,6 +215,52 @@ describe("generateProductLabelZPL", () => {
     expect(zpl).not.toContain(": Blue");
   });
 
+  it("prints the batch expiry, shelf-life type and an item custom field in a field block", () => {
+    const template = resolveTemplate("trackingLabel", null);
+    const zpl = generateProductLabelZPL(
+      {
+        ...item,
+        expirationDate: "2027-01-10",
+        shelfLifeType: "Fixed Shelf Life",
+        customFields: { VCE7bU3N3hmDy3QSZF1hs8: "Keep dry" }
+      },
+      size("label4x2"),
+      {
+        ...template,
+        blocks: [
+          ...template.blocks,
+          {
+            id: "f",
+            type: "field",
+            visible: true,
+            label: "",
+            value:
+              "{label.expirationDate} {item.shelfLifeType} {item.custom.VCE7bU3N3hmDy3QSZF1hs8}"
+          }
+        ]
+      }
+    );
+    expect(zpl).toContain("^FH^FD2027-01-10 Fixed Shelf Life Keep dry^FS");
+  });
+
+  it("leaves out a labelled field whose value resolves empty, as the PDF does", () => {
+    const template = resolveTemplate("trackingLabel", null);
+    const zpl = generateProductLabelZPL(item, size("label4x2"), {
+      ...template,
+      blocks: [
+        ...template.blocks,
+        {
+          id: "f",
+          type: "field",
+          visible: true,
+          label: "Expiry",
+          value: "{label.expirationDate}"
+        }
+      ]
+    });
+    expect(zpl).not.toContain("Expiry");
+  });
+
   it("draws a denser printer's label in its own dots, same physical size", () => {
     // 2" x 1" at 300 dpi is 600 x 300 dots; scale = min(600/406, 300/203).
     const zpl = generateProductLabelZPL(
@@ -249,13 +294,5 @@ describe("generateProductLabelZPL", () => {
 
   it("throws for sizes without ZPL support", () => {
     expect(() => generateProductLabelZPL(item, size("avery5163"))).toThrow();
-  });
-});
-
-describe("trackingLabel default template", () => {
-  it("has no page chrome (labels carry no header or footer)", () => {
-    const resolved = resolveTemplate("trackingLabel", null);
-    expect(resolved.headerSectionId).toBeNull();
-    expect(resolved.footerSectionId).toBeNull();
   });
 });

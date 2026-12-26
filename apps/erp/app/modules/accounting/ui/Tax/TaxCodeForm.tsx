@@ -2,6 +2,12 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import {
+  effectiveComponents,
+  effectiveTaxPercent,
+  type TaxComponentInput
+} from "@carbon/database/tax-components";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -19,13 +25,7 @@ import {
   LabelWithHelp,
   VStack
 } from "@carbon/react";
-import {
-  effectiveComponents,
-  effectiveTaxPercent,
-  INPUT_FORMAT,
-  INPUT_STEP,
-  type TaxComponentInput
-} from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMemo, useRef, useState } from "react";
 import { LuChevronRight, LuPlus, LuTrash } from "react-icons/lu";
@@ -51,13 +51,13 @@ import {
   usePercentFormatter,
   usePermissions
 } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   taxCalculationTypes,
   taxCodeValidator,
   taxReportingCategories
-} from "../../accounting.models";
-import type { AccountClass } from "../../types";
+} from "~/modules/accounting/accounting.models";
+import type { AccountClass } from "~/modules/accounting/types";
+import { path } from "~/utils/path";
 import TaxAuthorityForm from "./TaxAuthorityForm";
 
 type TaxCodeFormValues = z.infer<typeof taxCodeValidator>;
@@ -105,8 +105,8 @@ const TaxCodeForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.has({ "accounting.taxCodes": "Edit" })
-    : !permissions.has({ "accounting.taxCodes": "Create" });
+    ? !permissions.has(Permissions.Accounting.TaxCodes.Edit)
+    : !permissions.has(Permissions.Accounting.TaxCodes.Create);
 
   // The authority typed into a row's Authority picker, being created.
   const createAuthority = useDrawerItem<{ rowKey: string; name: string }>();

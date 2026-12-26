@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { recurringValuePerPeriod } from "@carbon/database/contract-schedule";
 import {
   Card,
   CardContent,
@@ -11,11 +12,11 @@ import {
   HStack,
   VStack
 } from "@carbon/react";
-import { recurringValuePerPeriod } from "@carbon/utils";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
-import { CustomerAvatar, DateTime, MotionMoney } from "~/components";
+import { DateTime } from "~/components";
+import Money from "~/components/Money";
 import {
   useCompanyToday,
   useCurrencyDecimals,
@@ -25,12 +26,12 @@ import {
   useQuantityFormatter
 } from "~/hooks";
 import { useGovernmentContracting } from "~/modules/projects/ui/useGovernmentContracting";
-import { path } from "~/utils/path";
 import {
   isProjectBillingMethod,
   projectContractFunded
-} from "../../sales.models";
-import { untaxedContractInvoices } from "../../sales.utils";
+} from "~/modules/sales/sales.models";
+import { untaxedContractInvoices } from "~/modules/sales/sales.utils";
+import { path } from "~/utils/path";
 import { useBillingMethodLabels } from "./ContractLineBillingFields";
 import { scheduleRows, toContractLineTerms } from "./contractTerms";
 import type { Contract, ContractLine, ContractRouteData } from "./types";
@@ -124,7 +125,6 @@ const ContractSummary = ({
             </CardTitle>
           </div>
           <div className="flex flex-col gap-1 items-end shrink-0">
-            <CustomerAvatar customerId={contract.customerId ?? null} />
             <span className="text-xs text-muted-foreground tracking-tight">
               <DateTime value={contract.startDate} variant="date" />
               {" – "}
@@ -163,7 +163,7 @@ const ContractSummary = ({
           {recurring !== null && (
             <HStack className="w-full justify-between text-sm text-muted-foreground">
               <span>{recurringLabel[frequency]}</span>
-              <MotionMoney
+              <Money
                 className="tabular-nums"
                 value={recurring}
                 currency={currencyCode}
@@ -188,7 +188,7 @@ const ContractSummary = ({
                   )}
                 </span>
                 {nextNet ? (
-                  <MotionMoney
+                  <Money
                     className="tabular-nums"
                     value={nextNet.net}
                     currency={currencyCode}
@@ -209,7 +209,7 @@ const ContractSummary = ({
                     <span>
                       <Trans>Tax</Trans>
                     </span>
-                    <MotionMoney
+                    <Money
                       className="tabular-nums"
                       value={nextInvoice.tax}
                       currency={currencyCode}
@@ -224,7 +224,7 @@ const ContractSummary = ({
                         <Trans>Next invoice total</Trans>
                       )}
                     </span>
-                    <MotionMoney
+                    <Money
                       className="tabular-nums"
                       value={nextInvoice.net + nextInvoice.tax}
                       currency={currencyCode}
@@ -244,7 +244,7 @@ const ContractSummary = ({
                 <Trans>Contract value</Trans>
               )}
             </span>
-            <MotionMoney
+            <Money
               className="tabular-nums"
               value={isProject ? projectContractFunded(lines) : contractValue}
               currency={currencyCode}
@@ -290,7 +290,6 @@ function SummaryLine({
   const { formatDate } = useDateFormatter();
   const formatQuantity = useQuantityFormatter();
   const percent = usePercentFormatter();
-  const money = useCurrencyFormatter({ currency: currencyCode });
   const rateFormatter = useCurrencyFormatter({
     currency: currencyCode,
     rate: true
@@ -373,11 +372,18 @@ function SummaryLine({
             isReplaced && "line-through text-muted-foreground"
           )}
         >
-          {isBillingLine
-            ? line.fundedAmount === null
-              ? "—"
-              : money.format(Number(line.fundedAmount))
-            : money.format(amount)}
+          {isBillingLine ? (
+            line.fundedAmount === null ? (
+              "—"
+            ) : (
+              <Money
+                value={Number(line.fundedAmount)}
+                currency={currencyCode}
+              />
+            )
+          ) : (
+            <Money value={amount} currency={currencyCode} />
+          )}
         </span>
         {isBillingLine && line.fundedAmount !== null && (
           <span className="text-xs text-muted-foreground">

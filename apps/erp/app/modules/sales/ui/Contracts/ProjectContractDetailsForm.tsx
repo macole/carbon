@@ -3,10 +3,12 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
-import { InputControlled, ValidatedForm } from "@carbon/form";
+import { Permissions } from "@carbon/database/access";
+import { InputControlled, useAutofillQuery, ValidatedForm } from "@carbon/form";
+import { getTestId } from "@carbon/testing";
 import { parseDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import type { z } from "zod";
 import {
   Currency,
@@ -21,11 +23,11 @@ import {
 } from "~/components/Form";
 import { SetupBody, SetupFooter, SetupSection } from "~/components/Setup";
 import { useDateFormatter, usePermissions, useUser } from "~/hooks";
-import { useCustomers } from "~/stores";
 import {
   customerContractValidator,
   projectContractTermDefaults
-} from "../../sales.models";
+} from "~/modules/sales/sales.models";
+import { useCustomers } from "~/stores";
 import ContractProject from "./ContractProject";
 
 type ProjectContractDetailsValues = z.infer<typeof customerContractValidator>;
@@ -73,7 +75,6 @@ const ProjectContractDetailsForm = ({
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
 
   const [customerId, setCustomerId] = useState(initialValues.customerId);
-  const latestCustomerId = useRef(initialValues.customerId);
   const [name, setName] = useState(initialValues.name);
   // A name the user typed is never replaced; an empty one follows the
   // customer and the start month.
@@ -90,27 +91,32 @@ const ProjectContractDetailsForm = ({
     return month ? `${customerName} — ${month}` : customerName;
   };
 
-  const onCustomerChange = async (
-    option: { value: string | undefined } | null
-  ) => {
+  const onCustomerChange = (option: { value: string | undefined } | null) => {
     const next = option?.value ?? "";
     setCustomerId(next);
-    latestCustomerId.current = next;
     if (!isNameTyped) setName(suggestedName(next, startDate));
-    if (!next || !carbon) return;
-
-    const customer = await carbon
-      .from("customer")
-      .select("currencyCode")
-      .eq("id", next)
-      .single();
-    // The customer was changed again while this read was in flight: its
-    // answer is for a customer no longer picked.
-    if (latestCustomerId.current !== next) return;
-    if (customer.data?.currencyCode) {
-      setCurrencyCode(customer.data.currencyCode);
-    }
   };
+  // The customer's currency.
+  const customerAutofill = useAutofillQuery({
+    key: ["project-contract-customer", customerId],
+    enabled: Boolean(customerId),
+    query: async () => {
+      const { data, error } = await carbon
+        .from("customer")
+        .select("currencyCode")
+        .eq("id", customerId)
+        .single();
+      if (error) throw error;
+      return data;
+    },
+    values: { currencyCode },
+    fields: (customer) => ({
+      currencyCode: customer.currencyCode || undefined
+    }),
+    onFill: (patch) => {
+      if (patch.currencyCode) setCurrencyCode(patch.currencyCode);
+    }
+  });
 
   const onStartDateChange = (date: string | null) => {
     setStartDate(date ?? "");
@@ -132,6 +138,7 @@ const ProjectContractDetailsForm = ({
 
   return (
     <ValidatedForm
+      data-testid={getTestId("form", "contract")}
       method="post"
       action={action}
       validator={customerContractValidator}
@@ -170,6 +177,7 @@ const ProjectContractDetailsForm = ({
               autoFocus={!isEditing}
               name="customerId"
               label={t`Customer`}
+              isLoading={customerAutofill.isFetching}
               onChange={onCustomerChange}
             />
             <ContractProject
@@ -237,8 +245,8 @@ const ProjectContractDetailsForm = ({
           <Submit
             isDisabled={
               isEditing
-                ? !permissions.has({ "sales.serviceContracts": "Edit" })
-                : !permissions.has({ "sales.serviceContracts": "Create" })
+                ? !permissions.has(Permissions.Sales.ServiceContracts.Edit)
+                : !permissions.has(Permissions.Sales.ServiceContracts.Create)
             }
           >
             <Trans>Next</Trans>

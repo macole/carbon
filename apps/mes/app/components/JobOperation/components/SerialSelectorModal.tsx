@@ -26,13 +26,14 @@ import {
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { LuCheck, LuList, LuQrCode, LuX } from "react-icons/lu";
-import type { TrackedEntity } from "~/services/types";
-import { parseTravelerCode } from "~/utils/traveler";
+import type { TrackedEntity } from "#/services/types";
+import { parseTravelerCode } from "#/utils/traveler";
 import {
   holdingIssueLabel,
   holdingIssues,
   type UnitHolds
-} from "~/utils/unitHold";
+} from "#/utils/unitHold";
+import { bySerialNumber } from "#/utils/units";
 
 /** The unit a typed or pasted value names: its id, its serial, or its label's traveler link. */
 function findEntity(entities: TrackedEntity[], value: string) {
@@ -103,7 +104,10 @@ function SerialSelectorBody({
   const { t } = useLingui();
   const [serial, setSerial] = useState("");
   // A scan of a unit on hold opens it, so the operator sees why it waits.
-  const scannable = [...availableEntities, ...onHoldEntities];
+  const scannable = [
+    ...bySerialNumber(availableEntities),
+    ...bySerialNumber(onHoldEntities)
+  ];
   const match = findEntity(scannable, serial);
 
   return (

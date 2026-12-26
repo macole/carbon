@@ -3,9 +3,11 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { convertKbToString } from "@carbon/files";
 import { supportedModelTypes } from "@carbon/files/cad";
 import { ValidatedForm } from "@carbon/form";
+import { toastServiceError, useAction } from "@carbon/query";
 import {
   Button,
   cn,
@@ -22,17 +24,19 @@ import {
   toastError,
   VStack
 } from "@carbon/react";
-import { getFileSizeLimit, INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { getFileSizeLimit } from "@carbon/utils/const";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { flushSync } from "react-dom";
 import { useDropzone } from "react-dropzone";
 import { LuCloudUpload } from "react-icons/lu";
-import { useFetcher } from "react-router";
 import type { z } from "zod";
 import { TrackingTypeIcon } from "~/components";
 import {
+  Boolean,
   CustomFormFields,
   DefaultMethodType,
   Hidden,
@@ -58,13 +62,13 @@ import {
   usePermissions,
   useUser
 } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   itemReplenishmentSystems,
   itemTrackingTypes,
   partValidator
-} from "../../items.models";
-import ItemStorageFields from "../Item/ItemStorageFields";
+} from "~/modules/items/items.models";
+import ItemStorageFields from "~/modules/items/ui/Item/ItemStorageFields";
+import { path } from "~/utils/path";
 
 type PartFormProps = {
   initialValues: z.infer<typeof partValidator> & { tags?: string[] };
@@ -90,7 +94,19 @@ const PartForm = ({
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
 
-  const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
+  // Only a modal reacts here: the page form's route handles its own result.
+  // A modal closed by hand mid-save already ran onClose: skip it and the toast.
+  const fetcher = useAction<PostgrestResponse<{ id: string }>>({
+    onSuccess: () => {
+      if (type !== "modal" || !open) return;
+      onClose?.();
+      toast.success(t`Created part`);
+    },
+    onError: (data) => {
+      if (type !== "modal" || !open) return;
+      toastServiceError(data);
+    }
+  });
 
   const [modelUploadId, setModelUploadId] = useState<string | null>(null);
   const [modelIsUploading, setModelIsUploading] = useState(false);
@@ -179,18 +195,6 @@ const PartForm = ({
     }
   });
 
-  useEffect(() => {
-    // Stays mounted while it animates closed: close and toast once.
-    if (type !== "modal" || !open) return;
-
-    if (fetcher.state === "loading" && fetcher.data?.data) {
-      onClose?.();
-      toast.success(t`Created part`);
-    } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toastError(t`Failed to create part`, fetcher.data.error);
-    }
-  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
-
   const { id, onIdChange, loading } = useNextItemId("Part");
   const permissions = usePermissions();
   const companySettings = useCompanySettings();
@@ -244,6 +248,7 @@ const PartForm = ({
           <ValidatedForm
             action={isEditing ? undefined : path.to.newPart}
             method="post"
+            data-testid={getTestId("form", "part")}
             validator={partValidator}
             defaultValues={initialValues}
             fetcher={fetcher}
@@ -297,7 +302,7 @@ const PartForm = ({
                     }
                     value={id}
                     onChange={onIdChange}
-                    isDisabled={loading}
+                    isReadOnly={loading}
                     isUppercase={!allowLowercaseItemIds}
                     autoFocus
                   />
@@ -334,6 +339,13 @@ const PartForm = ({
                   termId="item-tracking-type"
                   options={itemTrackingTypeOptions}
                 />
+                {!isEditing && (
+                  <Boolean
+                    name="looseKit"
+                    label={t`Loose Kit`}
+                    description={t`A container of loose parts, scrapped one by one`}
+                  />
+                )}
                 <DefaultMethodType
                   name="defaultMethodType"
                   label={t`Default Method Type`}
@@ -450,8 +462,8 @@ const PartForm = ({
                 isLoading={fetcher.state !== "idle"}
                 isDisabled={
                   isEditing
-                    ? !permissions.has({ "parts.parts": "Edit" })
-                    : !permissions.has({ "parts.parts": "Create" })
+                    ? !permissions.has(Permissions.Parts.Parts.Edit)
+                    : !permissions.has(Permissions.Parts.Parts.Create)
                 }
               >
                 <Trans>Save</Trans>

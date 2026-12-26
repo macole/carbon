@@ -10,11 +10,11 @@ import {
   cn,
   Spinner
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
-import { Plural, Trans, useLingui } from "@lingui/react/macro";
+import { formatDate } from "@carbon/utils/date";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { LuCalendarX } from "react-icons/lu";
-import { useQuantityFormatter } from "~/hooks";
+import { DeliveryDateReason } from "./DeliveryDateReason";
 import {
   type DeliveryDateCheckLine,
   useDeliveryDateCheck
@@ -25,8 +25,8 @@ type DeliveryDateCheckAlertProps = DeliveryDateCheckLine & {
 };
 
 /**
- * Shows the delivery date check of the line the form holds (spec "UI Changes"
- * item 3); `useDeliveryDateCheck` asks the server. It warns and offers the
+ * Shows the delivery date check of the line the form holds;
+ * `useDeliveryDateCheck` asks the server. It warns and offers the
  * earliest date; it never blocks the save. Saving with the warning shown keeps
  * the date, and the server records who kept it and when. A check that takes a
  * moment shows a spinner; at the Capacity level it says the shop's schedule is
@@ -38,7 +38,6 @@ export function DeliveryDateCheckAlert({
 }: DeliveryDateCheckAlertProps) {
   const { t } = useLingui();
   const { locale } = useLocale();
-  const formatQuantity = useQuantityFormatter();
   const { checkable, control, check, failed, showSpinner } =
     useDeliveryDateCheck(line);
 
@@ -72,9 +71,7 @@ export function DeliveryDateCheckAlert({
     return null;
   }
 
-  const promised = formatDate(line.promisedDate, undefined, locale);
   const earliest = formatDate(check.earliestDate, undefined, locale);
-  const free = formatQuantity(check.freeQuantity ?? 0);
   const updating = showSpinner;
 
   return (
@@ -95,20 +92,10 @@ export function DeliveryDateCheckAlert({
       <AlertDescription>
         <div className="flex flex-col gap-3">
           <span>
-            {check.constraint === "Stock" ? (
-              <Trans>
-                Free stock by {promised} is only {free}.
-              </Trans>
-            ) : check.constraint === "Capacity" ? (
-              <Trans>The shop cannot finish this by {promised}.</Trans>
-            ) : (
-              <Plural
-                value={check.leadTimeDays}
-                one="The lead time is # day."
-                other="The lead time is # days."
-              />
-            )}{" "}
-            <Trans>The earliest delivery date is {earliest}.</Trans>
+            <DeliveryDateReason
+              check={check}
+              promisedDate={line.promisedDate}
+            />
           </span>
           {check.constraint === "Capacity" && check.cause && (
             <span className="text-xs text-muted-foreground">{check.cause}</span>

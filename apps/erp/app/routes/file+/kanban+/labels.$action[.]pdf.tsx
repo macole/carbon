@@ -4,10 +4,12 @@
 
 import { dataOrThrow } from "@carbon/api/carbon.server";
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { KanbanLabelPDF } from "@carbon/documents/pdf";
 import type { KanbanLabelAction } from "@carbon/documents/zpl";
 import { getLogger } from "@carbon/logger";
-import { getRequestOrigin, labelSizes } from "@carbon/utils";
+import { getRequestOrigin } from "@carbon/utils/headers";
+import { labelSizes } from "@carbon/utils/labels";
 import { renderToStream } from "@react-pdf/renderer";
 import type { LoaderFunctionArgs } from "react-router";
 import { kanbanLabelSizes } from "~/modules/settings/settings.models";
@@ -19,9 +21,10 @@ const logger = getLogger("erp", "kanban-labels-pdf");
 const ACTIONS = ["order", "start", "complete", "all"] as const;
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, api } = await authorize(request, {
-    "inventory.kanbans": "View"
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    Permissions.Inventory.Kanbans.View
+  );
 
   // One action per card: Create, Start and Complete are separate cards.
   const action = ACTIONS.find((a) => a === params.action);

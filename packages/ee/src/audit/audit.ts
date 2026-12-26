@@ -2,7 +2,6 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
-import type { Database } from "@carbon/database";
 import {
   auditConfig,
   getAuditableTableNames
@@ -14,6 +13,7 @@ import type {
   AuditLogResponse,
   CreateAuditLogEntry
 } from "@carbon/database/audit.types";
+import { nothingWritten } from "@carbon/database/database-error";
 import {
   createEventSystemSubscription,
   deleteEventSystemSubscriptionsByName
@@ -210,7 +210,8 @@ export async function getGlobalAuditLog(
 }
 
 /**
- * Insert audit log entries (used by the audit handler task)
+ * Inserts audit log entries a service function writes itself. Tried three
+ * times while the error says nothing was written, then throws.
  */
 export async function insertAuditLogEntries(
   client: SupabaseClient,
@@ -219,19 +220,20 @@ export async function insertAuditLogEntries(
 ): Promise<number> {
   if (entries.length === 0) return 0;
 
-  const { data, error } = await (client as unknown as AuditRpcClient).rpc(
-    "insert_audit_log_batch",
-    {
-      p_company_id: companyId,
-      p_entries: entries
+  for (let attempt = 1; ; attempt++) {
+    const { data, error } = await (client as unknown as AuditRpcClient).rpc(
+      "insert_audit_log_batch",
+      {
+        p_company_id: companyId,
+        p_entries: entries
+      }
+    );
+    if (!error) return data ?? 0;
+    if (attempt === 3 || !nothingWritten(error)) {
+      throw new Error(`Failed to insert audit log entries: ${error.message}`);
     }
-  );
-
-  if (error) {
-    throw new Error(`Failed to insert audit log entries: ${error.message}`);
+    await new Promise((resolve) => setTimeout(resolve, attempt * 200));
   }
-
-  return data ?? 0;
 }
 
 /**
@@ -249,11 +251,7 @@ export async function enableAuditLog(
   // skipped there (a controlled deployment is Enterprise edition and would pass
   // `companyHasFeature` anyway; this is belt-and-suspenders).
   if (!CONTROLLED_ENVIRONMENT) {
-    await requireEntitlement(
-      client as unknown as SupabaseClient<Database>,
-      companyId,
-      "AUDIT_LOG"
-    );
+    await requireEntitlement(companyId, "AUDIT_LOG");
   }
 
   // Create the per-company audit log table

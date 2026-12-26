@@ -6,7 +6,7 @@ import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { anyOf } from "@carbon/database/access";
+import { Permissions } from "@carbon/database/access";
 import type { RunType } from "@carbon/database/run-type";
 import {
   Card,
@@ -17,7 +17,7 @@ import {
   HStack,
   RecordOutlet
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMemo } from "react";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
@@ -25,8 +25,8 @@ import { useLoaderData } from "react-router";
 import { DateTime, Hyperlink, JournalPreview } from "~/components";
 import { DocumentPage, DocumentSidebar } from "~/components/DocumentPage";
 import { useAccounts } from "~/components/Form/Account";
+import Money from "~/components/Money";
 import { useUser } from "~/hooks";
-import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
 import { revenueScheduleTypes } from "~/modules/accounting/accounting.models";
 import { getCompanyToday } from "~/modules/accounting/accounting.service";
 import {
@@ -72,7 +72,10 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
 export async function loader({ request, params }: LoaderFunctionArgs) {
   const { client, companyId, api } = await authorize(
     request,
-    anyOf(["accounting.revenueRecognition", "accounting.leases"], "View")
+    Permissions.some(
+      Permissions.Accounting.RevenueRecognition.View,
+      Permissions.Accounting.Leases.View
+    )
   );
 
   const { runId } = params;
@@ -215,10 +218,6 @@ export default function RevenueRecognitionRunDetailRoute() {
   const { run, lines, sources } = useLoaderData<typeof loader>();
   const { t } = useLingui();
   const { company } = useUser();
-  const currencyFormatter = useCurrencyFormatter({
-    currency: company.baseCurrencyCode
-  });
-
   const sectionLabels: Record<RevenueScheduleType, string> = {
     Deferral: t`Deferrals`,
     Accrual: t`Accruals`,
@@ -291,7 +290,7 @@ export default function RevenueRecognitionRunDetailRoute() {
             <Trans>Amount</Trans>
           </dt>
           <dd className="text-sm tabular-nums">
-            {currencyFormatter.format(totalAmount)}
+            <Money value={totalAmount} currency={company.baseCurrencyCode} />
           </dd>
         </div>
       </dl>
@@ -417,7 +416,10 @@ export default function RevenueRecognitionRunDetailRoute() {
                               )}
                             </div>
                             <div className="text-right tabular-nums font-medium">
-                              {currencyFormatter.format(Number(line.amount))}
+                              <Money
+                                value={Number(line.amount)}
+                                currency={company.baseCurrencyCode}
+                              />
                             </div>
                           </div>
                         );
@@ -437,7 +439,10 @@ export default function RevenueRecognitionRunDetailRoute() {
                       <div />
                       <div />
                       <div className="text-right font-mono text-sm tabular-nums font-medium">
-                        {currencyFormatter.format(sectionTotal)}
+                        <Money
+                          value={sectionTotal}
+                          currency={company.baseCurrencyCode}
+                        />
                       </div>
                     </div>
                   </div>

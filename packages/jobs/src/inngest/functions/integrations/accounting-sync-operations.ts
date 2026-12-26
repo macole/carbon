@@ -39,8 +39,11 @@ import {
   type ChargePolicyInput,
   claimPendingOperations,
   completeOperation,
+  countedAttempts,
   enqueueSyncOperation,
   failOperation,
+  getAttachmentFollowUp,
+  getAttemptedEntityIds,
   getJournalEntrySyncEntityId,
   getJournalPostingPolicyDecision,
   insertTerminalSyncOperation,
@@ -50,6 +53,7 @@ import {
   type PostingSyncSettings,
   parseJournalEntrySyncEntityId,
   RatelimitError,
+  releaseOperations,
   resolveMemoJournalPartyFromClient,
   resolvePostingSyncSettings,
   resolveSyncConfig,
@@ -61,7 +65,8 @@ import {
   type SyncOperationTrigger,
   type SyncProvider,
   type SyncResult,
-  skipOperation
+  skipOperation,
+  stopsBatch
 } from "@carbon/ee/accounting";
 import {
   applyLedgerDelegation,
@@ -69,11 +74,35 @@ import {
   type IntegrationTopology
 } from "@carbon/ee/sync";
 import { getLogger } from "@carbon/logger";
-import { groupBy } from "@carbon/utils";
+import { groupBy } from "@carbon/utils/object";
 import { parseDate } from "@internationalized/date";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { RetryAfterError } from "inngest";
 
 const logger = getLogger("jobs", "accounting-sync-operations");
+
+/** A huge Retry-After (a provider's daily limit) would park the run for hours. */
+const RATE_LIMIT_MAX_WAIT_SECONDS = 300;
+
+/**
+ * A provider's rate limit, as the error Inngest reschedules after the
+ * provider's Retry-After instead of retrying on its own short backoff. The
+ * drain has already put the group's unfinished rows back to Pending
+ * (`releaseOperations`), so the retry claims them. Any other error passes
+ * through unchanged.
+ */
+export function toInngestRetry(error: unknown): unknown {
+  if (!(error instanceof RatelimitError)) return error;
+  const waitSeconds = Math.min(
+    error.retryAfterSeconds,
+    RATE_LIMIT_MAX_WAIT_SECONDS
+  );
+  return new RetryAfterError(
+    `${error.message}; retrying after ${waitSeconds}s`,
+    waitSeconds * 1000,
+    { cause: error }
+  );
+}
 
 /**
  * Upper bound on claim iterations per drain so a single Inngest step cannot
@@ -153,7 +182,7 @@ export type JournalPostingDecision =
 
 /**
  * Decide whether a `journal` table event is a posting event worth a ledger
- * operation. Two paths enqueue (spec Phase B §2, amended 2026-07-09):
+ * operation. Two paths enqueue:
  *
  * - INSERT born `status='Posted'` with no `reversalOfId` — Carbon's `post-*`
  *   server functions insert journals already Posted (they are never UPDATEd
@@ -332,7 +361,7 @@ export type TerminalSyncOperationRequest = {
  * What to do with one journal posting event after the transition check AND
  * the v3 policy decision: skip (not a posting event), enqueue a push, or
  * record a terminal disposition (Excluded/Warning) so the journal is
- * accounted for either way (spec I1).
+ * accounted for either way.
  */
 export type JournalPostingOperationPlan =
   | { action: "skip"; reason: string }
@@ -462,9 +491,8 @@ export async function planJournalPostingOperation(args: {
     return { action: "skip", reason: transition.reason };
   }
 
-  // Effective state comes from the CALLER. This function is deliberately
-  // client-free for the simple cases (pinned by a test that fails if it ever
-  // touches the client), and resolving delegation needs a `companyIntegration`
+  // Effective state comes from the CALLER: this function reads only for the
+  // source types below, and resolving delegation needs a `companyIntegration`
   // read — so the caller, which already has one, does it.
   const { settings, syncConfig } = args.effective;
 
@@ -552,8 +580,7 @@ export type EffectivePostingState = {
  *
  * PURE, and the topology is injected. Two earlier shapes were wrong and both
  * broke tests: reading `companyIntegration` here made
- * `planJournalPostingOperation` touch the client (a contract an existing test
- * pins), and lazily importing the `@carbon/ee` barrel to get the registry booted
+ * `planJournalPostingOperation` read for every source type, and lazily importing the `@carbon/ee` barrel to get the registry booted
  * the server env at call time. The entry points already know the company; they
  * resolve the topology and pass it down.
  */
@@ -927,6 +954,70 @@ export function getSyncOperationCloseDecision(
 }
 
 /**
+ * Queue a document's files after the document reached the ledger
+ * (`getAttachmentFollowUp`): the drain's next claim sends them. Best effort:
+ * the document is already closed, so a failed enqueue is logged and the
+ * files wait for "Send files for earlier documents".
+ */
+async function enqueueAttachmentFollowUp(
+  args: {
+    client: SupabaseClient<Database>;
+    companyId: string;
+    integration: string;
+    provider: SyncProvider;
+    integrationMetadata: unknown;
+  },
+  operation: SyncOperation,
+  decision: SyncOperationCloseDecision
+): Promise<void> {
+  const entityType = getAttachmentFollowUp({
+    entityType: operation.entityType,
+    direction: operation.direction,
+    outcome: decision.outcome,
+    externalId:
+      decision.outcome === "completed" ? decision.externalId : undefined,
+    integrationMetadata: args.integrationMetadata,
+    providerSupports: (candidate) =>
+      SyncFactory.supports(args.provider.id, candidate)
+  });
+  if (!entityType) return;
+
+  try {
+    const { error } = await enqueueSyncOperation(args.client, {
+      companyId: args.companyId,
+      integration: args.integration,
+      entityType,
+      entityId: operation.entityId,
+      direction: "push-to-accounting",
+      // Follows the document's completed push, so the cooldown never holds it.
+      trigger: "reconcile",
+      idempotencyKey: getSyncOperationIdempotencyKey({
+        entityType,
+        entityId: operation.entityId,
+        direction: "push-to-accounting",
+        scope: `after:${operation.id}:${operation.attemptCount}`
+      }),
+      createdBy: operation.createdBy
+    });
+    if (error) {
+      logger.error("Could not queue a document's files for the ledger", {
+        companyId: args.companyId,
+        entityType,
+        entityId: operation.entityId,
+        error
+      });
+    }
+  } catch (error) {
+    logger.error("Queueing a document's files for the ledger threw", {
+      companyId: args.companyId,
+      entityType,
+      entityId: operation.entityId,
+      error
+    });
+  }
+}
+
+/**
  * Drain the ledger for one company + integration: claim Pending (and stale
  * In Flight) operations, run the same entity syncers the entry points used
  * to call directly, and close every claimed operation out. Claimed rows are
@@ -940,8 +1031,9 @@ export function getSyncOperationCloseDecision(
  * per posting date. Individual-mode journal operations drain normally
  * through the JournalEntrySyncer.
  *
- * A RatelimitError propagates so the caller's retry machinery applies;
- * claimed rows stay In Flight and become re-claimable once stale. An
+ * A rate limit propagates as Inngest's RetryAfterError (`toInngestRetry`),
+ * after the group's finished rows are closed and the rest of the claim
+ * released to Pending (`releaseOperations`). An
  * AccountingAuthError propagates the same way — a dead grant fails every
  * group identically, and the cron's per-tenant handler must see it to count
  * it toward auto-disable. Any other group-level error marks that group's
@@ -1031,11 +1123,12 @@ export async function drainSyncOperations(args: {
     // provider call every drain.
     const workable: SyncOperation[] = [];
     for (const operation of claimed.data) {
-      if (operation.attemptCount > MAX_SYNC_OPERATION_ATTEMPTS) {
+      if (countedAttempts(operation) > MAX_SYNC_OPERATION_ATTEMPTS) {
         summary.failed++;
         await failOperation(args.client, {
           id: operation.id,
           companyId: operation.companyId,
+          attemptCount: operation.attemptCount,
           errorCode: "ATTEMPTS_EXHAUSTED",
           errorMessage: `Sync was attempted ${operation.attemptCount} times without reaching a terminal outcome; parked as Failed — retry manually once the underlying issue is fixed`
         });
@@ -1056,6 +1149,22 @@ export async function drainSyncOperations(args: {
       const { entityType, direction } = first;
 
       try {
+        // Only an entity an earlier attempt may have created pays the
+        // provider's recovery read before its create.
+        const attempted =
+          direction === "push-to-accounting"
+            ? await getAttemptedEntityIds(args.client, {
+                companyId: args.companyId,
+                integration: args.integration,
+                operations
+              })
+            : null;
+        if (attempted?.error) {
+          throw new Error(
+            `Failed to read earlier sync attempts: ${attempted.error}`
+          );
+        }
+
         const syncer = SyncFactory.getSyncer({
           database: args.database,
           companyId: args.companyId,
@@ -1063,7 +1172,24 @@ export async function drainSyncOperations(args: {
           config: args.provider.getSyncConfig(
             entityType as AccountingEntityType
           ),
-          entityType: entityType as AccountingEntityType
+          entityType: entityType as AccountingEntityType,
+          ...(attempted
+            ? {
+                attempted: {
+                  entityType: entityType as AccountingEntityType,
+                  ids: new Map(
+                    operations
+                      .filter((operation) =>
+                        attempted.data.has(operation.entityId)
+                      )
+                      .map((operation) => [
+                        operation.entityId,
+                        `${operation.id}:${operation.attemptCount}`
+                      ])
+                  )
+                }
+              }
+            : {})
         });
 
         const entityIds = operations.map((operation) => operation.entityId);
@@ -1080,49 +1206,76 @@ export async function drainSyncOperations(args: {
               ? r.localId === operation.entityId
               : r.remoteId === operation.entityId
           );
+          // Not reached before the batch stopped: released below.
+          if (!syncResult && result.stoppedBy !== undefined) continue;
 
           const decision = getSyncOperationCloseDecision(operation, syncResult);
 
-          if (decision.outcome === "failed") {
-            summary.failed++;
-            // Structured journal pre-flight failures keep their errorCode,
-            // Warning/Failed flag and metadata; other errors flatten to a
-            // string exactly as before
-            await failOperation(args.client, {
-              id: operation.id,
-              companyId: operation.companyId,
-              ...decision.record
-            });
-            continue;
-          }
-
-          if (decision.outcome === "skipped") {
-            summary.skipped++;
-            await skipOperation(args.client, {
-              id: operation.id,
-              companyId: operation.companyId,
-              reason: decision.reason
-            });
-            continue;
-          }
-
-          summary.completed++;
-          await completeOperation(args.client, {
+          const attempt = {
             id: operation.id,
             companyId: operation.companyId,
-            ...(decision.externalId ? { externalId: decision.externalId } : {})
-          });
+            attemptCount: operation.attemptCount
+          };
+          // Structured journal pre-flight failures keep their errorCode,
+          // Warning/Failed flag and metadata; other errors flatten to a
+          // string exactly as before
+          const closed =
+            decision.outcome === "failed"
+              ? await failOperation(args.client, {
+                  ...attempt,
+                  ...decision.record
+                })
+              : decision.outcome === "skipped"
+                ? await skipOperation(args.client, {
+                    ...attempt,
+                    reason: decision.reason
+                  })
+                : await completeOperation(args.client, {
+                    ...attempt,
+                    ...(decision.externalId
+                      ? { externalId: decision.externalId }
+                      : {})
+                  });
+
+          // Counted only once the close applied: no row means a newer claim
+          // holds the operation and closes it itself.
+          if (closed.error) {
+            logger.error("Could not close a sync operation", {
+              operationId: operation.id,
+              outcome: decision.outcome,
+              error: closed.error
+            });
+          } else if (closed.data) {
+            summary[decision.outcome]++;
+            await enqueueAttachmentFollowUp(args, operation, decision);
+          }
         }
+
+        if (result.stoppedBy !== undefined) throw result.stoppedBy;
       } catch (error) {
+        if (stopsBatch(error)) {
+          // Every row this claim took and the drain did not close goes back
+          // to Pending for the retry, the later groups' too: `releaseOperations`
+          // leaves the closed ones alone.
+          await releaseOperations(args.database, {
+            companyId: args.companyId,
+            operations: workable,
+            rateLimited: error instanceof RatelimitError
+          }).catch((releaseError: unknown) =>
+            logger.error("Could not release the claimed sync operations", {
+              companyId: args.companyId,
+              error: releaseError
+            })
+          );
+        }
         if (error instanceof AccountingAuthError) {
           throw error;
         }
         if (error instanceof RatelimitError) {
-          const { retryAfterSeconds } = error.rateLimitInfo;
           logger.warning("Drain hit the rate limit; will retry", {
-            retryAfterSeconds
+            retryAfterSeconds: error.retryAfterSeconds
           });
-          throw error;
+          throw toInngestRetry(error);
         }
 
         const errorMessage =
@@ -1133,6 +1286,7 @@ export async function drainSyncOperations(args: {
           await failOperation(args.client, {
             id: operation.id,
             companyId: operation.companyId,
+            attemptCount: operation.attemptCount,
             errorMessage
           });
         }
@@ -1404,40 +1558,6 @@ export function getNettedPositiveCents(
     if (cents > 0) sum += cents;
   }
   return sum;
-}
-
-/**
- * Compare per-month debit totals (cents). A month drifts when the absolute
- * difference exceeds 0.01 (strictly more than one cent — a single rounding
- * cent is tolerated). Months present on either side participate; a missing
- * side counts as zero.
- */
-export function compareMonthlyTotals(args: {
-  carbonCentsByMonth: ReadonlyMap<string, number>;
-  providerCentsByMonth: ReadonlyMap<string, number>;
-}): Array<Extract<ReconciliationDriftEntry, { type: "mismatch" }>> {
-  const months = new Set([
-    ...args.carbonCentsByMonth.keys(),
-    ...args.providerCentsByMonth.keys()
-  ]);
-
-  const drift: Array<Extract<ReconciliationDriftEntry, { type: "mismatch" }>> =
-    [];
-
-  for (const month of [...months].sort()) {
-    const carbonCents = args.carbonCentsByMonth.get(month) ?? 0;
-    const providerCents = args.providerCentsByMonth.get(month) ?? 0;
-    if (Math.abs(carbonCents - providerCents) > 1) {
-      drift.push({
-        type: "mismatch",
-        month,
-        carbonTotal: carbonCents / 100,
-        providerTotal: providerCents / 100
-      });
-    }
-  }
-
-  return drift;
 }
 
 /**
@@ -1728,7 +1848,7 @@ export function shouldEnqueueMissingDocument(args: {
 // *        Tie-out computations (cron, v4 Pillar E)        *
 // \********************************************************/
 // Pure helpers for the accounting-reconciliation cron's per-period ×
-// per-account tie-out pass (v3 spec §5). Kept in this import-light module
+// per-account tie-out pass. Kept in this import-light module
 // so they are unit-testable without booting the Inngest client (same
 // rationale as the sweep helpers above); tests live in
 // accounting-reconciliation.test.ts.
@@ -1756,7 +1876,7 @@ export function getTieOutScopeStart(args: {
 
 /**
  * The five tie-out amount buckets a posted journal's debit-signed line
- * amounts land in, based on its sync disposition (spec §5 internal
+ * amounts land in, based on its sync disposition (internal
  * completeness: carbonPosted = synced + docBacked + excluded + pending +
  * blocked).
  */
@@ -1788,7 +1908,7 @@ export const DOC_BACKED_ERROR_CODE = "DOC_BACKED";
  * - Excluded/DOC_BACKED → docBacked only while the backing document is
  *   actually delivered (its own op Completed, or an external mapping
  *   exists), else pending — a doc-backed journal is only "in the GL" if
- *   the document really synced (spec §5);
+ *   the document really synced;
  * - other Excluded → excluded;
  * - Pending / In Flight → pending;
  * - Failed / Warning / Skipped → blocked.

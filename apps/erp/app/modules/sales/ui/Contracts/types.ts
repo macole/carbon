@@ -3,19 +3,20 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { Database } from "@carbon/database";
+import type { ContractPlannedInvoice } from "@carbon/database/contract-schedule";
 import type {
-  ContractPlannedInvoice,
   ContractPositionMonth,
   ContractRevenueRow,
   RevenueMonth
-} from "@carbon/utils";
+} from "@carbon/utils/contract-revenue";
+import type { SalesInvoiceStateFields } from "~/modules/invoicing/invoicing.utils";
 import type {
   getContractAmendments,
   getContractInvoiceSchedule,
   getContractLines,
   getContracts
-} from "../../sales.service";
-import type { ContractInvoiceTotal } from "../../sales.utils";
+} from "~/modules/sales/sales.service";
+import type { ContractInvoiceTotal } from "~/modules/sales/sales.utils";
 
 type Enums = Database["public"]["Enums"];
 
@@ -62,9 +63,7 @@ export type ContractInvoiceLinks = Record<
   {
     id: string;
     invoiceId: string;
-    status: Enums["salesInvoiceStatus"];
-    automationHoldReason: string | null;
-  }
+  } & SalesInvoiceStateFields
 >;
 
 /** The credit memo a cancellation credit row sits on, keyed by memo id. */

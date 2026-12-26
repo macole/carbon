@@ -3,7 +3,13 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
-import { anyOf, holdsGate, pagesOf } from "@carbon/database/access";
+import {
+  anyOf,
+  holdsGate,
+  pagesOf,
+  Permissions
+} from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import { useLoaderQuery } from "@carbon/query";
 import {
   Badge,
@@ -33,7 +39,8 @@ import {
   Thead,
   Tr,
   useViewport,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
 import type { ChartConfig } from "@carbon/react/Chart";
 import {
@@ -41,7 +48,7 @@ import {
   ChartTooltip,
   ChartTooltipContent
 } from "@carbon/react/Chart";
-import { formatDurationMilliseconds, round } from "@carbon/utils";
+import { formatDurationMilliseconds } from "@carbon/utils/duration";
 import { getLocalTimeZone, parseDate, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useDateFormatter, useNumberFormatter } from "@react-aria/i18n";
@@ -90,7 +97,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const can = {
     dispatches: holdsGate(
       permissions,
-      { "resources.dispatches": "View" },
+      Permissions.Resources.Dispatches.View,
       companyId
     )
   };
@@ -324,18 +331,16 @@ export default function MaintenanceDashboard() {
         : 0
       : ((total - previousTotal) / previousTotal) * 100;
 
-  const formatValue = (value: number) => {
-    // Time-based KPIs (MTTR, MTBF) - value is in seconds
-    if (selectedKpi === "mttr" || selectedKpi === "mtbf") {
-      return formatDurationMilliseconds(value * 1000, { style: "short" });
-    }
-    // Cost-based KPIs
-    if (selectedKpi === "sparePartCost") {
-      return currencyFormatter.format(value);
-    }
-    // Count-based KPIs
-    return numberFormatter.format(value);
-  };
+  // Time-based KPIs (MTTR, MTBF) are in seconds; the rest are counts, but
+  // for the one cost-based KPI.
+  const formatMeasure = (value: number) =>
+    selectedKpi === "mttr" || selectedKpi === "mtbf"
+      ? formatDurationMilliseconds(value * 1000, { style: "short" })
+      : numberFormatter.format(value);
+  const formatValue = (value: number) =>
+    selectedKpi === "sparePartCost"
+      ? currencyFormatter.format(value)
+      : formatMeasure(value);
 
   const formattedTotal = formatValue(total);
   const kpiLabel = kpiLabels[selectedKpiData.key];
@@ -515,7 +520,11 @@ export default function MaintenanceDashboard() {
               ) : (
                 <>
                   <p className="text-3xl font-medium tracking-tighter">
-                    {formatValue(total)}
+                    {selectedKpi === "sparePartCost" ? (
+                      <MoneyText value={total} formatter={currencyFormatter} />
+                    ) : (
+                      formatMeasure(total)
+                    )}
                   </p>
                   <Badge
                     variant={

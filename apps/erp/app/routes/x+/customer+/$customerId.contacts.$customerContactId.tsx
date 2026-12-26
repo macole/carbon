@@ -11,9 +11,10 @@ import {
 } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
 import { useCompanySettings } from "~/hooks";
@@ -21,13 +22,12 @@ import {
   CUSTOMER_CONTACT_EMAIL_REQUIRED,
   customerContactValidator
 } from "~/modules/sales/sales.models";
-import { updateCustomerContact } from "~/modules/sales/sales.service";
 import { CustomerContactForm } from "~/modules/sales/ui/Customer";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "sales.customers": "View" });
+  const { api } = await authorize(request, Permissions.Sales.Customers.View);
 
   const { customerId, customerContactId } = params;
   if (!customerId) throw notFound("customerId not found");
@@ -51,9 +51,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await authorize(request, {
-    "sales.customers": "Edit"
-  });
+  const { api } = await authorize(request, Permissions.Sales.Customers.Edit);
 
   const { customerId, customerContactId } = params;
   if (!customerId) throw notFound("customerId not found");
@@ -76,9 +74,9 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (contactId === undefined)
     throw badRequest("contactId is undefined from form data");
 
-  const update = await updateCustomerContact(client, {
-    companyId,
+  const update = await api.sales.updateCustomerContact({
     contactId,
+    customerContactId,
     contact,
     customerLocationId,
     customFields: setCustomFields(formData)

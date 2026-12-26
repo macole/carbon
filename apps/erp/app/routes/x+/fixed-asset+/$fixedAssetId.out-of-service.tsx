@@ -7,9 +7,10 @@ import { error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { fixedAssetOutOfServiceValidator } from "~/modules/accounting/accounting.models";
 import { outOfServiceRefusal } from "~/modules/accounting/accounting.service";
@@ -17,9 +18,10 @@ import { FixedAssetOutOfServiceForm } from "~/modules/accounting/ui/FixedAssets"
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "accounting.assets": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Accounting.Assets.View
+  );
 
   const { fixedAssetId } = params;
   if (!fixedAssetId) throw notFound("fixedAssetId not found");
@@ -43,8 +45,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   return null;
 }
 
-// POST with `?intent=return` clears the out-of-service state and needs no
-// body; a plain POST takes the asset out of service with the form's reason.
+/**
+ * POST with `?intent=return` clears the out-of-service state and needs no
+ * body; a plain POST takes the asset out of service with the form's reason.
+ */
 export async function action(args: ActionFunctionArgs) {
   if (new URL(args.request.url).searchParams.get("intent") === "return") {
     const input = await validator().request(args, {

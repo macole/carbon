@@ -22,16 +22,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LuChevronDown } from "react-icons/lu";
 import { BottomBar } from "~/components/Layout/Mobile/ChromeSlots";
 import { useSetAppBarOverride } from "~/components/Layout/Mobile/useAppBarOverride";
+import Money from "~/components/Money";
+import type { DownloadProps } from "~/components/Table/components/Download";
+import type { ColumnFilter } from "~/components/Table/components/Filter/types";
+import { InfiniteStatus } from "~/components/Table/components/InfiniteStatus";
+import { RowLimitNote } from "~/components/Table/components/RowLimitNote";
+import { rowLabelOf } from "~/components/Table/components/SyntheticColumns";
+import type { InfiniteRows, ServerExportLinks } from "~/components/Table/types";
+import {
+  findScrollParent,
+  useInfiniteScroll
+} from "~/components/Table/useInfiniteScroll";
+import { useVirtualRows } from "~/components/Table/useVirtualRows";
 import { useUrlParams } from "~/hooks";
-import type { fieldMappings } from "~/modules/shared/imports.models";
-import type { InfiniteRows, ServerExportLinks } from "../../types";
-import { findScrollParent, useInfiniteScroll } from "../../useInfiniteScroll";
-import { useVirtualRows } from "../../useVirtualRows";
-import type { DownloadProps } from "../Download";
-import type { ColumnFilter } from "../Filter/types";
-import { InfiniteStatus } from "../InfiniteStatus";
-import { RowLimitNote } from "../RowLimitNote";
-import { rowLabelOf } from "../SyntheticColumns";
+import type { fieldMappings } from "~/modules/shared/shared.models";
 import { CompactEmpty, CompactLoading, CompactNoResults } from "./CompactEmpty";
 import { CompactRow } from "./CompactRow";
 import { CompactToolbar } from "./CompactToolbar";
@@ -113,6 +117,7 @@ export type CompactListProps<T> = {
     label: ReactNode;
     value: number;
     formatter?: (value: number) => string;
+    currency?: string;
   }[];
 };
 
@@ -509,7 +514,13 @@ function CompactTotals({
 }) {
   const [open, setOpen] = useState(false);
   const formatTotal = (total: (typeof totals)[number]) =>
-    total.formatter ? total.formatter(total.value) : format(total.value);
+    total.currency ? (
+      <Money value={total.value} currency={total.currency} />
+    ) : total.formatter ? (
+      total.formatter(total.value)
+    ) : (
+      format(total.value)
+    );
   const first = totals[0]!;
 
   return (

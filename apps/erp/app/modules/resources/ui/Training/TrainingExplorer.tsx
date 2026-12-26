@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Array as ArrayInput,
   Hidden,
@@ -45,7 +46,7 @@ import { Trans, useLingui } from "@lingui/react/macro";
 import type { DragControls } from "motion/react";
 import { Reorder, useDragControls } from "motion/react";
 import type { ReactNode } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   LuArrowRightLeft,
@@ -229,7 +230,7 @@ export default function TrainingExplorer() {
             </Reorder.Group>
           ) : (
             <Empty>
-              {permissions.has({ "resources.training": "Edit" }) && (
+              {permissions.has(Permissions.Resources.Training.Edit) && (
                 <Button
                   isDisabled={isDisabled}
                   leftIcon={<LuCirclePlus />}
@@ -255,7 +256,7 @@ export default function TrainingExplorer() {
                 className="w-full"
                 isDisabled={
                   isDisabled ||
-                  !permissions.has({ "resources.training": "Edit" })
+                  !permissions.has(Permissions.Resources.Training.Edit)
                 }
                 leftIcon={<LuCirclePlus />}
                 variant="secondary"
@@ -441,7 +442,7 @@ function TrainingQuestionItem({
               <DropdownMenuItem
                 shortcut={MENU_ITEM_SHORTCUTS.delete}
                 destructive
-                disabled={!permissions.has({ "resources.training": "Edit" })}
+                disabled={!permissions.has(Permissions.Resources.Training.Edit)}
                 onClick={(e) => {
                   e.stopPropagation();
                   onDelete(question);
@@ -533,6 +534,7 @@ function TrainingQuestionFormBody({
   const [correctBoolean, setCorrectBoolean] = useState(
     initialValues.correctBoolean ?? false
   );
+  const correctBooleanId = useId();
   const [matchingPairs, setMatchingPairs] = useState<
     Array<{ left: string; right: string }>
   >(() => {
@@ -655,10 +657,14 @@ function TrainingQuestionFormBody({
               </Label>
               <HStack>
                 <Switch
+                  aria-label={t`Correct Answer`}
+                  aria-describedby={correctBooleanId}
                   checked={correctBoolean}
                   onCheckedChange={setCorrectBoolean}
                 />
-                <span>{correctBoolean ? "True" : "False"}</span>
+                <span id={correctBooleanId}>
+                  {correctBoolean ? "True" : "False"}
+                </span>
               </HStack>
             </VStack>
           )}

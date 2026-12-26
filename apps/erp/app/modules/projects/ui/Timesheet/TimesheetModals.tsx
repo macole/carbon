@@ -23,11 +23,8 @@ import {
   TabsTrigger,
   VStack
 } from "@carbon/react";
-import {
-  INPUT_FORMAT,
-  INPUT_STEP,
-  type ServiceTimeRowJob
-} from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
+import type { ServiceTimeRowJob } from "@carbon/utils/service-job";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { type ReactNode, useState } from "react";
 import { LuChevronDown, LuChevronRight, LuTriangleAlert } from "react-icons/lu";
@@ -42,15 +39,15 @@ import {
   TextArea,
   useChargeNumbers
 } from "~/components/Form";
-import { timesheetServiceRowValidator } from "~/modules/service/service.models";
-import { path } from "~/utils/path";
-import type { RdActivityRole } from "../../projects.models";
+import type { RdActivityRole } from "~/modules/projects/projects.models";
 import {
   rdActivityRoles,
   timesheetCorrectionValidator,
   timesheetRowValidator
-} from "../../projects.models";
-import { useRdActivityRoleLabels } from "../RdTax/useRdTaxLabels";
+} from "~/modules/projects/projects.models";
+import { useRdActivityRoleLabels } from "~/modules/projects/ui/RdTax/useRdTaxLabels";
+import { timesheetServiceRowValidator } from "~/modules/service/service.models";
+import { path } from "~/utils/path";
 
 /** A row added to the week, empty until hours are entered. */
 export type AddedRow = {

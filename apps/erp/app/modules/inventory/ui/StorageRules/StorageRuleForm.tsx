@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { Boolean, ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -21,7 +22,7 @@ import {
   SURFACES_BY_TARGET_TYPE,
   TRANSACTION_SURFACES,
   type TransactionSurface
-} from "@carbon/utils";
+} from "@carbon/utils/rules";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import type { z } from "zod";
@@ -33,15 +34,17 @@ import {
   TextArea
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
+import { storageRuleValidator } from "~/modules/inventory/inventory.models";
 import { path } from "~/utils/path";
-import { storageRuleValidator } from "../../inventory.models";
 import ItemFilterSelector from "./ItemFilterSelector";
 import MessageWithTokens from "./MessageWithTokens";
 import RuleBuilder from "./RuleBuilder";
 import SeveritySelect from "./SeveritySelect";
 import SurfacesField from "./SurfacesField";
 
-type StorageRuleFormInitial = Partial<z.infer<typeof storageRuleValidator>> & {
+type StorageRuleFormInitial = Partial<
+  Omit<z.infer<typeof storageRuleValidator>, "conditionAst">
+> & {
   conditionAst?: ConditionAst;
 };
 
@@ -61,12 +64,10 @@ export default function StorageRuleForm({
 
   const isEditing = !!initialValues.id;
   const isDisabled = isEditing
-    ? !permissions.has({ "inventory.storageRules": "Edit" })
-    : !permissions.has({ "inventory.storageRules": "Create" });
+    ? !permissions.has(Permissions.Inventory.StorageRules.Edit)
+    : !permissions.has(Permissions.Inventory.StorageRules.Create);
 
-  const conditionAstInitial: ConditionAst = (initialValues.conditionAst as
-    | ConditionAst
-    | undefined) ?? {
+  const conditionAstInitial: ConditionAst = initialValues.conditionAst ?? {
     kind: "all",
     conditions: []
   };
@@ -87,7 +88,7 @@ export default function StorageRuleForm({
   // whatever was saved.
   const defaultSurfaces = (initialValues.surfaces ??
     TRANSACTION_SURFACES.filter((s) =>
-      SURFACES_BY_TARGET_TYPE[targetType].includes(s as never)
+      SURFACES_BY_TARGET_TYPE[targetType].includes(s)
     )) as TransactionSurface[];
 
   // Live mirror of the rule's selected surfaces. RuleBuilder forwards this to

@@ -2,7 +2,9 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   HStack,
   ModalDrawer,
@@ -17,8 +19,7 @@ import {
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useState } from "react";
-import { useFetcher } from "react-router";
+import { useState } from "react";
 import type { z } from "zod";
 import {
   CustomFormFields,
@@ -29,12 +30,12 @@ import {
   Submit
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   paymentTermsCalculationMethod,
   paymentTermValidator
-} from "../../accounting.models";
-import type { PaymentTermCalculationMethod } from "../../types";
+} from "~/modules/accounting/accounting.models";
+import type { PaymentTermCalculationMethod } from "~/modules/accounting/types";
+import { path } from "~/utils/path";
 
 type PaymentTermFormProps = {
   initialValues: z.infer<typeof paymentTermValidator>;
@@ -51,27 +52,25 @@ const PaymentTermForm = ({
 }: PaymentTermFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
   const [selectedCalculationMethod, setSelectedCalculationMethod] =
     useState<PaymentTermCalculationMethod>(initialValues.calculationMethod);
 
-  useEffect(() => {
-    if (type !== "modal" || !open) return;
-
-    if (fetcher.state === "loading" && fetcher.data?.data) {
+  // Only a modal reacts here: the page form's route handles its own result.
+  // A modal closed by hand mid-save already ran onClose: skip it and the toast.
+  // A failed save comes back as {} with the route's flash: no new row means it
+  // failed, and the flash is its one toast, so there is no onError.
+  const fetcher = useAction<PostgrestResponse<{ id: string }>>({
+    onSuccess: (data) => {
+      if (type !== "modal" || !open || !data.data) return;
       onClose?.();
       toast.success(t`Created payment term`);
-    } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toast.error(
-        t`Failed to create payment term: ${fetcher.data.error.message}`
-      );
     }
-  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
+  });
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.has({ "accounting.paymentTerms": "Edit" })
-    : !permissions.has({ "accounting.paymentTerms": "Create" });
+    ? !permissions.has(Permissions.Accounting.PaymentTerms.Edit)
+    : !permissions.has(Permissions.Accounting.PaymentTerms.Create);
 
   const calculationMethodOptions = paymentTermsCalculationMethod.map((v) => ({
     label: v,

@@ -40,7 +40,7 @@ import {
   toastError,
   VStack
 } from "@carbon/react";
-import { MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils";
+import { MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils/const";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { FileObject } from "@supabase/storage-js";
 import type { ChangeEvent } from "react";
@@ -483,7 +483,9 @@ const OpportunityLineDocuments = ({
                             target="_blank"
                             to={getModelPath(modelUpload)}
                           >
-                            {modelUpload.modelName}
+                            <span className="min-w-0 [overflow-wrap:anywhere]">
+                              {modelUpload.modelName}
+                            </span>
                           </Hyperlink>
                         </VStack>
                         <ModelOptimizedIndicator

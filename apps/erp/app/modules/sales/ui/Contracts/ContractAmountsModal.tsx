@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -14,7 +15,8 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP, monthStart } from "@carbon/utils";
+import { monthStart } from "@carbon/utils/contract-revenue";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
@@ -172,7 +174,7 @@ const ContractAmountsBody = ({
         <Submit
           withBlocker={false}
           isDisabled={
-            !date || !permissions.has({ "sales.serviceContracts": "Edit" })
+            !date || !permissions.has(Permissions.Sales.ServiceContracts.Edit)
           }
         >
           <Trans>Add</Trans>

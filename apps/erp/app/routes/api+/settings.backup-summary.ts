@@ -3,10 +3,11 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { LoaderFunctionArgs } from "react-router";
-import { BACKUP_SUMMARY_GROUPS } from "~/modules/settings/backups.areas";
 import { canManageBackups } from "~/modules/settings/settings.service";
+import { BACKUP_SUMMARY_GROUPS } from "~/modules/settings/settings.utils";
 
 async function countEntity(
   client: SupabaseClient,
@@ -26,14 +27,16 @@ async function countEntity(
   }
 }
 
-// Lazy-loaded by the backup-contents popover (only when opened). Returns a
-// headline row count per entity, grouped, plus a grand total.
+/**
+ * Lazy-loaded by the backup-contents popover (only when opened). Returns a
+ * headline row count per entity, grouped, plus a grand total.
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
   const { client, companyId, companyGroupId, email } = await authorize(
     request,
-    { "settings.backups": "View" }
+    Permissions.Settings.Backups.View
   );
-  if (!(await canManageBackups(client, companyId, email)))
+  if (!(await canManageBackups(companyId, email)))
     throw new Response("Not found", { status: 404 });
 
   // Keys and counts only — the popover owns the labels (msg descriptors it

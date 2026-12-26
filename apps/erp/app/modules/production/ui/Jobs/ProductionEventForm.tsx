@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { TextArea, ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -32,8 +33,9 @@ import {
   Submit,
   WorkCenter
 } from "~/components/Form";
+import PauseReason from "~/components/Form/PauseReasonPicker";
 import { usePermissions } from "~/hooks";
-import { productionEventValidator } from "../../production.models";
+import { productionEventValidator } from "~/modules/production/production.models";
 
 type ProductionEventFormProps = {
   initialValues: z.infer<typeof productionEventValidator>;
@@ -81,8 +83,8 @@ const ProductionEventForm = ({
   );
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.has({ "production.jobs": "Edit" })
-    : !permissions.has({ "production.jobs": "Create" });
+    ? !permissions.has(Permissions.Production.Jobs.Edit)
+    : !permissions.has(Permissions.Production.Jobs.Create);
   return (
     <Drawer
       open={dialog.open}
@@ -142,6 +144,7 @@ const ProductionEventForm = ({
                 minValue={startTime}
                 onChange={setEndTime}
               />
+              <PauseReason name="pauseReasonId" label={t`Pause Reason`} />
               <TextArea name="notes" label={t`Notes`} />
             </VStack>
           </DrawerBody>

@@ -12,8 +12,10 @@ import type { NodeExecutor } from "./types";
 
 const GONE = "This step is no longer available.";
 
-// One item only. Batching belongs to the engine, which calls this once per item —
-// a loop here would make one step row stand for many effects.
+/**
+ * One item only. Batching belongs to the engine, which calls this once per item —
+ * a loop here would make one step row stand for many effects.
+ */
 export const actionExecutor: NodeExecutor<ActionNode> = {
   permission: (node, catalog) =>
     catalog.getAction(node.data.action)?.permission,
@@ -35,6 +37,9 @@ export const actionExecutor: NodeExecutor<ActionNode> = {
     );
     if (!outcome.ok) {
       return { status: "Failed", error: outcome.error, handle: FAILURE_HANDLE };
+    }
+    if ("skipped" in outcome) {
+      return { status: "Skipped", reason: outcome.summary };
     }
 
     return {

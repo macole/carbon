@@ -5,12 +5,16 @@
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { RecordOutlet } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
+import { isTransactionSurface } from "@carbon/utils/rules";
 import { msg } from "@lingui/core/macro";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
+import { z } from "zod";
 import { usePlanGate } from "~/hooks/usePlanGate";
+import { storageRuleSeverities } from "~/modules/inventory/inventory.models";
 import StorageRulesGroups from "~/modules/inventory/ui/StorageRules/StorageRulesGroups";
 import StorageRulesUpgradeOverlay from "~/modules/inventory/ui/StorageRules/StorageRulesUpgradeOverlay";
 import type { Handle } from "~/utils/handle";
@@ -23,9 +27,10 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "inventory.storageRules": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Inventory.StorageRules.View
+  );
 
   const rules = await api.shared.getEnforcementRules({
     search: null,
@@ -50,6 +55,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const countsData = (counts.data ?? {}) as Record<string, number>;
   const rows = (rules.data?.rows ?? []).map((r) => ({
     ...r,
+    severity: z.enum(storageRuleSeverities).parse(r.severity),
+    surfaces: r.surfaces?.filter(isTransactionSurface),
     assignmentCount: countsData[r.id] ?? 0
   }));
 
@@ -66,7 +73,7 @@ export default function StorageRulesRoute() {
 
   return (
     <>
-      <StorageRulesGroups rules={rows as never} />
+      <StorageRulesGroups rules={rows} />
       <RecordOutlet />
     </>
   );

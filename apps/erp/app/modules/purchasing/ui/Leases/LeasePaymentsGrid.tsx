@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Button,
   MENU_ITEM_SHORTCUTS,
@@ -9,7 +10,7 @@ import {
   MenuItem,
   useDisclosure
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useMemo } from "react";
@@ -67,7 +68,7 @@ const LeasePaymentsGrid = ({
   const currencyDecimals = useCurrencyDecimals(currencyCode);
   const canEdit =
     lease.status === "Draft" &&
-    permissions.has({ "purchasing.leases": "Edit" });
+    permissions.has(Permissions.Purchasing.Leases.Edit);
 
   const addPayment = useDisclosure();
   const regenerate = useDisclosure();
@@ -167,7 +168,7 @@ const LeasePaymentsGrid = ({
         accessorKey: "amount",
         header: t`Amount`,
         cell: ({ row }) => (
-          <Money value={row.original.amount} currencyCode={currencyCode} />
+          <Money value={row.original.amount} currency={currencyCode} />
         )
       }
     ],
@@ -285,7 +286,7 @@ const LeasePaymentsGrid = ({
                 <span className="text-muted-foreground">
                   <Trans>Total Payments</Trans>
                 </span>
-                <Money value={total} currencyCode={currencyCode} />
+                <Money value={total} currency={currencyCode} />
               </span>
             </div>
           </>

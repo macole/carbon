@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   Checkbox,
@@ -66,15 +67,16 @@ import { usePaymentTerm } from "~/components/Form/PaymentTerm";
 import { useShippingMethod } from "~/components/Form/ShippingMethod";
 import { useLineItemRows } from "~/components/LineItemRows";
 import { ConfirmDelete } from "~/components/Modals";
+import Money from "~/components/Money";
 import type { InfiniteOptions } from "~/components/Table";
-import { useCurrencyFormatter, usePermissions } from "~/hooks";
+import { useCurrencyFormatter, usePermissions, useBaseCurrency } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import type { jobStatus } from "~/modules/production/production.models";
 import JobStatus from "~/modules/production/ui/Jobs/JobStatus";
+import { salesOrderStatusType } from "~/modules/sales/sales.models";
+import type { SalesOrderJob, SalesOrderListItem } from "~/modules/sales/types";
 import { useCustomers, usePeople } from "~/stores";
 import { path } from "~/utils/path";
-import { salesOrderStatusType } from "../../sales.models";
-import type { SalesOrderJob, SalesOrderListItem } from "../../types";
 import SalesStatus from "./SalesStatus";
 import { useSalesOrder } from "./useSalesOrder";
 
@@ -108,6 +110,7 @@ const SalesOrdersTable = memo((props: SalesOrdersTableProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
   const currencyFormatter = useCurrencyFormatter();
+  const baseCurrency = useBaseCurrency();
 
   const [selectedSalesOrder, setSelectedSalesOrder] =
     useState<SalesOrderListItem | null>(null);
@@ -397,10 +400,16 @@ const SalesOrdersTable = memo((props: SalesOrdersTableProps) => {
       {
         accessorKey: "orderTotal",
         header: t`Order Total`,
-        cell: (item) => currencyFormatter.format(item.getValue<number>()),
+        cell: (item) => (
+          <Money
+            value={item.getValue<number | null>() ?? 0}
+            currency={baseCurrency}
+          />
+        ),
         meta: {
           mobile: "P2",
           icon: <LuDollarSign />,
+          totalCurrency: baseCurrency,
           formatter: currencyFormatter.format,
           renderTotal: true
         }
@@ -581,7 +590,8 @@ const SalesOrdersTable = memo((props: SalesOrdersTableProps) => {
     currencyFormatter,
     shippingMethods,
     paymentTerms,
-    t
+    t,
+    baseCurrency
   ]);
 
   const renderContextMenu = useMemo(() => {
@@ -589,7 +599,7 @@ const SalesOrdersTable = memo((props: SalesOrdersTableProps) => {
       <>
         <MenuItem
           shortcut={MENU_ITEM_SHORTCUTS.edit}
-          disabled={!permissions.has({ "sales.salesOrders": "View" })}
+          disabled={!permissions.has(Permissions.Sales.SalesOrders.View)}
           onClick={() => edit(row)}
         >
           <MenuIcon icon={<LuPencil />} />
@@ -611,7 +621,7 @@ const SalesOrdersTable = memo((props: SalesOrdersTableProps) => {
           </MenuItem>*/}
         <MenuItem
           shortcut={MENU_ITEM_SHORTCUTS.delete}
-          disabled={!permissions.has({ "sales.salesOrders": "Full" })}
+          disabled={!permissions.has(Permissions.Sales.SalesOrders.Full)}
           destructive
           onClick={() => {
             setSelectedSalesOrder(row);
@@ -648,7 +658,7 @@ const SalesOrdersTable = memo((props: SalesOrdersTableProps) => {
           updatedAt: false
         }}
         primaryAction={
-          permissions.has({ "sales.salesOrders": "Create" }) && (
+          permissions.has(Permissions.Sales.SalesOrders.Create) && (
             <New label={t`Sales Order`} to={path.to.newSalesOrder} />
           )
         }

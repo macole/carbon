@@ -35,7 +35,8 @@ import {
   useMount,
   VStack
 } from "@carbon/react";
-import { getItemReadableId } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { flushSync } from "react-dom";
@@ -65,12 +66,15 @@ import { ConfirmDelete } from "~/components/Modals";
 import { LevelLine } from "~/components/TreeView";
 import { usePermissions } from "~/hooks";
 import { ChangeNoticeStatus } from "~/modules/items/ui/ChangeNotice";
+import { issueAssociationValidator } from "~/modules/quality/quality.models";
+import type {
+  IssueAssociationKey,
+  IssueAssociationNode
+} from "~/modules/quality/types";
 import type { MethodItemType } from "~/modules/shared/types";
 import type { action as associationAction } from "~/routes/x+/issue+/$id.association.new";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
-import { issueAssociationValidator } from "../../quality.models";
-import type { IssueAssociationKey, IssueAssociationNode } from "../../types";
 
 export function IssueAssociationsSkeleton() {
   return (
@@ -223,7 +227,7 @@ export function IssueAssociationItem({
         </button>
         {!node.readOnly && permissions.has(anyOf(node.pages, "Create")) && (
           <IconButton
-            aria-label={t`Add`}
+            aria-label={t`Add ${node.pluralName}`}
             size="sm"
             variant="ghost"
             icon={<LuCirclePlus />}
@@ -1264,6 +1268,7 @@ function NewAssociationBody({
 
   return (
     <ValidatedForm
+      data-testid={getTestId("form", "issue.association")}
       method="post"
       action={path.to.newIssueAssociation(id)}
       validator={issueAssociationValidator}

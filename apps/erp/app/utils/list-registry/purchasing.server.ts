@@ -2,7 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { indexBy, indexByMapped, pluckUnique } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { indexBy, indexByMapped, pluckUnique } from "@carbon/utils/arrays";
 import {
   getLeases,
   getPurchaseOrders,
@@ -33,44 +34,62 @@ import { searchList } from "./index.server";
 
 export const purchaseOrdersList = searchList({
   key: "purchase-orders",
-  gate: { "purchasing.purchaseOrders": "View" },
+  gate: Permissions.Purchasing.PurchaseOrders.View,
   paging: PURCHASE_ORDERS_PAGING,
   service: getPurchaseOrders,
-  params: { status: "status", supplierId: "supplierId" }
+  params: { status: "status", supplierId: "supplierId" },
+  exportNames: {
+    shippingMethodId: "shippingMethod",
+    paymentTermId: "paymentTerm",
+    updatedBy: "person"
+  },
+  exportValues: {
+    received: (row) =>
+      (row.receivableQuantity ?? 0) > 0
+        ? `${row.receivedQuantity ?? 0}/${row.receivableQuantity}`
+        : null,
+    assignee: (row) => row.assigneeFullName,
+    createdBy: (row) => row.createdByFullName
+  }
 });
 
 export const supplierQuotesList = searchList({
   key: "supplier-quotes",
-  gate: { "purchasing.supplierQuotes": "View" },
+  gate: Permissions.Purchasing.SupplierQuotes.View,
   paging: SUPPLIER_QUOTES_PAGING,
   service: getSupplierQuotes
 });
 
 export const purchasingRfqsList = searchList({
   key: "purchasing-rfqs",
-  gate: { "purchasing.rfqs": "View" },
+  gate: Permissions.Purchasing.Rfqs.View,
   paging: PURCHASING_RFQS_PAGING,
   service: getPurchasingRFQs
 });
 
 export const purchaseReturnOrdersList = searchList({
   key: "purchase-return-orders",
-  gate: { "purchasing.returns": "View" },
+  gate: Permissions.Purchasing.Returns.View,
   paging: PURCHASE_RETURN_ORDERS_PAGING,
   service: getPurchaseReturnOrders,
-  params: { status: "status", supplierId: "supplierId" }
+  params: { status: "status", supplierId: "supplierId" },
+  exportNames: { assignee: "person" },
+  exportValues: {
+    quantityShipped: (row) =>
+      `${row.quantityShipped ?? 0} / ${row.quantityAuthorized ?? 0}`
+  }
 });
 
 export const supplierStagesList = searchList({
   key: "supplier-stages",
-  gate: { "purchasing.supplierStages": "View" },
+  gate: Permissions.Purchasing.SupplierStages.View,
   paging: SUPPLIER_STAGES_PAGING,
   service: getSupplierStages
 });
 
 export const supplierTypesList = {
   key: "supplier-types",
-  gate: { "purchasing.types": "View" },
+  gate: Permissions.Purchasing.Types.View,
   ...SUPPLIER_TYPES_PAGING,
   // The list has no column filters: the loader never passed them.
   query: (client, companyId, { params, limit, cursor, exactCount, sorts }) =>
@@ -117,7 +136,7 @@ export async function withSupplierReportContacts<
 
 export const suppliersList = searchList({
   key: "suppliers",
-  gate: { "purchasing.suppliers": "View" },
+  gate: Permissions.Purchasing.Suppliers.View,
   paging: SUPPLIERS_PAGING,
   service: getSuppliers,
   params: { type: "type", status: "status" },
@@ -127,7 +146,7 @@ export const suppliersList = searchList({
 
 export const leasesList = searchList({
   key: "leases",
-  gate: { "purchasing.leases": "View" },
+  gate: Permissions.Purchasing.Leases.View,
   paging: LEASES_PAGING,
   service: getLeases
 });

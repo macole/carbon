@@ -7,7 +7,13 @@ import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database } from "@carbon/database";
 import type { PageGate } from "@carbon/database/access";
-import { anyOf, holdsGate, pagesOf } from "@carbon/database/access";
+import {
+  anyOf,
+  holdsGate,
+  pagesOf,
+  Permissions
+} from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import type { ApprovalRequest } from "@carbon/ee/approvals";
 import { getPendingApprovalsForApprover } from "@carbon/ee/approvals.server";
 import { getLogger } from "@carbon/logger";
@@ -38,7 +44,8 @@ import {
   Th,
   Thead,
   Tr,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
 import type { ChartConfig } from "@carbon/react/Chart";
 import {
@@ -46,7 +53,6 @@ import {
   ChartTooltip,
   ChartTooltipContent
 } from "@carbon/react/Chart";
-import { round } from "@carbon/utils";
 import {
   getLocalTimeZone,
   now,
@@ -63,6 +69,7 @@ import {
   LuCreditCard,
   LuEllipsisVertical,
   LuFile,
+  LuHandCoins,
   LuInbox,
   LuLayoutList,
   LuPackageSearch,
@@ -79,17 +86,25 @@ import {
   SupplierAvatar
 } from "~/components";
 import { CSVLink } from "~/components/CSVLink";
+import HeadlineMoney from "~/components/HeadlineMoney";
 import { useUser } from "~/hooks";
 import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
 import type { PurchaseInvoice } from "~/modules/invoicing/types";
 import { PurchaseInvoicingStatus } from "~/modules/invoicing/ui";
 import { KPIs } from "~/modules/purchasing/purchasing.models";
 import type { PurchaseOrder, SupplierQuote } from "~/modules/purchasing/types";
-import { PurchasingStatus } from "~/modules/purchasing/ui/PurchaseOrder";
+import {
+  ApprovePurchaseOrdersButton,
+  PurchasingStatus
+} from "~/modules/purchasing/ui/PurchaseOrder";
 import { SupplierStatusIndicator } from "~/modules/purchasing/ui/Supplier/SupplierStatusIndicator";
 import { SupplierQuoteStatus } from "~/modules/purchasing/ui/SupplierQuote";
 import type { loader as kpiLoader } from "~/routes/api+/purchasing.kpi.$key";
 import { useSuppliers } from "~/stores/suppliers";
+import {
+  DASHBOARD_DOCUMENT_TABLE,
+  DASHBOARD_PARTY_CELL
+} from "~/utils/dashboard-table";
 import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "purchasing", "dashboard");
@@ -118,10 +133,10 @@ const OPEN_PURCHASE_ORDER_STATUSES = [
 
 // The page that owns each force deleted document type.
 const FORCE_DELETE_DOCUMENT_GATES = {
-  purchaseInvoice: { "invoicing.purchaseInvoices": "View" },
-  salesInvoice: { "invoicing.salesInvoices": "View" },
-  receipt: { "inventory.receipts": "View" },
-  payment: { "invoicing.payments": "View" }
+  purchaseInvoice: Permissions.Invoicing.PurchaseInvoices.View,
+  salesInvoice: Permissions.Invoicing.SalesInvoices.View,
+  receipt: Permissions.Inventory.Receipts.View,
+  payment: Permissions.Invoicing.Payments.View
 } as const satisfies Record<
   Database["public"]["Enums"]["forceDeleteDocumentType"],
   PageGate
@@ -143,22 +158,22 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const can = {
     purchaseOrders: holdsGate(
       permissions,
-      { "purchasing.purchaseOrders": "View" },
+      Permissions.Purchasing.PurchaseOrders.View,
       companyId
     ),
     supplierQuotes: holdsGate(
       permissions,
-      { "purchasing.supplierQuotes": "View" },
+      Permissions.Purchasing.SupplierQuotes.View,
       companyId
     ),
     purchaseInvoices: holdsGate(
       permissions,
-      { "invoicing.purchaseInvoices": "View" },
+      Permissions.Invoicing.PurchaseInvoices.View,
       companyId
     ),
     suppliers: holdsGate(
       permissions,
-      { "purchasing.suppliers": "View" },
+      Permissions.Purchasing.Suppliers.View,
       companyId
     )
   };
@@ -173,15 +188,19 @@ export async function loader({ request }: LoaderFunctionArgs) {
     companyId
   );
 
-  // Extract purchase order IDs that need approval and user can approve
-  const approvalPoIds =
-    pendingApprovals.data
-      ?.filter(
-        (approval: ApprovalRequest) =>
-          approval.documentType === "purchaseOrder" && approval.documentId
-      )
-      .map((approval: ApprovalRequest) => approval.documentId!)
-      .filter((id): id is string => !!id) ?? [];
+  // The pending request of each purchase order the user can approve: the
+  // latest one, as the requests come newest first.
+  const approvalRequestIdByPoId = new Map<string, string>();
+  for (const approval of pendingApprovals.data ?? []) {
+    if (
+      approval.documentType === "purchaseOrder" &&
+      approval.documentId &&
+      !approvalRequestIdByPoId.has(approval.documentId)
+    ) {
+      approvalRequestIdByPoId.set(approval.documentId, approval.id);
+    }
+  }
+  const approvalPoIds = [...approvalRequestIdByPoId.keys()];
 
   // Extract supplier IDs that need approval and user can approve
   const approvalSupplierIds =
@@ -216,6 +235,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
   const [
     openPurchaseOrders,
+    openPurchaseOrderTotal,
     openPurchaseInvoices,
     openSupplierQuotes,
     purchaseOrdersNeedingApproval,
@@ -236,6 +256,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
           .eq("companyId", companyId)
           .limit(10)
       : none,
+    can.purchaseOrders
+      ? api.purchasing.getOpenPurchaseOrderTotal({}).then(dataOrThrow)
+      : 0,
     can.purchaseInvoices
       ? client
           .from("purchaseInvoices")
@@ -322,9 +345,18 @@ export async function loader({ request }: LoaderFunctionArgs) {
       (kpi) => kpi.key
     ),
     openPurchaseOrders: openPurchaseOrders,
+    openPurchaseOrderTotal,
     openSupplierQuotes: openSupplierQuotes,
     openPurchaseInvoices: openPurchaseInvoices,
-    purchaseOrdersNeedingApproval: purchaseOrdersNeedingApproval,
+    purchaseOrdersNeedingApproval: {
+      ...purchaseOrdersNeedingApproval,
+      // The request the user sees, so a bulk approval skips an order that
+      // was resubmitted since.
+      data: (purchaseOrdersNeedingApproval.data ?? []).flatMap((po) => {
+        const approvalRequestId = approvalRequestIdByPoId.get(po.id);
+        return approvalRequestId ? [{ ...po, approvalRequestId }] : [];
+      })
+    },
     suppliersNeedingApproval: suppliersNeedingApproval,
     forceDeletesNeedingApproval: forceDeletesNeedingApproval,
     documentForceDeletesNeedingApproval: {
@@ -346,6 +378,7 @@ export default function PurchaseDashboard() {
     can,
     kpis,
     openPurchaseOrders,
+    openPurchaseOrderTotal,
     openSupplierQuotes,
     openPurchaseInvoices,
     purchaseOrdersNeedingApproval,
@@ -504,16 +537,13 @@ export default function PurchaseDashboard() {
         : 0
       : ((total - previousTotal) / previousTotal) * 100;
 
-  const formatValue = (value: number) => {
-    if (
-      ["purchaseOrderAmount", "purchaseInvoiceAmount"].includes(
-        selectedKpiData.key
-      )
-    ) {
-      return currencyFormatter.format(value);
-    }
-    return numberFormatter.format(value);
-  };
+  const isMoneyKpi = ["purchaseOrderAmount", "purchaseInvoiceAmount"].includes(
+    selectedKpiData.key
+  );
+  const formatValue = (value: number) =>
+    isMoneyKpi
+      ? currencyFormatter.format(value)
+      : numberFormatter.format(value);
 
   const formattedTotal = formatValue(total);
   const kpiLabel = kpiLabels[selectedKpiData.key];
@@ -545,7 +575,7 @@ export default function PurchaseDashboard() {
       <h1 className="sr-only">
         <Trans>Purchasing Dashboard</Trans>
       </h1>
-      <div className="grid w-full gap-4 grid-cols-1 lg:grid-cols-3 max-md:grid-cols-2 max-md:gap-3 max-md:[&>:last-child:nth-child(odd)]:col-span-2">
+      <div className="grid w-full gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 max-md:grid-cols-2 max-md:gap-3 max-md:[&>:last-child:nth-child(odd)]:col-span-2">
         {can.supplierQuotes && (
           <MetricCard
             icon={<LuPackageSearch />}
@@ -563,6 +593,23 @@ export default function PurchaseDashboard() {
             icon={<LuLayoutList />}
             title={<Trans>Open Purchase Orders</Trans>}
             value={openPurchaseOrders.count ?? 0}
+            to={`${
+              path.to.purchaseOrders
+            }?filter=status:in:${OPEN_PURCHASE_ORDER_STATUSES.join(",")}`}
+            linkLabel={t`View Open POs`}
+          />
+        )}
+
+        {can.purchaseOrders && (
+          <MetricCard
+            icon={<LuHandCoins />}
+            title={<Trans>Open Purchase Order Value</Trans>}
+            value={
+              <HeadlineMoney
+                value={openPurchaseOrderTotal}
+                currency={company.baseCurrencyCode}
+              />
+            }
             to={`${
               path.to.purchaseOrders
             }?filter=status:in:${OPEN_PURCHASE_ORDER_STATUSES.join(",")}`}
@@ -665,7 +712,11 @@ export default function PurchaseDashboard() {
               ) : (
                 <>
                   <p className="text-3xl font-medium tracking-tighter">
-                    {formatValue(total)}
+                    {isMoneyKpi ? (
+                      <MoneyText value={total} formatter={currencyFormatter} />
+                    ) : (
+                      numberFormatter.format(total)
+                    )}
                   </p>
                   {percentageChange >= 0 ? (
                     <Badge variant="green">
@@ -758,10 +809,10 @@ export default function PurchaseDashboard() {
               <Trans>Recently Created</Trans>
             </CardTitle>
           </CardHeader>
-          <CardContent className="p-6">
+          <CardContent className="p-4">
             <div className="min-h-[200px] max-h-[360px] w-full overflow-y-auto">
               {mergedOpenDocs.length > 0 ? (
-                <Table>
+                <Table className={DASHBOARD_DOCUMENT_TABLE}>
                   <Thead>
                     <Tr>
                       <Th>
@@ -770,7 +821,7 @@ export default function PurchaseDashboard() {
                       <Th>
                         <Trans>Status</Trans>
                       </Th>
-                      <Th>
+                      <Th className="w-full">
                         <Trans>Supplier</Trans>
                       </Th>
                     </Tr>
@@ -815,13 +866,20 @@ export default function PurchaseDashboard() {
         </Card>
 
         <Card>
-          <CardHeader className="flex-row gap-2">
+          <CardHeader className="flex-row items-center gap-2">
             <LuInbox className="text-muted-foreground" />
             <CardTitle>
               <Trans>Assigned to Me</Trans>
             </CardTitle>
+            {/* Right-aligned; the negative margin keeps the header as tall
+                as the card beside it. */}
+            <CardAction className="ml-auto -my-2 p-0 text-foreground">
+              <ApprovePurchaseOrdersButton
+                purchaseOrders={purchaseOrdersNeedingApproval.data ?? []}
+              />
+            </CardAction>
           </CardHeader>
-          <CardContent className="min-h-[200px]">
+          <CardContent className="min-h-[200px] p-4">
             <Suspense fallback={<Loading isLoading />}>
               <Await
                 resolve={assignedToMe}
@@ -973,7 +1031,7 @@ function AssignedDocumentsTable({
   }
 
   return (
-    <Table>
+    <Table className={DASHBOARD_DOCUMENT_TABLE}>
       <Thead>
         <Tr>
           <Th>
@@ -982,7 +1040,7 @@ function AssignedDocumentsTable({
           <Th>
             <Trans>Status</Trans>
           </Th>
-          <Th>
+          <Th className="w-full">
             <Trans>Supplier</Trans>
           </Th>
         </Tr>
@@ -1032,7 +1090,7 @@ function ForceDeleteApprovalRow({ doc }: { doc: ForceDeleteApproval }) {
         {doc.to ? (
           <Hyperlink className="max-md:min-h-11" to={doc.to}>
             <HStack spacing={1}>
-              <LuShieldAlert className="size-4" />
+              <LuShieldAlert className="size-4 shrink-0" />
               <span>{doc.readableId}</span>
             </HStack>
           </Hyperlink>
@@ -1045,8 +1103,10 @@ function ForceDeleteApprovalRow({ doc }: { doc: ForceDeleteApproval }) {
           <Trans>Force delete</Trans>
         </Badge>
       </Td>
-      <Td>
-        {doc.supplierId && <SupplierAvatar supplierId={doc.supplierId} />}
+      <Td className={DASHBOARD_PARTY_CELL}>
+        {doc.supplierId && (
+          <SupplierAvatar className="truncate" supplierId={doc.supplierId} />
+        )}
       </Td>
     </Tr>
   );
@@ -1061,7 +1121,7 @@ function SupplierQuoteRow({ doc }: { doc: SupplierQuote }) {
           to={path.to.supplierQuote(doc.id!)}
         >
           <HStack spacing={1}>
-            <LuPackageSearch className="size-4" />
+            <LuPackageSearch className="size-4 shrink-0" />
             <span>{doc.supplierQuoteId}</span>
           </HStack>
         </Hyperlink>
@@ -1069,8 +1129,8 @@ function SupplierQuoteRow({ doc }: { doc: SupplierQuote }) {
       <Td>
         <SupplierQuoteStatus status={doc.status} />
       </Td>
-      <Td>
-        <SupplierAvatar supplierId={doc.supplierId} />
+      <Td className={DASHBOARD_PARTY_CELL}>
+        <SupplierAvatar className="truncate" supplierId={doc.supplierId} />
       </Td>
     </Tr>
   );
@@ -1085,7 +1145,7 @@ function PurchaseOrderDocumentRow({ doc }: { doc: PurchaseOrder }) {
           to={path.to.purchaseOrder(doc.id!)}
         >
           <HStack spacing={1}>
-            <LuLayoutList className="size-4" />
+            <LuLayoutList className="size-4 shrink-0" />
             <span>{doc.purchaseOrderId}</span>
           </HStack>
         </Hyperlink>
@@ -1093,8 +1153,8 @@ function PurchaseOrderDocumentRow({ doc }: { doc: PurchaseOrder }) {
       <Td>
         <PurchasingStatus status={doc.status} />
       </Td>
-      <Td>
-        <SupplierAvatar supplierId={doc.supplierId} />
+      <Td className={DASHBOARD_PARTY_CELL}>
+        <SupplierAvatar className="truncate" supplierId={doc.supplierId} />
       </Td>
     </Tr>
   );
@@ -1109,7 +1169,7 @@ function PurchaseInvoiceRow({ doc }: { doc: PurchaseInvoice }) {
           to={path.to.purchaseInvoice(doc.id!)}
         >
           <HStack spacing={1}>
-            <LuCreditCard className="size-4" />
+            <LuCreditCard className="size-4 shrink-0" />
             <span>{doc.invoiceId}</span>
           </HStack>
         </Hyperlink>
@@ -1118,8 +1178,8 @@ function PurchaseInvoiceRow({ doc }: { doc: PurchaseInvoice }) {
         {/* @ts-expect-error - Return type is not defined */}
         <PurchaseInvoicingStatus status={doc.status} />
       </Td>
-      <Td>
-        <SupplierAvatar supplierId={doc.supplierId} />
+      <Td className={DASHBOARD_PARTY_CELL}>
+        <SupplierAvatar className="truncate" supplierId={doc.supplierId} />
       </Td>
     </Tr>
   );

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { useAction } from "@carbon/query";
 import type {
   ActionPresentation,
@@ -49,15 +50,15 @@ import { Await, useFetcher } from "react-router";
 import { Empty, ItemThumbnail } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
 import { usePercentFormatter, usePermissions } from "~/hooks";
-import { useItems } from "~/stores";
-import { path } from "~/utils/path";
-import { isPickingListLocked } from "../../inventory.models";
+import { isPickingListLocked } from "~/modules/inventory/inventory.models";
 import type {
   getPickingList,
   getPickingListLines,
   PickingListLiveBin,
   PickingListRecommendation
-} from "../../inventory.service";
+} from "~/modules/inventory/inventory.service";
+import { useItems } from "~/stores";
+import { path } from "~/utils/path";
 import { ShortPickModal } from "./ShortPickModal";
 
 type PickLineSourceMaterial = {
@@ -427,7 +428,7 @@ function PickingListLineItem({
       }
     ).trackedEntities ?? []
   ).filter((t) => Number(t.quantityPicked ?? 0) > 0);
-  const canPick = permissions.has({ "inventory.pickingLists": "Edit" });
+  const canPick = permissions.has(Permissions.Inventory.PickingLists.Edit);
 
   const pick = (quantity: number) => {
     const formData = new FormData();
@@ -584,7 +585,8 @@ function PickingListLineItem({
           }
           type={(item?.type as "Part") ?? "Part"}
         />
-        <VStack spacing={0} className="flex-1 min-w-0">
+        {/* items-stretch: VStack's items-start lets the names outgrow it, so truncate never fires */}
+        <VStack spacing={0} className="flex-1 min-w-0 items-stretch">
           <p className="truncate text-base font-medium sm:text-sm">
             {itemName}
           </p>

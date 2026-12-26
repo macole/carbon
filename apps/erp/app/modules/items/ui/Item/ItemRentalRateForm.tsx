@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -11,7 +12,7 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import { Hidden, Number, Submit } from "~/components/Form";
@@ -80,8 +81,8 @@ const ItemRentalRateForm = ({ initialValues }: ItemRentalRateFormProps) => {
         <CardFooter>
           <Submit
             isDisabled={
-              !permissions.has({ "parts.parts": "Edit" }) ||
-              !permissions.has({ "sales.rentalAgreements": "Edit" })
+              !permissions.has(Permissions.Parts.Parts.Edit) ||
+              !permissions.has(Permissions.Sales.RentalAgreements.Edit)
             }
           >
             <Trans>Save</Trans>

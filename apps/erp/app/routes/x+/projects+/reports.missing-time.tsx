@@ -5,6 +5,7 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import {
   Badge,
@@ -14,7 +15,7 @@ import {
   MenuIcon,
   MenuItem
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -41,6 +42,7 @@ import { Enumerable } from "~/components/Enumerable";
 import { usePermissions, useUrlParams } from "~/hooks";
 import {
   missingTimeActionValidator,
+  missingTimeReminderGate,
   projectReportPermissions
 } from "~/modules/projects/projects.models";
 import {
@@ -219,7 +221,8 @@ export default function MissingTimeReportRoute() {
   const permissions = usePermissions();
   const [, setParams] = useUrlParams();
   const fetcher = useFetcher<typeof action>();
-  const canChangePeople = permissions.has({ "people.employees": "Edit" });
+  const canChangePeople = permissions.has(Permissions.People.Employees.Edit);
+  const canRemind = permissions.has(missingTimeReminderGate);
 
   const columns = useMemo<ColumnDef<Row>[]>(() => {
     const filterOptions = (key: FilterKey) =>
@@ -411,7 +414,7 @@ export default function MissingTimeReportRoute() {
               to: endDate
             })
       }
-      renderActions={excluded ? undefined : renderActions}
+      renderActions={excluded || !canRemind ? undefined : renderActions}
       renderContextMenu={renderContextMenu}
       renderExpandedRow={excluded ? undefined : renderExpandedRow}
     />

@@ -2,15 +2,23 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import type { Database } from "@carbon/database";
-import { groupBy } from "@carbon/utils";
-import { parseDate } from "@internationalized/date";
+import type { Database, WeekStartDay } from "@carbon/database";
+// A namespace: this module exports its own `jobStatus` (the enum list).
+import { Permissions } from "@carbon/database/access";
+import * as lifecycle from "@carbon/database/lifecycle";
+import { startOfPlanningWeek } from "@carbon/utils/datetime";
+import { groupBy } from "@carbon/utils/object";
+import {
+  type CalendarDate,
+  getDayOfWeek,
+  parseDate
+} from "@internationalized/date";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import {
   isIsoDate,
   plannedOrderValidator
-} from "../purchasing/purchasing.models";
+} from "~/modules/purchasing/purchasing.models";
 import {
   jsonInput,
   methodItemType,
@@ -20,8 +28,11 @@ import {
   procedureStepType,
   standardFactorType,
   stepListValues,
+  stepInspectionSpecInput,
+  stepKeyInput,
+  stepPhotoCapturesInput,
   toTiptapDoc
-} from "../shared/shared.models";
+} from "~/modules/shared/shared.models";
 import type {
   ItemOrderStatus,
   JobOrderStatusCategory,
@@ -29,13 +40,15 @@ import type {
   PurchaseOrderStatus
 } from "./types";
 
-// Each KPI names the pages it reads, so the dashboard shows only what the person may see.
+/**
+ * Each KPI names the pages it reads, so the dashboard shows only what the person may see.
+ */
 export const KPIs = [
   {
     key: "utilization",
     label: "Work Center Utilization",
     emptyMessage: "No work center utilization data within range",
-    gate: { "production.jobs": "View" },
+    gate: Permissions.Production.Jobs.View,
     lowerIsBetter: false
   },
   {
@@ -43,14 +56,14 @@ export const KPIs = [
     key: "estimatesVsActuals",
     label: "Estimates vs Actuals",
     emptyMessage: "No completed jobs within range",
-    gate: { "production.jobs": "View" },
+    gate: Permissions.Production.Jobs.View,
     lowerIsBetter: true
   },
   {
     key: "completionTime",
     label: "Completion Time",
     emptyMessage: "No completed jobs within range",
-    gate: { "production.jobs": "View" },
+    gate: Permissions.Production.Jobs.View,
     lowerIsBetter: true
   }
 ] as const;
@@ -62,8 +75,10 @@ export const deadlineTypes = [
   "No Deadline"
 ] as const;
 
-// A due date only applies to the two dated deadline types; ASAP / No Deadline
-// ignore it. Single source for both the validators below and the job form UI.
+/**
+ * A due date only applies to the two dated deadline types; ASAP / No Deadline
+ * ignore it. Single source for both the validators below and the job form UI.
+ */
 export function deadlineRequiresDueDate(
   deadlineType: string | null | undefined
 ): boolean {
@@ -91,6 +106,8 @@ export const planningActionType = [
   "Cancel",
   "Increase",
   "Decrease",
+  // an overdue open order that is still required: reviewed on the order
+  "Overdue",
   "Release",
   // Projects Phase 2b: move stock between owners (common and project stock).
   "Transfer",
@@ -104,7 +121,10 @@ export const planningActionStatus = ["Open", "Dismissed", "Actioned"] as const;
  * and the ones a person holds (Firm). A Converted row is the history of its
  * job or PO line, which is where a change goes.
  */
-export const PLANNED_ORDER_EDITABLE_STATUSES = ["Planned", "Firm"] as const;
+export const PLANNED_ORDER_EDITABLE_STATUSES =
+  lifecycle.plannedOrderStatus.states.filter((status) =>
+    lifecycle.plannedOrderStatus.is("editable", status)
+  );
 
 export function isPlannedOrderEditable(status: string | null | undefined) {
   return (PLANNED_ORDER_EDITABLE_STATUSES as readonly string[]).includes(
@@ -137,7 +157,7 @@ export const updatePlannedOrderValidator = z.object({
 
 // Pure (no lingui / JSX) so the ERP vitest suite can import it directly — the
 // models barrel drags the glossary's lingui macros, which vitest does not
-// transform (see apps/erp/test/job-complete-logic.test.ts).
+// transform (see apps/erp/app/modules/production/ui/Jobs/job-complete-logic.test.ts).
 export {
   actionsOfTypes,
   COMMON_SEGMENT_OPTION,
@@ -157,7 +177,9 @@ export {
  * order drawer's inline edits. An allowlist on purpose — a job past Planned is
  * on the floor, finished, closed or cancelled, and is reviewed on the job.
  */
-export const PLANNING_EDITABLE_JOB_STATUSES = ["Draft", "Planned"] as const;
+export const PLANNING_EDITABLE_JOB_STATUSES = lifecycle.jobStatus.states.filter(
+  (status) => lifecycle.jobStatus.is("planningEditable", status)
+);
 
 export function isJobEditableFromPlanning(
   status: Database["public"]["Enums"]["jobStatus"] | null | undefined
@@ -291,17 +313,14 @@ export function pastStartRefusalMessages(
 }
 
 // The one definition lives in @carbon/utils, shared with the OEE sync.
-export { isJobLocked, JOB_LOCKED_STATUSES } from "@carbon/utils";
+export { isJobLocked, JOB_LOCKED_STATUSES } from "@carbon/utils/job-status";
 
 /** The statuses a job can be deleted in (`deleteJobs`, and every Delete
  *  menu). "Due Today" and "Overdue" are deprecated statuses that old jobs
  *  can still hold. */
-export const JOB_DELETABLE_STATUSES = [
-  "Draft",
-  "Planned",
-  "Due Today",
-  "Overdue"
-] as const;
+export const JOB_DELETABLE_STATUSES = lifecycle.jobStatus.states.filter(
+  (status) => lifecycle.jobStatus.is("deletable", status)
+);
 
 export function isJobDeletable(status: string | null | undefined): boolean {
   return JOB_DELETABLE_STATUSES.some((allowed) => allowed === status);
@@ -329,13 +348,9 @@ export const JOB_LOCKED_MESSAGE =
   "Cannot modify a locked job. Reopen it first.";
 
 /** The statuses a job can be cancelled from. */
-export const CANCELLABLE_JOB_STATUSES = [
-  "Draft",
-  "Planned",
-  "Ready",
-  "In Progress",
-  "Paused"
-] as const;
+export const CANCELLABLE_JOB_STATUSES = lifecycle.jobStatus.states.filter(
+  (status) => lifecycle.jobStatus.is("cancellable", status)
+);
 
 export const DATE_COLUMN_SENTINELS = [
   "unscheduled",
@@ -382,8 +397,10 @@ export function getDueDateForColumn(
   return undefined;
 }
 
-// A number from the API, or the board's text. Blank text is refused rather
-// than read as 0.
+/**
+ * A number from the API, or the board's text. Blank text is refused rather
+ * than read as 0.
+ */
 export const schedulePriorityValidator = z
   .union([z.number(), z.string().trim().min(1).transform(Number)])
   .pipe(z.number().refine(Number.isFinite, "Priority must be finite"));
@@ -1243,6 +1260,9 @@ export const procedureStepValidator = z
     minValue: zfd.numeric(z.number().min(0).optional()),
     maxValue: zfd.numeric(z.number().min(0).optional()),
     listValues: stepListValues,
+    photoCaptures: stepPhotoCapturesInput,
+    inspectionSpec: stepInspectionSpecInput,
+    key: stepKeyInput,
     sortOrder: zfd.numeric(z.number().min(0).optional())
   })
   .refine(
@@ -1305,7 +1325,8 @@ export const productionEventValidator = z
     workCenterId: zfd.text(z.string().optional()),
     startTime: z.string().min(1, { message: "Start time is required" }),
     endTime: zfd.text(z.string().optional()),
-    notes: zfd.text(z.string().optional())
+    notes: zfd.text(z.string().optional()),
+    pauseReasonId: zfd.text(z.string().optional())
   })
   .refine(
     (data) => {
@@ -1372,13 +1393,16 @@ export const productionQuantityValidator = z
     path: ["scrapReasonId"]
   });
 
+/** Who corrects a production quantity; the server and the menu read this one literal. */
+export const productionQuantityEditGate = Permissions.Production.Jobs.Edit;
+
 export const scheduleOperationUpdateValidator = z.object({
   id: z.string().min(1, { message: "ID is required" }),
   columnId: z.string().min(1, { message: "Column is required" }),
   priority: schedulePriorityValidator
 });
 
-// A drop that renumbers several cards of one column, sent as one request.
+/** A drop that renumbers several cards of one column, sent as one request. */
 export const scheduleOperationReorderValidator = z.object({
   columnId: z.string().min(1, { message: "Column is required" }),
   updates: z
@@ -1405,9 +1429,10 @@ export const scheduleJobUpdateValidator = z.object({
   priority: schedulePriorityValidator
 });
 
-// Job operation batching — group N job operations on one batchable process into
-// one run. No maximum batch size (product decision). See
-// .ai/specs/2026-08-21-job-operation-batching.md.
+/**
+ * Job operation batching — group N job operations on one batchable process into
+ * one run. No maximum batch size (product decision).
+ */
 export const jobOperationBatchStatus = [
   "Planned",
   "Active",
@@ -1475,10 +1500,16 @@ export const scrapReasonValidator = z.object({
   name: z.string().trim().min(1, { message: "Name is required" })
 });
 
+export const pauseReasonValidator = z.object({
+  id: zfd.text(z.string().optional()),
+  name: z.string().trim().min(1, { message: "Name is required" })
+});
+
 export const demandProjectionValidator = z.object({
   itemId: z.string().min(1, { message: "Item is required" }),
   locationId: z.string().min(1, { message: "Location is required" }),
-  // The start date (YYYY-MM-DD, a Sunday) of each week column, in order.
+  // The start date (YYYY-MM-DD) of each week column, in order: a Sunday, or a
+  // Monday when the company's planning weeks start on Monday.
   weekStarts: z.array(z.string()).optional(),
   ...Object.fromEntries(
     Array.from({ length: 52 }, (_, i) => [
@@ -1514,6 +1545,31 @@ export type DemandProjectionRow = {
   updatedBy: string;
 };
 
+/** The weeks a demand forecast form shows, from this week on. */
+const DEMAND_PROJECTION_WEEKS = 52;
+
+/**
+ * The first day and the number of the weeks the demand forecast forms show.
+ * The new form counts its weeks from the company's today, the edit form from
+ * the location's: the weeks start at the earlier of the two, with one week
+ * more when the two days are in different planning weeks.
+ */
+export function demandProjectionFormSpan(
+  companyToday: CalendarDate,
+  locationToday: CalendarDate,
+  weekStartDay: WeekStartDay
+): { from: CalendarDate; weeks: number } {
+  const sameWeek =
+    startOfPlanningWeek(companyToday, weekStartDay).compare(
+      startOfPlanningWeek(locationToday, weekStartDay)
+    ) === 0;
+  return {
+    from:
+      companyToday.compare(locationToday) <= 0 ? companyToday : locationToday,
+    weeks: DEMAND_PROJECTION_WEEKS + (sameWeek ? 0 : 1)
+  };
+}
+
 /**
  * The demand projection rows for the weeks sent, each week named by its start
  * date among `formWeeks`, the weeks the forecast forms show. The week before
@@ -1544,8 +1600,18 @@ export function demandProjectionRows(
   if (outside.length > 0) {
     const first = formWeeks[0]?.startDate;
     const last = formWeeks[formWeeks.length - 1]?.startDate;
+    // The form weeks all start on the company's planning week start day.
+    const startDay =
+      first && getDayOfWeek(parseDate(first), "en-GB") === 0
+        ? "Monday"
+        : "Sunday";
+    // A form opened before the start day changed sends every week outside.
+    const named =
+      outside.length > 3
+        ? `${outside.slice(0, 3).join(", ")} and ${outside.length - 3} more are not`
+        : `${outside.join(", ")} ${outside.length === 1 ? "is not one" : "are not"}`;
     return {
-      refusal: `A week starts on a Sunday from ${first} to ${last}: ${outside.join(", ")} is not one`
+      refusal: `A week starts on a ${startDay} from ${first} to ${last}: ${named}`
     };
   }
   const repeated = Object.entries(
@@ -1653,9 +1719,11 @@ export const motionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("none") })
 ]);
 
-// A step camera is either a manual "Set view" pose (applied verbatim) or a
-// planner-baked view-direction hint (mesh-precise sight lines; the viewer
-// derives target/distance/frustum fit live at the real viewport aspect).
+/**
+ * A step camera is either a manual "Set view" pose (applied verbatim) or a
+ * planner-baked view-direction hint (mesh-precise sight lines; the viewer
+ * derives target/distance/frustum fit live at the real viewport aspect).
+ */
 export const cameraSchema = z.union([
   z.object({
     position: vector3,
@@ -1714,9 +1782,11 @@ export const assemblyInstructionValidator = z.object({
   itemId: zfd.text(z.string().optional())
 });
 
-// Assembly → BOP sync: which operation receives the instruction's steps. "method"
-// targets the item's (Draft) make-method operation; "job" targets a live job's
-// operation directly.
+/**
+ * Assembly → BOP sync: which operation receives the instruction's steps. "method"
+ * targets the item's (Draft) make-method operation; "job" targets a live job's
+ * operation directly.
+ */
 export const syncAssemblyToBopValidator = z.object({
   operationId: z.string().min(1, { message: "Operation is required" })
 });
@@ -1778,7 +1848,9 @@ export const assemblyInstructionStatusValidator = z.object({
   status: z.enum(assemblyInstructionStatuses)
 });
 
-// Spin a new editable Draft version as a perfect copy of an existing instruction.
+/**
+ * Spin a new editable Draft version as a perfect copy of an existing instruction.
+ */
 export const assemblyInstructionVersionValidator = z.object({
   copyFromId: z.string().min(1, { message: "Source instruction is required" })
 });
@@ -1808,6 +1880,9 @@ const assemblyInstructionStepFields = z.object({
   minValue: zfd.numeric(z.number().min(0).optional()),
   maxValue: zfd.numeric(z.number().min(0).optional()),
   listValues: stepListValues,
+  photoCaptures: stepPhotoCapturesInput,
+  inspectionSpec: stepInspectionSpecInput,
+  key: stepKeyInput,
   componentNodeIds: jsonInput(z.array(z.string()).optional()),
   motion: jsonInput(motionSchema.optional()),
   camera: jsonInput(cameraSchema.nullable().optional()),
@@ -1946,9 +2021,11 @@ export const assemblyStepToolValidator = z.object({
   sortOrder: zfd.numeric(z.number().min(0).optional())
 });
 
-// An assembly unit: model leaf nodes the planner treats as one rigid body — a
-// user override on the automatic BOM-driven derivation. Scoped to the model
-// upload so it survives instruction delete/recreate (like component mappings).
+/**
+ * An assembly unit: model leaf nodes the planner treats as one rigid body — a
+ * user override on the automatic BOM-driven derivation. Scoped to the model
+ * upload so it survives instruction delete/recreate (like component mappings).
+ */
 export const assemblyUnitValidator = z.object({
   id: zfd.text(z.string().optional()),
   modelUploadId: z.string().min(1),
@@ -1967,6 +2044,32 @@ export const peopleAssignmentValidator = z.object({
   note: zfd.text(z.string().optional()),
   // set when assigning a partial-day remainder; absent = whole shift
   hours: zfd.numeric(z.number().gt(0).max(24).optional())
+});
+
+/**
+ * Rows an unassign removed, sent back verbatim to undo it. Same ids, so a
+ * retried undo is a no-op rather than a duplicate.
+ */
+export const peopleRestoreValidator = z.object({
+  rows: zfd.json(
+    z
+      .array(
+        z.object({
+          id: z.string().min(1),
+          workCenterId: z.string().min(1),
+          employeeId: z.string().min(1),
+          locationId: z.string().min(1),
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          shiftId: z.string().min(1).nullable(),
+          hours: z.coerce.number().gt(0).max(24).nullable(),
+          note: z.string().nullable(),
+          overtimeHours: z.coerce.number().min(0).max(24)
+        })
+      )
+      .min(1)
+      // a week at one station, with room for split shifts
+      .max(62)
+  )
 });
 
 export const peopleAbsenceValidator = z.object({
@@ -2039,15 +2142,19 @@ export const peopleMoveValidator = z.object({
   workCenterId: z.string().min(1, { message: "Work center is required" })
 });
 
-// The matrix's drag: one assignment to another person and/or day, same station
+/**
+ * The matrix's drag: one assignment to another person and/or day, same station
+ */
 export const peopleMoveCellValidator = z.object({
   id: z.string().min(1, { message: "Assignment is required" }),
   employeeId: z.string().min(1, { message: "Employee is required" }),
   date: z.string().min(1, { message: "Date is required" })
 });
 
-// One atomic edit of a person's whole day: the given rows become the day's
-// assignments (update/insert/delete reconciliation in one transaction)
+/**
+ * One atomic edit of a person's whole day: the given rows become the day's
+ * assignments (update/insert/delete reconciliation in one transaction)
+ */
 export const peopleDayValidator = z.object({
   employeeId: z.string().min(1, { message: "Employee is required" }),
   locationId: z.string().min(1),
@@ -2069,7 +2176,7 @@ export const peopleDayValidator = z.object({
   )
 });
 
-// Absent hours = back to the whole shift (stored as null)
+/** Absent hours = back to the whole shift (stored as null) */
 export const peopleHoursValidator = z.object({
   id: z.string().min(1, { message: "Assignment is required" }),
   hours: zfd.numeric(z.number().gt(0).max(24).optional())
@@ -2094,8 +2201,10 @@ export type Motion = z.infer<typeof motionSchema>;
 export type CameraPose = z.infer<typeof cameraSchema>;
 export type Fastener = z.infer<typeof fastenerSchema>;
 
-// Must match the demand window in get_job_quantity_on_hand and the scheduling
-// sequence.
+/**
+ * Must match the demand window in get_job_quantity_on_hand and the scheduling
+ * sequence.
+ */
 export const ACTIVE_JOB_STATUSES: Database["public"]["Enums"]["jobStatus"][] = [
   "Planned",
   "Ready",
@@ -2103,10 +2212,13 @@ export const ACTIVE_JOB_STATUSES: Database["public"]["Enums"]["jobStatus"][] = [
   "Paused"
 ];
 
-// The jobs the scheduler places (`runLocationSchedule`): a change to any other
-// job moves nothing on the schedule.
-export const SCHEDULED_JOB_STATUSES: Database["public"]["Enums"]["jobStatus"][] =
-  ["Ready", "In Progress", "Paused"];
+/**
+ * The jobs the scheduler places (`runLocationSchedule`): a change to any other
+ * job moves nothing on the schedule.
+ */
+export const SCHEDULED_JOB_STATUSES = lifecycle.jobStatus.states.filter(
+  (status) => lifecycle.jobStatus.is("active", status)
+);
 
 // Explicit list, not the complement of ACTIVE_JOB_STATUSES — active-but-late
 // states like Overdue still surface indicators.
@@ -2123,8 +2235,10 @@ export function isJobOrderStatusHidden(
   return !!jobStatus && JOB_STATUSES_WITHOUT_ORDER_STATUS.includes(jobStatus);
 }
 
-// Highest priority first. Draft, cancelled, closed and rejected are
-// intentionally excluded — a dead PO isn't a real order.
+/**
+ * Highest priority first. Draft, cancelled, closed and rejected are
+ * intentionally excluded — a dead PO isn't a real order.
+ */
 export const PO_STATUS_PRIORITY: PurchaseOrderStatus[] = [
   "To Receive",
   "To Receive and Invoice",
@@ -2135,9 +2249,11 @@ export const PO_STATUS_PRIORITY: PurchaseOrderStatus[] = [
   "Completed"
 ];
 
-// Highest priority first — picks the representative supply-job status when an
-// item is produced by more than one active job. In-flight states outrank merely
-// planned ones, mirroring PO_STATUS_PRIORITY.
+/**
+ * Highest priority first — picks the representative supply-job status when an
+ * item is produced by more than one active job. In-flight states outrank merely
+ * planned ones, mirroring PO_STATUS_PRIORITY.
+ */
 export const JOB_SUPPLY_STATUS_PRIORITY: JobStatus[] = [
   "In Progress",
   "Paused",
@@ -2145,9 +2261,11 @@ export const JOB_SUPPLY_STATUS_PRIORITY: JobStatus[] = [
   "Planned"
 ];
 
-// What a short line asks for: a part we make and pull from stock is made;
-// anything the line buys, or a Buy and Make part, is ordered (MRP plans
-// Buy and Make as Buy).
+/**
+ * What a short line asks for: a part we make and pull from stock is made;
+ * anything the line buys, or a Buy and Make part, is ordered (MRP plans
+ * Buy and Make as Buy).
+ */
 export function shortfallAction(
   methodType: string | null | undefined,
   replenishmentSystem: string | null | undefined
@@ -2157,10 +2275,12 @@ export function shortfallAction(
     : "order";
 }
 
-// The single source of truth for order-status precedence. Both the status filter
-// and JobOrderStatusBadge derive from this (the badge maps each category to its
-// icon/label), so they can never disagree. Order of the checks below IS the
-// precedence — keep the highest-priority indicator first.
+/**
+ * The single source of truth for order-status precedence. Both the status filter
+ * and JobOrderStatusBadge derive from this (the badge maps each category to its
+ * icon/label), so they can never disagree. Order of the checks below IS the
+ * precedence — keep the highest-priority indicator first.
+ */
 export function getJobOrderStatusCategory(
   status: ItemOrderStatus | undefined
 ): JobOrderStatusCategory | null {
@@ -2225,3 +2345,82 @@ export const WEEKDAYS_SUNDAY_FIRST = [
   "friday",
   "saturday"
 ] as const;
+
+export const timeTypes = ["Setup", "Labor", "Machine"] as const;
+
+/** The most runs the time analysis plots: the latest ones. */
+export const timeAnalysisRunLimit = 2000;
+
+/** A Closed job cannot be reopened, so its record must stay reviewable too. */
+export const PRODUCTION_RECORD_REVIEWABLE_JOB_STATUSES = [
+  "Completed",
+  "Closed"
+] as const;
+
+export function isProductionRecordReviewable(
+  status: string | null | undefined
+): boolean {
+  return PRODUCTION_RECORD_REVIEWABLE_JOB_STATUSES.some(
+    (reviewable) => reviewable === status
+  );
+}
+
+export const productionRecordActionValidator = z
+  .discriminatedUnion("intent", [
+    z.object({
+      intent: z.literal("review"),
+      requiresReason: zfd.text(z.enum(["true", "false"]).optional()),
+      correctionReason: zfd.text(z.string().trim().max(2000).optional())
+    }),
+    z.object({
+      intent: z.literal("confirm"),
+      recordId: z.string().min(1),
+      snapshotHash: z.string().min(1)
+    })
+  ])
+  .superRefine((data, ctx) => {
+    if (
+      data.intent === "review" &&
+      data.requiresReason === "true" &&
+      !data.correctionReason
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A correction needs a reason.",
+        path: ["correctionReason"]
+      });
+    }
+  });
+
+/**
+ * The input a shop-floor write takes to name its operator: with an API key,
+ * the employee who did the work (`floorContext`).
+ */
+export const floorOperatorInput = {
+  employeeId: z.string().min(1).optional()
+};
+
+const correctionReason = z
+  .string()
+  .trim()
+  .min(1, { message: "Reason is required" })
+  .max(500);
+
+/** The two forms of a unit's traceability page. */
+export const traceabilityCorrectionValidator = z.discriminatedUnion("intent", [
+  z.object({
+    intent: z.literal("link"),
+    materialId: z.string().min(1, { message: "Material is required" }),
+    part: z.string().min(1, { message: "Lot or serial number is required" }),
+    quantity: zfd.numeric(z.number().positive()),
+    reason: correctionReason,
+    idempotencyKey: z.string().min(1).max(200)
+  }),
+  z.object({
+    intent: z.literal("reassign"),
+    trackedActivityId: z.string().min(1),
+    trackedEntityId: z.string().min(1),
+    materialId: z.string().min(1, { message: "Material is required" }),
+    reason: correctionReason
+  })
+]);

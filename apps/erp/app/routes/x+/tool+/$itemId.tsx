@@ -6,7 +6,7 @@ import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { ITEM_PAGES } from "@carbon/database/access";
+import { ITEM_PAGES, Permissions } from "@carbon/database/access";
 import {
   HStack,
   Input,
@@ -20,7 +20,7 @@ import {
   TabsTrigger,
   useRouteData
 } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Suspense, useState } from "react";
@@ -33,7 +33,7 @@ import { usePersistentPageTab } from "~/hooks/usePersistentPageTab";
 import { isChangeNoticeOpen } from "~/modules/items/items.models";
 import {
   findChangeNoticesForItemOnce,
-  getItemTaxable,
+  getItemFlags,
   getMakeMethodByIdOnce,
   getMakeMethodsOnce,
   getUnreleasedChangeOrderForItem,
@@ -65,14 +65,14 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
 export async function loader({ request, params }: LoaderFunctionArgs) {
   const { client, companyId, api } = await authorize(
     request,
-    { "parts.tools": "View" },
+    Permissions.Parts.Tools.View,
     { bypassRls: true }
   );
 
   const { itemId } = params;
   if (!itemId) throw new Error("Could not find itemId");
 
-  const taxable = getItemTaxable(client, itemId, companyId);
+  const flags = getItemFlags(client, itemId, companyId);
 
   const { supersession, supersededBy } = streamItemSupersession(
     client,
@@ -151,7 +151,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   return {
     toolSummary: toolSummary.data,
-    taxable: (await taxable).data?.taxable ?? true,
+    taxable: (await flags).data?.taxable ?? true,
+    operatorPicksScrapReplacement:
+      (await flags).data?.operatorPicksScrapReplacement ?? false,
     supersession,
     supersededBy,
     files: api.items.getItemFiles({ itemId }).then(dataOrThrow),

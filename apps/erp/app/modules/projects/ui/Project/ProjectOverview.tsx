@@ -2,9 +2,10 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import { RoundingMode, round } from "@carbon/database/precision";
 import { stopWorkEnd } from "@carbon/ee/project-control";
 import { Badge, cn, Progress } from "@carbon/react";
-import { RoundingMode, round } from "@carbon/utils";
 import { parseDate } from "@internationalized/date";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
@@ -23,23 +24,28 @@ import {
 } from "react-icons/lu";
 import { Link, useParams } from "react-router";
 import { DateTime, EmployeeAvatar } from "~/components";
+import Money from "~/components/Money";
 import {
   useCurrencyFormatter,
   useDateFormatter,
   usePercentFormatter,
   usePermissions,
   useRouteData,
-  useUser
+  useUser,
+  useBaseCurrency
 } from "~/hooks";
-import { FundingBar } from "~/modules/sales/ui/Contracts";
-import { useItems, usePeople } from "~/stores";
-import { path } from "~/utils/path";
 import type {
   ProjectElementPriority,
   ProjectStateGroup
-} from "../../projects.models";
-import type { Project, ProjectState } from "../../types";
-import { ElementPriorityIcon, sortStates } from "../Elements/ElementProperties";
+} from "~/modules/projects/projects.models";
+import type { Project, ProjectState } from "~/modules/projects/types";
+import {
+  ElementPriorityIcon,
+  sortStates
+} from "~/modules/projects/ui/Elements/ElementProperties";
+import { FundingBar } from "~/modules/sales/ui/Contracts";
+import { useItems, usePeople } from "~/stores";
+import { path } from "~/utils/path";
 import { ProjectDescription, ProjectProperties } from "./ProjectProperties";
 import { StateIcon } from "./StateIcon";
 
@@ -90,9 +96,11 @@ type ProjectOverviewProps = {
     id: string;
     funded: number;
     incurred: number;
-    billed: number;
+    /** Null when it could not be read. */
+    billed: number | null;
     unbilled: number;
-    revenue: number;
+    /** Null when it could not be read. */
+    revenue: number | null;
   } | null;
   /** The project contract rows of Needs attention; null without
    *  `view: sales`. */
@@ -152,7 +160,7 @@ export default function ProjectOverview({
   if (!project) return null;
 
   const isDisabled =
-    !permissions.has({ "projects.projects": "Edit" }) ||
+    !permissions.has(Permissions.Projects.Projects.Edit) ||
     project.status === "Closed";
   const isContract = project.costTreatment === "Contract";
 
@@ -480,6 +488,7 @@ function BudgetCard({ figures }: { figures: ProjectOverviewProps["figures"] }) {
   const hasBudget = budget !== null && budget > 0;
   const isOverBudget = hasBudget && figures.actual > budget;
   const actualText = money.format(figures.actual);
+  const baseCurrency = useBaseCurrency();
   const budgetText = hasBudget ? money.format(budget) : "";
   const committedText = money.format(figures.committed);
 
@@ -503,7 +512,7 @@ function BudgetCard({ figures }: { figures: ProjectOverviewProps["figures"] }) {
         <div className="flex flex-col gap-3">
           <span className="text-sm tabular-nums">
             <span className={cn(isOverBudget && "text-red-500")}>
-              {actualText}
+              <Money value={figures.actual} currency={baseCurrency} />
             </span>{" "}
             <span className="text-muted-foreground">
               <Trans>of {budgetText}</Trans>
@@ -542,8 +551,7 @@ function ContractCard({
 }) {
   const { t } = useLingui();
   const { company } = useUser();
-  const money = useCurrencyFormatter();
-
+  const baseCurrency = useBaseCurrency();
   return (
     <OverviewCard
       title={t`Contract`}
@@ -555,10 +563,10 @@ function ContractCard({
     >
       <div className="@container flex flex-col gap-3">
         {/* Billing lines need the contract currency to be the base
-            currency (P5). */}
+            currency. */}
         <FundingBar
           position={{
-            billed: contract.billed,
+            billed: contract.billed ?? 0,
             unbilled: contract.unbilled,
             incurred: contract.incurred
           }}
@@ -573,19 +581,19 @@ function ContractCard({
         />
         <div className="grid grid-cols-2 gap-x-6 gap-y-3 @sm:grid-cols-3 @xl:grid-cols-5">
           <ContractFigure label={t`Funded`}>
-            {money.format(contract.funded)}
+            <Money value={contract.funded} currency={baseCurrency} />
           </ContractFigure>
           <ContractFigure label={t`Cost`}>
-            {money.format(contract.incurred)}
+            <Money value={contract.incurred} currency={baseCurrency} />
           </ContractFigure>
           <ContractFigure label={t`Billed`} swatch="bg-emerald-500">
-            {money.format(contract.billed)}
+            <Money value={contract.billed} currency={baseCurrency} />
           </ContractFigure>
           <ContractFigure label={t`Unbilled`} swatch="bg-blue-500">
-            {money.format(contract.unbilled)}
+            <Money value={contract.unbilled} currency={baseCurrency} />
           </ContractFigure>
           <ContractFigure label={t`Revenue`}>
-            {money.format(contract.revenue)}
+            <Money value={contract.revenue} currency={baseCurrency} />
           </ContractFigure>
         </div>
       </div>

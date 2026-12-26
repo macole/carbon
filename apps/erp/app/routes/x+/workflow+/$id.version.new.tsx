@@ -6,10 +6,11 @@ import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import type { Json } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
 import { requireFeature } from "@carbon/ee/plan.server";
 import { CURRENT_DEFINITION_FORMAT_VERSION } from "@carbon/ee/workflows";
 import { validationError, validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { workflowVersionValidator } from "~/modules/workflows/workflows.models";
@@ -22,12 +23,12 @@ import { path } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "workflows.workflows": "Create"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Workflows.Workflows.Create
+  );
   await requireFeature({
     request,
-    client,
     companyId,
     feature: "WORKFLOWS",
     redirectTo: path.to.workflows
@@ -65,8 +66,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
     workflowId: id,
     companyId,
     versionNumber: highest + 1,
-    nodes: source.data.nodes as Json,
-    edges: source.data.edges as Json,
+    nodes: source.data.nodes as NonNullable<Json>,
+    edges: source.data.edges as NonNullable<Json>,
     formatVersion: CURRENT_DEFINITION_FORMAT_VERSION,
     createdBy: userId
   });

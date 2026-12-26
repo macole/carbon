@@ -17,14 +17,14 @@ import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { useFetcher } from "react-router";
 import { DateTime } from "~/components";
-import type { CompanyTemplateRun } from "~/modules/settings/backups.service";
+import type { CompanyTemplateRun } from "~/modules/settings/settings.service";
+import { totalScopeRows } from "~/modules/settings/settings.utils";
 import {
   ExcludedRowsInfo,
   PurgeCorruptedRowsModal
 } from "~/modules/settings/ui/Backups";
 import { formatElapsed } from "~/modules/settings/ui/Backups/format";
 import { path } from "~/utils/path";
-import { totalScopeRows } from "../../settings.utils";
 import { KeepDemoDataModal } from "./KeepDemoDataModal";
 
 /** A run with no completion after this long is treated as stalled, and offered a
@@ -139,7 +139,7 @@ export function TemplateReviewRow({
       <CardContent>
         <VStack spacing={2} className="w-full border rounded-lg p-3">
           <HStack className="w-full justify-between">
-            <VStack spacing={0} className="min-w-0">
+            <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
               <span className="text-sm font-medium truncate">
                 {datasetLabel ?? run.datasetKey ?? t`Demo data`}
               </span>

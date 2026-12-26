@@ -31,19 +31,25 @@ import {
   Thead,
   Tr,
   TruncatedTooltipText,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
-import { distinctItemText, pluralize } from "@carbon/utils";
+import { distinctItemText } from "@carbon/utils/items";
+import { pluralize } from "@carbon/utils/string";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useMemo, useState } from "react";
 import { LuArrowLeft, LuImage, LuStar } from "react-icons/lu";
 import { Form, useFetcher, useNavigation } from "react-router";
 import type { z } from "zod";
+import Money from "~/components/Money";
 import { useUser } from "~/hooks";
 import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
+import type { selectedLineSchema } from "~/modules/purchasing/purchasing.models";
+import type {
+  SupplierQuoteLine,
+  SupplierQuoteLinePrice
+} from "~/modules/purchasing/types";
 import { getPrivateUrl, path } from "~/utils/path";
-import type { selectedLineSchema } from "../../purchasing.models";
-import type { SupplierQuoteLine, SupplierQuoteLinePrice } from "../../types";
 
 type SelectedLine = z.infer<typeof selectedLineSchema>;
 
@@ -321,7 +327,8 @@ const SupplierQuoteCompareBody = ({
                 }
                 isLoading={isSubmitting}
               >
-                Create Order ({formatter.format(orderTotal)})
+                Create Order (
+                <Money value={orderTotal} currency={baseCurrency} />)
               </Button>
             </Form>
           )}
@@ -455,7 +462,7 @@ const ComparisonView = ({
                   key={quote.id}
                   htmlFor={`quote-${quote.id}`}
                   className={cn(
-                    "relative flex flex-col p-4 rounded-lg border-2 cursor-pointer transition-all",
+                    "relative flex flex-col p-4 rounded-lg border-2 cursor-pointer transition-[border-color,background-color,opacity]",
                     selectedQuoteId === quote.id
                       ? "border-primary bg-primary/5"
                       : "border-border hover:border-muted-foreground/50",
@@ -498,7 +505,11 @@ const ComparisonView = ({
                                 "text-green-600"
                             )}
                           >
-                            {hasMatchingTier ? formatter.format(total) : "N/A"}
+                            {hasMatchingTier ? (
+                              <MoneyText value={total} formatter={formatter} />
+                            ) : (
+                              "N/A"
+                            )}
                           </span>
                         </HStack>
                       </HStack>
@@ -644,7 +655,10 @@ const ComparisonView = ({
                                       isBest && "text-green-600"
                                     )}
                                   >
-                                    {formatter.format(linePrice.unitPrice ?? 0)}
+                                    <MoneyText
+                                      value={linePrice.unitPrice ?? 0}
+                                      formatter={formatter}
+                                    />
                                     /ea
                                   </span>
                                 </HStack>
@@ -720,7 +734,7 @@ const LineSelectionView = ({
                   on a flex item resolves against the row's full width and
                   ignores the thumbnail beside it, pushing the description past
                   the card edge. min-w-0 is what lets truncate bite. */}
-              <VStack spacing={0} className="flex-1 min-w-0">
+              <VStack spacing={0} className="flex-1 min-w-0 [&>*]:max-w-full">
                 <Heading className="min-w-0">{line.itemReadableId}</Heading>
                 {distinctItemText(line.itemReadableId, line.description) && (
                   <TruncatedTooltipText
@@ -842,19 +856,37 @@ const LinePricingOptions = ({
                     </label>
                   </Td>
                   <Td>{option.quantity}</Td>
-                  <Td>{formatter.format(option.unitPrice ?? 0)}</Td>
-                  <Td>{formatter.format(option.shippingCost ?? 0)}</Td>
+                  <Td>
+                    <MoneyText
+                      value={option.unitPrice ?? 0}
+                      formatter={formatter}
+                    />
+                  </Td>
+                  <Td>
+                    <MoneyText
+                      value={option.shippingCost ?? 0}
+                      formatter={formatter}
+                    />
+                  </Td>
                   <Td>
                     {option.leadTime ?? 0}{" "}
                     {pluralize(option.leadTime ?? 0, "day")}
                   </Td>
-                  <Td>{formatter.format(option.taxAmount ?? 0)}</Td>
                   <Td>
-                    {formatter.format(
-                      (option.unitPrice ?? 0) * option.quantity +
+                    <MoneyText
+                      value={option.taxAmount ?? 0}
+                      formatter={formatter}
+                    />
+                  </Td>
+                  <Td>
+                    <MoneyText
+                      value={
+                        (option.unitPrice ?? 0) * option.quantity +
                         (option.shippingCost ?? 0) +
                         (option.taxAmount ?? 0)
-                    )}
+                      }
+                      formatter={formatter}
+                    />
                   </Td>
                 </Tr>
               ))

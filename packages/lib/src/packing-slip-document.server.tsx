@@ -3,13 +3,16 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import type { Database } from "@carbon/database";
+import { classify } from "@carbon/database/database-error";
 import { ensureFont, PackingSlipPDF } from "@carbon/documents/pdf";
 import {
   collectSectionIds,
   type DocumentEdit,
   templateShowsThumbnails
 } from "@carbon/documents/template";
+import { formatDocumentDate } from "@carbon/documents/utils";
 import { getLogger } from "@carbon/logger";
+import type { TrackedEntityAttributes } from "@carbon/utils/types";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   DocumentNotFoundError,
@@ -19,7 +22,12 @@ import {
   resolveSections,
   withPdfLogos
 } from "./document-data.server";
-import { getPrintedTemplate } from "./document-edit.server";
+import { getPrintedDocument } from "./document-edit.server";
+import {
+  itemFactsClient,
+  type ItemPrintReader,
+  loadItemPrintFacts
+} from "./item-print-facts.server";
 
 const logger = getLogger("lib", "packing-slip-document");
 
@@ -49,7 +57,7 @@ type SourceProps = Pick<
   | "shippingAddress"
   | "paymentTerm"
   | "shippingMethod"
-  | "trackedEntities"
+  | "trackedEntitiesByLine"
   | "rentalUnits"
   | "documentType"
   | "meta"
@@ -78,24 +86,25 @@ function must<R extends { data: unknown; error: unknown }>(
 const address = (value: unknown) =>
   (value ?? null) as PackingSlipPDFProps["shippingAddress"];
 
-/**
- * Read a shipment and everything its packing slip renders. `client` reads the
- * company, shipment and template; the source document's customer, terms and
- * tracking are read with `serviceRole`, pinned to `companyId`. Throws when a
- * required read fails.
- */
-export async function loadPackingSlipDocument(args: {
-  client: Client;
-  serviceRole: Client;
+export type PackingSlipRequest = ItemPrintReader & {
   companyId: string;
   shipmentId: string;
-  locale: string;
   /** Draft edits to preview; omitted, the saved ones are read. */
   edit?: DocumentEdit | null;
-}): Promise<PackingSlipDocument> {
-  const { client, serviceRole, companyId, shipmentId, locale } = args;
+};
 
-  const [companyResult, shipmentResult, linesResult, termsResult, template] =
+/**
+ * Read a shipment and everything its packing slip renders. The caller reads
+ * the company, shipment and template. The service role reads the source
+ * document's customer, terms and tracking, pinned to `companyId`. Item facts
+ * follow the same permissions as labels. Throws when a required read fails.
+ */
+export async function loadPackingSlipDocument(
+  args: PackingSlipRequest
+): Promise<PackingSlipDocument> {
+  const { client, serviceRole, companyId, shipmentId } = args;
+
+  const [companyResult, shipmentResult, linesResult, termsResult, printed] =
     await Promise.all([
       getCompany(client, companyId),
       // RLS admits a shipment from any company the user belongs to, but the
@@ -112,7 +121,7 @@ export async function loadPackingSlipDocument(args: {
         .select("salesTerms")
         .eq("id", companyId)
         .single(),
-      getPrintedTemplate(
+      getPrintedDocument(
         client,
         { companyId, documentType: "packingSlip", documentId: shipmentId },
         args.edit
@@ -120,9 +129,10 @@ export async function loadPackingSlipDocument(args: {
     ]);
 
   // No row: the shipment is gone or belongs to another company.
-  if (shipmentResult.error?.code === "PGRST116") {
+  if (classify(shipmentResult.error)?.kind === "notFound") {
     throw new DocumentNotFoundError(`Shipment ${shipmentId} not found`);
   }
+  const { template, formats } = printed;
   const shipment = must(shipmentResult, "shipment");
   const company = must(companyResult, "company");
   const shipmentLines = must(linesResult, "shipment lines");
@@ -134,10 +144,15 @@ export async function loadPackingSlipDocument(args: {
   const thumbnailClient = templateShowsThumbnails(template, "packingSlip")
     ? thumbnailClientFor(shipment, client, serviceRole)
     : null;
-  const [sections, source, thumbnails] = await Promise.all([
+  const [sections, source, thumbnails, itemFacts] = await Promise.all([
     resolveSections(client, companyId, collectSectionIds(template)),
     loadSource(client, serviceRole, companyId, shipment),
     thumbnailClient ? loadThumbnails(thumbnailClient, shipmentLines) : {},
+    loadItemPrintFacts(itemFactsClient(args), {
+      companyId,
+      itemIds: shipmentLines.flatMap((line) => line.itemId ?? []),
+      printDate: (value) => formatDocumentDate(value, formats)
+    }),
     ensureFont(template.settings.fontFamily)
   ]);
 
@@ -147,11 +162,12 @@ export async function loadPackingSlipDocument(args: {
       company: withPdfLogos(
         company
       ) as unknown as PackingSlipPDFProps["company"],
-      locale,
+      formats,
       shipment,
       shipmentLines,
       terms: (terms.salesTerms ?? {}) as PackingSlipPDFProps["terms"],
       thumbnails,
+      itemFacts: Object.fromEntries(itemFacts),
       template,
       sections,
       partNumberDisplayDraft: args.edit?.partNumberDisplay
@@ -240,16 +256,52 @@ function getCustomer(client: Client, id: string | null | undefined) {
     .single();
 }
 
-function getShipmentTracking(
+async function getShipmentTracking(
   client: Client,
   shipmentId: string,
   companyId: string
 ) {
-  return client
+  // `@>`, unlike `->>`, is served by the GIN index on attributes.
+  const tracking = await client
     .from("trackedEntity")
-    .select("*")
-    .eq("attributes ->> Shipment", shipmentId)
+    .select("id, readableId, attributes, expirationDate")
+    .contains("attributes", { Shipment: shipmentId })
     .eq("companyId", companyId);
+  return groupByShipmentLine(must(tracking, "tracked entities"));
+}
+
+/**
+ * A shipment's tracked entities by shipment line, in the order they were
+ * assigned. An entity without a serial or batch number prints its id.
+ */
+export function groupByShipmentLine(
+  rows: {
+    id: string;
+    readableId: string | null;
+    attributes: unknown;
+    expirationDate?: string | null;
+  }[]
+): PackingSlipPDFProps["trackedEntitiesByLine"] {
+  const assigned = rows
+    .map((row) => {
+      const attributes = (row.attributes ?? {}) as TrackedEntityAttributes;
+      return {
+        lineId: attributes["Shipment Line"],
+        position: attributes["Shipment Line Index"] ?? 0,
+        entity: {
+          id: row.id,
+          serialBatch: row.readableId || row.id,
+          expirationDate: row.expirationDate
+        }
+      };
+    })
+    .sort((a, b) => a.position - b.position);
+
+  const byLine: PackingSlipPDFProps["trackedEntitiesByLine"] = {};
+  for (const { lineId, entity } of assigned) {
+    if (lineId) (byLine[lineId] ??= []).push(entity);
+  }
+  return byLine;
 }
 
 async function loadSource(
@@ -291,7 +343,7 @@ async function loadSource(
         shippingAddress: address(location.data?.address),
         paymentTerm: paymentTerm.data ?? NO_TERM,
         shippingMethod: shippingMethod.data ?? NO_TERM,
-        trackedEntities: tracking.data ?? [],
+        trackedEntitiesByLine: tracking,
         meta: PACKING_SLIP_META
       };
     }
@@ -324,7 +376,7 @@ async function loadSource(
         shippingAddress: address(location.data?.address),
         paymentTerm: paymentTerm.data ?? NO_TERM,
         shippingMethod: shippingMethod.data ?? NO_TERM,
-        trackedEntities: tracking.data ?? [],
+        trackedEntitiesByLine: tracking,
         meta: PACKING_SLIP_META
       };
     }
@@ -364,7 +416,7 @@ async function loadSource(
         shippingAddress: address(location.data?.address),
         paymentTerm: paymentTerm.data ?? NO_TERM,
         shippingMethod: shippingMethod.data ?? NO_TERM,
-        trackedEntities: tracking.data ?? [],
+        trackedEntitiesByLine: tracking,
         meta: PACKING_SLIP_META
       };
     }
@@ -399,7 +451,7 @@ async function loadSource(
         ),
         paymentTerm: NO_TERM,
         shippingMethod: shippingMethod.data ?? NO_TERM,
-        trackedEntities: tracking.data ?? [],
+        trackedEntitiesByLine: tracking,
         meta: PACKING_SLIP_META
       };
     }
@@ -456,7 +508,7 @@ async function loadSource(
         shippingAddress: address(location.data?.address),
         paymentTerm: paymentTerm.data ?? NO_TERM,
         shippingMethod: shippingMethod.data ?? NO_TERM,
-        trackedEntities: [],
+        trackedEntitiesByLine: {},
         rentalUnits,
         documentType: "deliveryTicket",
         meta: {
@@ -468,7 +520,7 @@ async function loadSource(
     }
     case "Customer Contract": {
       // A contract delivery prints as a Receiving Report: the contract number
-      // and, per CLIN, what was delivered with its serials (spec 10.4). The
+      // and, per CLIN, what was delivered with its serials. The
       // user keys it into WAWF; there is no EDI export.
       const contract = must(
         await serviceRole
@@ -527,7 +579,7 @@ async function loadSource(
         shippingAddress: address(location.data?.address),
         paymentTerm: NO_TERM,
         shippingMethod: shippingMethod.data ?? NO_TERM,
-        trackedEntities: [],
+        trackedEntitiesByLine: {},
         rentalUnits: lines.map((line) => {
           const clinLine = line.lineId ? clinById.get(line.lineId) : null;
           const clin = clinLine?.lineItemNumber;
@@ -537,8 +589,8 @@ async function loadSource(
             name: clin ? `CLIN ${clin} ${description}` : description,
             assetReadableId: line.item?.readableIdWithRevision ?? null,
             serialNumber: line.serialNumber ?? null,
-            quantity:
-              `${line.shippedQuantity} ${line.unitOfMeasure ?? ""}`.trim()
+            quantity: line.shippedQuantity,
+            unitOfMeasure: line.unitOfMeasure
           };
         }),
         documentType: "receivingReport",

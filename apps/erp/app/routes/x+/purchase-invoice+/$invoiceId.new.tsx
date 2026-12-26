@@ -6,9 +6,11 @@ import { respond } from "@carbon/api/carbon.server";
 import { assertIsPost, error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import { validationError, validator } from "@carbon/form";
 import { useRouteData } from "@carbon/react";
-import { redirect, round } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { type ActionFunctionArgs, useParams } from "react-router";
 import { useUser } from "~/hooks";
 import type { LineTaxDecision } from "~/modules/accounting/accounting.utils";
@@ -31,9 +33,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!invoiceId) throw new Error("Could not find invoiceId");
 
   // Check if PI is locked
-  const { client: viewClient } = await authorize(request, {
-    "invoicing.purchaseInvoices": "View"
-  });
+  const { client: viewClient } = await authorize(
+    request,
+    Permissions.Invoicing.PurchaseInvoices.View
+  );
 
   const purchaseInvoice = await getPurchaseInvoice(viewClient, invoiceId);
   if (purchaseInvoice.error) {
@@ -53,9 +56,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
     message: "Cannot modify a confirmed purchase invoice."
   });
 
-  const { api } = await authorize(request, {
-    "invoicing.purchaseInvoices": "Create"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Invoicing.PurchaseInvoices.Create
+  );
 
   const formData = await request.formData();
   const validation = await validator(purchaseInvoiceLineValidator).validate(
@@ -75,7 +79,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
     // The form posts the field: an empty one is a cleared code. A request
     // that does not takes the supplier's code.
     taxCodeId: formData.has("taxCodeId") ? (d.taxCodeId ?? "") : undefined,
-    customFields: setCustomFields(formData)
+    customFields: setCustomFields(formData, { isCreate: true })
   });
 
   return respond(request, result).redirect(

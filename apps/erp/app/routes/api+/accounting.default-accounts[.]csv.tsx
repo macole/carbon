@@ -6,6 +6,7 @@
 // default role and fixed asset class account, with the account it uses now.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { loadAccountImportContext } from "@carbon/database/account-import-reads";
 import { CSV_CONTENT_TYPE, encodeCsv } from "@carbon/files/csv";
 import { getLogger } from "@carbon/logger";
@@ -13,15 +14,16 @@ import type { LoaderFunctionArgs } from "react-router";
 import {
   DEFAULT_ACCOUNTS_CSV_COLUMNS,
   defaultAccountsTemplate
-} from "~/modules/accounting/account-import-csv";
+} from "~/modules/accounting/accounting.utils";
 import { getDatabaseClient } from "~/services/database.server";
 
 const logger = getLogger("erp", "accounting", "default-accounts-csv");
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { companyId, companyGroupId } = await authorize(request, {
-    "accounting.defaultAccounts": "View"
-  });
+  const { companyId, companyGroupId } = await authorize(
+    request,
+    Permissions.Accounting.DefaultAccounts.View
+  );
 
   let csv: string;
   try {

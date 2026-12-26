@@ -4,7 +4,7 @@
 
 import type { Database } from "@carbon/database";
 import type { FileObject } from "@supabase/storage-js";
-import type { PlanningGridColumns } from "../production/types";
+import type { PlanningGridColumns } from "~/modules/production/types";
 import type {
   getPurchaseOrderDelivery,
   getPurchaseOrderLines,
@@ -30,10 +30,12 @@ import type {
 
 export type PurchaseOrderAttachment = FileObject; // TODO: remove
 
-// The `X`/`XListItem` pairs below are deliberately separate: `X` is the full
-// view row that detail screens read, `XListItem` is exactly what the list
-// query selects. Defining `X` from the list getter is what broke ~250 call
-// sites when the list selects were narrowed.
+/**
+ * The `X`/`XListItem` pairs below are deliberately separate: `X` is the full
+ * view row that detail screens read, `XListItem` is exactly what the list
+ * query selects. Defining `X` from the list getter is what broke ~250 call
+ * sites when the list selects were narrowed.
+ */
 export type PurchaseOrder =
   Database["public"]["Views"]["purchaseOrders"]["Row"];
 

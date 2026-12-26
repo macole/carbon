@@ -4,7 +4,13 @@
 
 import { dataOrThrow } from "@carbon/api/carbon.server";
 import { authorize } from "@carbon/auth/auth.server";
-import { anyOf, holdsGate, pagesOf } from "@carbon/database/access";
+import {
+  anyOf,
+  holdsGate,
+  pagesOf,
+  Permissions
+} from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import { useLoaderQuery } from "@carbon/query";
 import {
   Badge,
@@ -32,7 +38,8 @@ import {
   Th,
   Thead,
   Tr,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
 import type { ChartConfig } from "@carbon/react/Chart";
 import {
@@ -41,7 +48,6 @@ import {
   ChartTooltipContent
 } from "@carbon/react/Chart";
 import { FunnelChart } from "@carbon/react/FunnelChart";
-import { round } from "@carbon/utils";
 import { getLocalTimeZone, parseDate, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useDateFormatter, useNumberFormatter } from "@react-aria/i18n";
@@ -71,26 +77,21 @@ import {
 } from "~/components";
 import { CSVLink } from "~/components/CSVLink";
 import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
-import { KPIs } from "~/modules/sales/sales.models";
+import { KPIs, OPEN_SALES_ORDER_STATUSES } from "~/modules/sales/sales.models";
 import type { Quotation, SalesOrder, SalesRFQ } from "~/modules/sales/types";
 import QuoteStatus from "~/modules/sales/ui/Quotes/QuoteStatus";
 import { SalesStatus } from "~/modules/sales/ui/SalesOrder";
 import { SalesRFQStatus } from "~/modules/sales/ui/SalesRFQ";
 import type { loader as kpiLoader } from "~/routes/api+/sales.kpi.$key";
 import { useCustomers } from "~/stores";
+import {
+  DASHBOARD_DOCUMENT_TABLE,
+  DASHBOARD_PARTY_CELL
+} from "~/utils/dashboard-table";
 import { path } from "~/utils/path";
 
 const OPEN_RFQ_STATUSES = ["Ready for Quote", "Draft"] as const;
 const OPEN_QUOTE_STATUSES = ["Sent", "Draft"] as const;
-const OPEN_SALES_ORDER_STATUSES = [
-  "Confirmed",
-  "To Ship and Invoice",
-  "To Ship",
-  "To Invoice",
-  "Needs Approval",
-  "In Progress",
-  "Draft"
-] as const;
 
 const chartConfig = {
   value: {
@@ -108,11 +109,11 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const can = {
     salesOrders: holdsGate(
       permissions,
-      { "sales.salesOrders": "View" },
+      Permissions.Sales.SalesOrders.View,
       companyId
     ),
-    quotes: holdsGate(permissions, { "sales.quotes": "View" }, companyId),
-    rfqs: holdsGate(permissions, { "sales.rfqs": "View" }, companyId)
+    quotes: holdsGate(permissions, Permissions.Sales.Quotes.View, companyId),
+    rfqs: holdsGate(permissions, Permissions.Sales.Rfqs.View, companyId)
   };
   const none = { data: [], count: 0 } as const;
 
@@ -361,12 +362,13 @@ export default function SalesDashboard() {
         : 0
       : ((total - previousTotal) / previousTotal) * 100;
 
-  const formatValue = (value: number) => {
-    if (["salesOrderRevenue", "salesFunnel"].includes(selectedKpiData.key)) {
-      return currencyFormatter.format(value);
-    }
-    return numberFormatter.format(value);
-  };
+  const isMoneyKpi = ["salesOrderRevenue", "salesFunnel"].includes(
+    selectedKpiData.key
+  );
+  const formatValue = (value: number) =>
+    isMoneyKpi
+      ? currencyFormatter.format(value)
+      : numberFormatter.format(value);
 
   const formattedTotal = formatValue(total);
   const kpiLabel = kpiLabels[selectedKpiData.key];
@@ -546,7 +548,11 @@ export default function SalesDashboard() {
               ) : (
                 <>
                   <p className="text-3xl font-medium tracking-tighter">
-                    {formatValue(total)}
+                    {isMoneyKpi ? (
+                      <MoneyText value={total} formatter={currencyFormatter} />
+                    ) : (
+                      numberFormatter.format(total)
+                    )}
                   </p>
                   {percentageChange >= 0 ? (
                     <Badge variant="green">
@@ -646,10 +652,10 @@ export default function SalesDashboard() {
               <Trans>Recently Created</Trans>
             </CardTitle>
           </CardHeader>
-          <CardContent className="p-6">
+          <CardContent className="p-4">
             <div className="min-h-[200px] max-h-[360px] w-full overflow-y-auto">
               {mergedOpenDocs.length > 0 ? (
-                <Table>
+                <Table className={DASHBOARD_DOCUMENT_TABLE}>
                   <Thead>
                     <Tr>
                       <Th>
@@ -658,7 +664,7 @@ export default function SalesDashboard() {
                       <Th>
                         <Trans>Status</Trans>
                       </Th>
-                      <Th>
+                      <Th className="w-full">
                         <Trans>Customer</Trans>
                       </Th>
                     </Tr>
@@ -709,7 +715,7 @@ export default function SalesDashboard() {
               <Trans>Assigned to Me</Trans>
             </CardTitle>
           </CardHeader>
-          <CardContent className="min-h-[200px]">
+          <CardContent className="min-h-[200px] p-4">
             <Suspense fallback={<Loading isLoading />}>
               <Await
                 resolve={assignedToMe}
@@ -721,7 +727,7 @@ export default function SalesDashboard() {
               >
                 {(assignedDocs) =>
                   assignedDocs.length > 0 ? (
-                    <Table>
+                    <Table className={DASHBOARD_DOCUMENT_TABLE}>
                       <Thead>
                         <Tr>
                           <Th>
@@ -730,7 +736,7 @@ export default function SalesDashboard() {
                           <Th>
                             <Trans>Status</Trans>
                           </Th>
-                          <Th>
+                          <Th className="w-full">
                             <Trans>Customer</Trans>
                           </Th>
                         </Tr>
@@ -786,7 +792,7 @@ function SalesOrderDocumentRow({ doc }: { doc: SalesOrder }) {
       <Td>
         <Hyperlink className="max-md:min-h-11" to={path.to.salesOrder(doc.id!)}>
           <HStack spacing={1}>
-            <RiProgress8Line className="size-4" />
+            <RiProgress8Line className="size-4 shrink-0" />
             <span>{doc.salesOrderId}</span>
           </HStack>
         </Hyperlink>
@@ -794,8 +800,8 @@ function SalesOrderDocumentRow({ doc }: { doc: SalesOrder }) {
       <Td>
         <SalesStatus status={doc.status} />
       </Td>
-      <Td>
-        <CustomerAvatar customerId={doc.customerId} />
+      <Td className={DASHBOARD_PARTY_CELL}>
+        <CustomerAvatar className="truncate" customerId={doc.customerId} />
       </Td>
     </Tr>
   );
@@ -807,7 +813,7 @@ function QuoteDocumentRow({ doc }: { doc: Quotation }) {
       <Td>
         <Hyperlink className="max-md:min-h-11" to={path.to.quote(doc.id!)}>
           <HStack spacing={1}>
-            <RiProgress4Line className="size-4" />
+            <RiProgress4Line className="size-4 shrink-0" />
             <span>{doc.quoteId}</span>
           </HStack>
         </Hyperlink>
@@ -815,8 +821,8 @@ function QuoteDocumentRow({ doc }: { doc: Quotation }) {
       <Td>
         <QuoteStatus status={doc.status} />
       </Td>
-      <Td>
-        <CustomerAvatar customerId={doc.customerId} />
+      <Td className={DASHBOARD_PARTY_CELL}>
+        <CustomerAvatar className="truncate" customerId={doc.customerId} />
       </Td>
     </Tr>
   );
@@ -828,7 +834,7 @@ function RfqDocumentRow({ doc }: { doc: SalesRFQ }) {
       <Td>
         <Hyperlink className="max-md:min-h-11" to={path.to.salesRfq(doc.id!)}>
           <HStack spacing={1}>
-            <RiProgress2Line className="size-4" />
+            <RiProgress2Line className="size-4 shrink-0" />
             <span>{doc.rfqId}</span>
           </HStack>
         </Hyperlink>
@@ -836,8 +842,8 @@ function RfqDocumentRow({ doc }: { doc: SalesRFQ }) {
       <Td>
         <SalesRFQStatus status={doc.status} />
       </Td>
-      <Td>
-        <CustomerAvatar customerId={doc.customerId} />
+      <Td className={DASHBOARD_PARTY_CELL}>
+        <CustomerAvatar className="truncate" customerId={doc.customerId} />
       </Td>
     </Tr>
   );

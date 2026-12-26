@@ -7,6 +7,7 @@
 import { assertIsPost, error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { DATASETS, datasetKeys } from "@carbon/database/datasets";
 import { useRevalidator } from "@carbon/query";
 import { toast, VStack } from "@carbon/react";
@@ -16,9 +17,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data, useFetcher, useLoaderData } from "react-router";
 import { SettingsPageHeading } from "~/components/SettingsPage";
-import type { CompanyTemplateRun } from "~/modules/settings/backups.service";
-import { getCompanyTemplateRun } from "~/modules/settings/backups.service";
+import type { CompanyTemplateRun } from "~/modules/settings/settings.service";
 import {
+  getCompanyTemplateRun,
   finalizeCompanyTemplate,
   purgeCorruptedRows,
   revertCompanyTemplate,
@@ -37,9 +38,10 @@ export const handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "settings.demoData": "Edit"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Settings.DemoData.Edit
+  );
 
   const run = await getCompanyTemplateRun(client, companyId);
 
@@ -56,9 +58,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "settings.demoData": "Edit"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Settings.DemoData.Edit
+  );
 
   const formData = await request.formData();
   const intent = formData.get("intent");
@@ -68,8 +71,10 @@ export async function action({ request }: ActionFunctionArgs) {
     // Replaces this company's data with a demo dataset. The job snapshots first
     // so it can be reverted; the snapshot is also what makes the wipe safe.
     case "apply": {
-      const datasetKey = String(formData.get("datasetKey") ?? "");
-      if (!datasetKey || !datasetKeys().includes(datasetKey as never)) {
+      const datasetKey = datasetKeys().find(
+        (key) => key === formData.get("datasetKey")
+      );
+      if (!datasetKey) {
         return { success: false, message: "Choose a demo dataset" };
       }
 
@@ -146,17 +151,19 @@ export async function action({ request }: ActionFunctionArgs) {
     // Mirrors Backups' purgeAndRestore. No finalize first: apply overwrites a
     // failed marker, and a snapshot-guard failure never recorded a snapshot.
     case "purgeAndApply": {
-      const datasetKey = String(formData.get("datasetKey") ?? "");
+      const datasetKey = datasetKeys().find(
+        (key) => key === formData.get("datasetKey")
+      );
       const current = await getCompanyTemplateRun(client, companyId);
       const failed = current.data;
       if (
         !failed ||
         !templateRunId ||
+        !datasetKey ||
         failed.templateRunId !== templateRunId ||
         failed.status !== "failed" ||
         failed.reason !== "scope-violations" ||
-        failed.datasetKey !== datasetKey ||
-        !datasetKeys().includes(datasetKey as never)
+        failed.datasetKey !== datasetKey
       ) {
         return {
           success: false,
@@ -260,7 +267,7 @@ export default function DemoDataRoute() {
   // writes, so a faster poll would only re-read the same row.
   useEffect(() => {
     if (!active) return;
-    const id = setInterval(() => revalidator.revalidate(), 2500);
+    const id = setInterval(() => void revalidator.revalidate(), 2500);
     return () => clearInterval(id);
   }, [active, revalidator]);
 

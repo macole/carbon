@@ -29,8 +29,7 @@ const MAX_PLAN_WAIT_MS = 40 * 60 * 1000;
 /**
  * Runs the assembler service motion planner over a converted model: computes a
  * collision-free insertion motion per part plus an assembly sequence, stored as
- * plan.json next to the model artifacts. See
- * .ai/specs/2026-07-04-assembler-deployment.md (POST /v1/plan, callback).
+ * plan.json next to the model artifacts.
  *
  * Event-driven like optimize/convert (`runAssemblerJob`): submit with
  * submit-time signed upload URLs + a callback URL, park on waitForEvent until
@@ -52,9 +51,9 @@ export const assemblyPlanFunction = inngest.createFunction(
         { modelUploadId, kind: "plan", statuses: ["Queued", "Processing"] },
         { status: "Failed", error: event.data.error.message }
       );
-    }
+    },
+    triggers: { event: "carbon/assembly-plan" }
   },
-  { event: "carbon/assembly-plan" },
   async ({ event, step, logger }) => {
     const {
       modelUploadId,

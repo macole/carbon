@@ -5,14 +5,15 @@
 import { error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { deleteGaugeCalibrationRecord } from "~/modules/quality/quality.service";
 import { getParams, path } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await authorize(request, { "quality.records": "Full" });
+  const { client } = await authorize(request, Permissions.Quality.Records.Full);
 
   const { id } = params;
 

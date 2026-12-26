@@ -6,10 +6,11 @@ import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { getDocumentApprovalState } from "@carbon/ee/approvals/document.server";
 import { getLogger } from "@carbon/logger";
 import { RecordOutlet } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
@@ -53,9 +54,10 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
   recordMeta(data?.changeNotice?.changeOrderId, "Change Notice");
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await authorize(request, {
-    "parts.changeNotices": "View"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Parts.ChangeNotices.View
+  );
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");

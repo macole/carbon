@@ -38,7 +38,8 @@ import {
   toast,
   VStack
 } from "@carbon/react";
-import { getClientIp, redirect } from "@carbon/utils";
+import { getClientIp } from "@carbon/utils/headers";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { WebAuthnCredential } from "@simplewebauthn/browser";
 import {
@@ -223,6 +224,7 @@ async function unlockWithPasskey(request: Request) {
       }
     }
 
+    // oxlint-disable-next-line carbon/route-action-shape -- a passkey belongs to a person, not to a company
     const { error: counterError } = await (serviceRole as any)
       .from("passkeyCredential")
       .update({ counter: newCounter, lastUsedAt: new Date().toISOString() })

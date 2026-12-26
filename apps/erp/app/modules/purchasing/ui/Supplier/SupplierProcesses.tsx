@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import {
   Card,
   CardAction,
@@ -18,7 +19,7 @@ import {
   IconButton,
   MENU_ITEM_SHORTCUTS
 } from "@carbon/react";
-import { INPUT_FORMAT, unchecked } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useMemo } from "react";
@@ -27,12 +28,8 @@ import { useNavigate, useParams } from "react-router";
 import { New } from "~/components";
 import { EditableNumber } from "~/components/Editable";
 import Grid from "~/components/Grid";
-import {
-  useCurrencyDecimals,
-  useCurrencyFormatter,
-  usePermissions,
-  useUser
-} from "~/hooks";
+import Money from "~/components/Money";
+import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import type { SupplierProcess } from "~/modules/purchasing/types";
 import { path } from "~/utils/path";
@@ -50,8 +47,8 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
   const navigate = useNavigate();
   const permissions = usePermissions();
 
-  const canEdit = permissions.has({ "purchasing.suppliers": "Edit" });
-  const canDelete = permissions.has({ "purchasing.suppliers": "Full" });
+  const canEdit = permissions.has(Permissions.Purchasing.Suppliers.Edit);
+  const canDelete = permissions.has(Permissions.Purchasing.Suppliers.Full);
   const { carbon } = useCarbon();
 
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
@@ -60,14 +57,18 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
   const onCellEdit = useCallback(
     async (id: string, value: unknown, row: SupplierProcess) => {
       if (!carbon) throw new Error("Carbon client not found");
+      if (typeof value !== "number") throw new Error(`Invalid ${id}`);
+      if (id !== "minimumCost" && id !== "leadTime") {
+        throw new Error(`${id} cannot be edited`);
+      }
       return await carbon
         .from("supplierProcess")
-        .update(
-          unchecked({
-            [id]: value,
-            updatedBy: userId
-          })
-        )
+        .update({
+          ...(id === "minimumCost"
+            ? { minimumCost: value }
+            : { leadTime: value }),
+          updatedBy: userId
+        })
         .eq("id", row.id!);
     },
     [carbon, userId]
@@ -76,8 +77,6 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
   const customColumns = useCustomColumns<SupplierProcess>("supplierProcess");
 
   // minimumCost is a RATE — its own edit form (SupplierProcessForm) already uses INPUT_FORMAT.rate
-  const formatter = useCurrencyFormatter({ rate: true });
-
   const columns = useMemo<ColumnDef<SupplierProcess>[]>(() => {
     const defaultColumns: ColumnDef<SupplierProcess>[] = [
       {
@@ -137,7 +136,13 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
       {
         accessorKey: "minimumCost",
         header: t`Minimum Cost`,
-        cell: ({ row }) => formatter.format(row.original.minimumCost ?? 0)
+        cell: ({ row }) => (
+          <Money
+            value={row.original.minimumCost ?? 0}
+            currency={baseCurrency}
+            rate
+          />
+        )
       },
       {
         accessorKey: "leadTime",
@@ -146,7 +151,15 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
       }
     ];
     return [...defaultColumns, ...customColumns];
-  }, [customColumns, canEdit, canDelete, navigate, supplierId, formatter, t]);
+  }, [
+    customColumns,
+    canEdit,
+    canDelete,
+    navigate,
+    supplierId,
+    t,
+    baseCurrency
+  ]);
 
   const editableComponents = useMemo(
     () => ({

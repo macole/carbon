@@ -28,26 +28,27 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BsExclamationSquareFill } from "react-icons/bs";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
 import { Link, useLoaderData } from "react-router";
-import { HighPriorityIcon } from "~/assets/icons/HighPriorityIcon";
-import { LowPriorityIcon } from "~/assets/icons/LowPriorityIcon";
-import { MediumPriorityIcon } from "~/assets/icons/MediumPriorityIcon";
-import EmployeeAvatar from "~/components/EmployeeAvatar";
-import type { ColumnFilter } from "~/components/Filter";
-import { ActiveFilters, Filter, useFilters } from "~/components/Filter";
-import { MesAppBar, MesQueueHeader } from "~/components/MesAppBar";
-import { MesEmptyState } from "~/components/MesEmptyState";
-import SearchFilter from "~/components/SearchFilter";
-import { userContext } from "~/context";
-import { useUrlParams } from "~/hooks";
+import { HighPriorityIcon } from "#/assets/icons/HighPriorityIcon";
+import { LowPriorityIcon } from "#/assets/icons/LowPriorityIcon";
+import { MediumPriorityIcon } from "#/assets/icons/MediumPriorityIcon";
+import EmployeeAvatar from "#/components/EmployeeAvatar";
+import type { ColumnFilter } from "#/components/Filter";
+import { ActiveFilters, Filter, useFilters } from "#/components/Filter";
+import { MesAppBar, MesQueueHeader } from "#/components/MesAppBar";
+import { MesEmptyState } from "#/components/MesEmptyState";
+import SearchFilter from "#/components/SearchFilter";
+import { userContext } from "#/context";
+import { useUrlParams } from "#/hooks";
 import {
   getActiveMaintenanceDispatchesByLocation,
   getMaintenanceDispatchesAssignedTo
-} from "~/services/maintenance.service";
-import { maintenanceDispatchPriority } from "~/services/models";
-import { getWorkCentersByLocation } from "~/services/operations.service";
-import type { Handle } from "~/utils/handle";
-import { pageMeta } from "~/utils/meta";
-import { path } from "~/utils/path";
+} from "#/services/maintenance.service";
+import { maintenanceDispatchPriority } from "#/services/models";
+import { getWorkCentersByLocation } from "#/services/operations.service";
+import type { Handle } from "#/utils/handle";
+import { pageMeta } from "#/utils/meta";
+import { path } from "#/utils/path";
+import { QUEUES } from "#/utils/queues";
 
 export const handle: Handle = {
   realtime: ["maintenanceDispatch"]
@@ -56,7 +57,10 @@ export const handle: Handle = {
 export const meta: MetaFunction = () => pageMeta("Maintenance");
 
 export async function loader({ context, request }: LoaderFunctionArgs) {
-  const { client, userId } = await authorize(request, {});
+  const { client, companyId, userId } = await authorize(
+    request,
+    QUEUES.maintenance.gate
+  );
   const locationId = context.get(userContext)?.locationId;
 
   const url = new URL(request.url);
@@ -104,7 +108,7 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
     await Promise.all([
       getActiveMaintenanceDispatchesByLocation(client, locationId),
       getMaintenanceDispatchesAssignedTo(client, userId),
-      getWorkCentersByLocation(client, locationId)
+      getWorkCentersByLocation(client, locationId, companyId)
     ]);
 
   let filteredDispatches = allDispatches?.data ?? [];

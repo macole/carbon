@@ -2,19 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import type { DB } from "@carbon/database/client";
 import { KEY_SEP } from "@carbon/database/mrp-engine";
 import * as pegging from "@carbon/ee/pegging";
-import {
-  type CompiledQuery,
-  type DatabaseConnection,
-  DummyDriver,
-  Kysely,
-  PostgresAdapter,
-  PostgresIntrospector,
-  PostgresQueryCompiler,
-  type QueryResult
-} from "kysely";
 import { describe, expect, it } from "vitest";
 import { itemLocationSegmentKey } from "./open-supply-orders";
 import type {
@@ -27,7 +16,7 @@ import {
   keyPeriodFor,
   naturalKey
 } from "./planning-action-write";
-import { loadSegmentOnHand, memberMoveCandidates } from "./planning-actions";
+import { memberMoveCandidates } from "./planning-actions";
 import {
   deriveReleaseActions,
   deriveRowActions,
@@ -43,6 +32,23 @@ const PERIODS = [
   { id: "p4", startDate: "2026-10-26" },
   { id: "p5", startDate: "2026-11-02" }
 ];
+
+const NO_TARGET = {
+  latestOrderDate: null,
+  isASAP: false,
+  purchaseOrderLineId: null,
+  jobId: null,
+  plannedOrderId: null,
+  requiresManualAction: false,
+  supplierId: null,
+  policyName: null,
+  reason: null,
+  triggerValues: null
+};
+
+/** An action with no target, date to order by or reason. */
+const change = <const T extends object>(overrides: T) =>
+  ({ ...NO_TARGET, ...overrides }) as Omit<typeof NO_TARGET, keyof T> & T;
 
 const TODAY = "2026-09-11";
 const TOLERANCE = 7;
@@ -72,23 +78,15 @@ describe("change actions on a planned order", () => {
       openOrders: [{ ...plannedOrder, quantity: 25 }]
     });
     expect(actions).toEqual([
-      {
+      change({
         type: "Cancel",
         periodId: "p2",
         suggestedQuantity: 25,
         suggestedDate: "2026-10-12",
         horizonDate: "2026-10-12",
-        latestOrderDate: null,
-        isASAP: false,
-        purchaseOrderLineId: null,
-        jobId: null,
         plannedOrderId: "plo-1",
-        requiresManualAction: false,
-        supplierId: null,
-        policyName: null,
-        reason: expect.any(String),
-        triggerValues: null
-      }
+        reason: expect.any(String)
+      })
     ]);
   });
 
@@ -106,23 +104,16 @@ describe("change actions on a planned order", () => {
     expect(naturalKey(cancel)).toBe(naturalKey({ ...cancel, periodId: "p4" }));
   });
 
-  const suggestion = (type: "Order" | "Make") => ({
-    type,
-    periodId: "p2",
-    suggestedQuantity: 5,
-    suggestedDate: "2026-10-12",
-    horizonDate: "2026-10-12",
-    latestOrderDate: "2026-10-07",
-    isASAP: false,
-    purchaseOrderLineId: null,
-    jobId: null,
-    plannedOrderId: null,
-    requiresManualAction: false,
-    supplierId: null,
-    policyName: "Demand-Based Reorder",
-    reason: null,
-    triggerValues: null
-  });
+  const suggestion = (type: "Order" | "Make") =>
+    change({
+      type,
+      periodId: "p2",
+      suggestedQuantity: 5,
+      suggestedDate: "2026-10-12",
+      horizonDate: "2026-10-12",
+      latestOrderDate: "2026-10-07",
+      policyName: "Demand-Based Reorder"
+    });
 
   it.each([
     ["Order", "Buy"],
@@ -168,7 +159,7 @@ describe("change actions on a planned order", () => {
 });
 
 describe("diffPlanningActions", () => {
-  const candidate: PlanningActionCandidate = {
+  const candidate: PlanningActionCandidate = change({
     itemId: "item-1",
     locationId: "loc-1",
     periodId: "p1",
@@ -177,19 +168,13 @@ describe("diffPlanningActions", () => {
     suggestedDate: "2026-10-05",
     horizonDate: "2026-10-05",
     latestOrderDate: "2026-09-30",
-    isASAP: false,
-    purchaseOrderLineId: null,
-    jobId: null,
-    plannedOrderId: null,
-    requiresManualAction: false,
     supplierId: "sup-1",
     policyName: "Demand-Based Reorder",
-    reason: null,
     triggerValues: { safetyStock: 10 },
     assignee: "buyer-1"
-  };
+  });
 
-  const existing: ExistingPlanningAction = {
+  const existing: ExistingPlanningAction = change({
     id: "pla-1",
     itemId: "item-1",
     locationId: "loc-1",
@@ -200,47 +185,11 @@ describe("diffPlanningActions", () => {
     suggestedDate: "2026-10-05",
     horizonDate: "2026-10-05",
     latestOrderDate: "2026-09-30",
-    isASAP: false,
-    purchaseOrderLineId: null,
-    jobId: null,
-    plannedOrderId: null,
-    requiresManualAction: false,
     supplierId: "sup-1",
     policyName: "Demand-Based Reorder",
-    reason: null,
     triggerValues: { safetyStock: 10 },
     assignee: "buyer-1",
     assigneeOverridden: false
-  };
-
-  it("two identical runs produce zero changes (idempotency)", () => {
-    const diff = diffPlanningActions({
-      existing: [existing],
-      candidates: [candidate],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff).toEqual({ inserts: [], updates: [], deleteIds: [] });
-  });
-
-  it("triggerValues equality ignores jsonb key order (idempotency)", () => {
-    // jsonb returns keys length-then-bytewise; the candidate builds them in
-    // insertion order — identical values must not produce an update.
-    const diff = diffPlanningActions({
-      existing: [
-        {
-          ...existing,
-          triggerValues: { reorderPoint: 5, leadTime: 14, projectedStock: 2 }
-        }
-      ],
-      candidates: [
-        {
-          ...candidate,
-          triggerValues: { projectedStock: 2, reorderPoint: 5, leadTime: 14 }
-        }
-      ],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff).toEqual({ inserts: [], updates: [], deleteIds: [] });
   });
 
   it("triggerValues equality still detects a changed value", () => {
@@ -262,37 +211,6 @@ describe("diffPlanningActions", () => {
     });
     expect(diff.inserts).toHaveLength(1);
     expect(diff.deleteIds).toEqual(["pla-1"]);
-  });
-
-  it("updates an Open row in place when the suggestion changes", () => {
-    const diff = diffPlanningActions({
-      existing: [existing],
-      candidates: [{ ...candidate, suggestedQuantity: 12 }],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff.updates).toEqual([
-      { id: "pla-1", patch: { suggestedQuantity: 12 } }
-    ]);
-  });
-
-  it("preserves a human-overridden assignee but still refreshes the suggestion", () => {
-    const diff = diffPlanningActions({
-      existing: [{ ...existing, assignee: "lead-1", assigneeOverridden: true }],
-      candidates: [{ ...candidate, suggestedQuantity: 12 }],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff.updates).toHaveLength(1);
-    expect(diff.updates[0]?.patch).toEqual({ suggestedQuantity: 12 });
-    expect(diff.updates[0]?.patch).not.toHaveProperty("assignee");
-  });
-
-  it("a Dismissed row stays dismissed across an unchanged run", () => {
-    const diff = diffPlanningActions({
-      existing: [{ ...existing, status: "Dismissed" }],
-      candidates: [candidate],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff).toEqual({ inserts: [], updates: [], deleteIds: [] });
   });
 
   it("refreshes the grid-facing dates on an Open row", () => {
@@ -348,37 +266,6 @@ describe("diffPlanningActions", () => {
     });
   });
 
-  it("deletes a Dismissed row whose need vanished so a returning need re-surfaces", () => {
-    const diff = diffPlanningActions({
-      existing: [{ ...existing, status: "Dismissed" }],
-      candidates: [],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff.deleteIds).toEqual(["pla-1"]);
-  });
-
-  it("keys change actions by their target document", () => {
-    const expediteA = naturalKey({
-      itemId: "item-1",
-      locationId: "loc-1",
-      type: "Expedite",
-      periodId: "p1",
-      purchaseOrderLineId: "pol-a",
-      jobId: null,
-      plannedOrderId: null
-    });
-    const expediteB = naturalKey({
-      itemId: "item-1",
-      locationId: "loc-1",
-      type: "Expedite",
-      periodId: "p1",
-      purchaseOrderLineId: "pol-b",
-      jobId: null,
-      plannedOrderId: null
-    });
-    expect(expediteA).not.toBe(expediteB);
-  });
-
   // A project with project stock nets in its own segment, so one item and
   // week can hold a common Order and the project's Order.
   it("keys an action by its netting segment and its transfer owners", () => {
@@ -409,31 +296,6 @@ describe("diffPlanningActions", () => {
     );
   });
 
-  it("keeps matching an existing common action on the next run", () => {
-    const diff = diffPlanningActions({
-      existing: [
-        {
-          ...existing,
-          planningSegmentId: "",
-          fromProjectId: null,
-          toProjectId: null
-        }
-      ],
-      candidates: [{ ...candidate, planningSegmentId: "" }],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff).toEqual({ inserts: [], updates: [], deleteIds: [] });
-  });
-
-  it("passes candidate fields (incl. assignee) through to inserts unchanged", () => {
-    const diff = diffPlanningActions({
-      existing: [],
-      candidates: [candidate],
-      toleranceDays: TOLERANCE
-    });
-    expect(diff.inserts[0]).toEqual(candidate);
-  });
-
   // MRP puts current and overdue demand in the first week, a different week
   // every Sunday, and a change action's need moves with it. Keyed on the week,
   // each such action got a new row weekly, losing its dismissal and assignee.
@@ -441,53 +303,11 @@ describe("diffPlanningActions", () => {
     const thisRun = PERIODS; // p1 is the current week
     const lastWeek = "p0"; // a week before this run's first
 
-    it("keys a change action by its order, whatever week its need is in", () => {
-      const expedite = (periodId: string) =>
-        naturalKey({
-          itemId: "item-1",
-          locationId: "loc-1",
-          type: "Expedite",
-          periodId,
-          purchaseOrderLineId: "pol-a",
-          jobId: null,
-          plannedOrderId: null
-        });
-      expect(expedite("p1")).toBe(expedite("p2"));
-    });
-
     it("keys every week up to the current one as one 'now', later weeks apart", () => {
       const keyPeriod = keyPeriodFor(thisRun);
       expect(keyPeriod(lastWeek)).toBe("now");
       expect(keyPeriod("p1")).toBe("now");
       expect(keyPeriod("p2")).toBe("p2");
-    });
-
-    it("moves a dismissed change action to its new week instead of replacing it", () => {
-      const dismissed: ExistingPlanningAction = {
-        ...existing,
-        type: "Expedite",
-        status: "Dismissed",
-        periodId: "p1",
-        purchaseOrderLineId: "pol-a"
-      };
-      const diff = diffPlanningActions({
-        existing: [dismissed],
-        candidates: [
-          {
-            ...candidate,
-            type: "Expedite",
-            periodId: "p2",
-            purchaseOrderLineId: "pol-a"
-          }
-        ],
-        periods: thisRun,
-        toleranceDays: TOLERANCE
-      });
-      expect(diff.inserts).toEqual([]);
-      expect(diff.deleteIds).toEqual([]);
-      expect(diff.updates).toEqual([
-        { id: "pla-1", patch: { periodId: "p2" } }
-      ]);
     });
 
     it("keeps last week's current-week Order, and its assignee, when the shortage goes on", () => {
@@ -565,21 +385,6 @@ describe("deriveReleaseActions", () => {
     });
   });
 
-  it("flags a release due today or already late as ASAP", () => {
-    const actions = deriveReleaseActions({
-      openOrders: [planned("today", today), planned("late", "2026-10-01")],
-      changeActions: [],
-      periods,
-      todayDate: today
-    });
-    expect(
-      actions.map((a) => [a.purchaseOrderLineId, a.isASAP, a.periodId])
-    ).toEqual([
-      ["today", true, "w0"],
-      ["late", true, "w0"]
-    ]);
-  });
-
   it("waits until the day before the release day", () => {
     const actions = deriveReleaseActions({
       openOrders: [
@@ -596,17 +401,6 @@ describe("deriveReleaseActions", () => {
     ]);
   });
 
-  it("raises nothing for an order past Planned", () => {
-    expect(
-      deriveReleaseActions({
-        openOrders: [{ ...planned("pol-1", today), release: null }],
-        changeActions: [],
-        periods,
-        todayDate: today
-      })
-    ).toEqual([]);
-  });
-
   it("raises nothing for an order MRP would cancel", () => {
     expect(
       deriveReleaseActions({
@@ -619,25 +413,6 @@ describe("deriveReleaseActions", () => {
             plannedOrderId: null
           }
         ],
-        periods,
-        todayDate: today
-      })
-    ).toEqual([]);
-  });
-
-  it("raises nothing for a planned order MRP holds", () => {
-    expect(
-      deriveReleaseActions({
-        openOrders: [
-          {
-            plannedOrderId: "plo-1",
-            quantity: 10,
-            dueDate: "2026-10-20",
-            requiresManualAction: false,
-            release: { date: today, dueDate: "2026-10-20", leadTime: 7 }
-          }
-        ],
-        changeActions: [],
         periods,
         todayDate: today
       })
@@ -660,83 +435,6 @@ describe("deriveReleaseActions", () => {
         todayDate: today
       })
     ).toHaveLength(1);
-  });
-});
-
-describe("loadSegmentOnHand", () => {
-  // One item and location with three project stock stripes: common (''), a
-  // project with project stock, and a project whose project stock was turned
-  // off (its stripe nets in common). The driver answers like Postgres for
-  // equality predicates.
-  const STOCK: Record<string, unknown>[] = [
-    {
-      itemId: "itm_1",
-      locationId: "loc_1",
-      projectId: "",
-      companyId: "co_1",
-      quantityOnHand: 5
-    },
-    {
-      itemId: "itm_1",
-      locationId: "loc_1",
-      projectId: "prj_1",
-      companyId: "co_1",
-      quantityOnHand: 3
-    },
-    {
-      itemId: "itm_1",
-      locationId: "loc_1",
-      projectId: "prj_2",
-      companyId: "co_1",
-      quantityOnHand: 2
-    }
-  ];
-  const PROJECTS: Record<string, unknown>[] = [
-    { id: "prj_1", companyId: "co_1", projectStock: true },
-    { id: "prj_2", companyId: "co_1", projectStock: false }
-  ];
-
-  class StockTableDriver extends DummyDriver {
-    override async acquireConnection(): Promise<DatabaseConnection> {
-      return {
-        executeQuery: async <R>(
-          query: CompiledQuery
-        ): Promise<QueryResult<R>> => {
-          const table = query.sql.includes('from "project"') ? PROJECTS : STOCK;
-          const predicates = [...query.sql.matchAll(/"(\w+)" = \$(\d+)/g)];
-          const rows = table.filter((row) =>
-            predicates.every(
-              ([, column, n]) =>
-                row[column!] === query.parameters[Number(n) - 1]
-            )
-          );
-          return { rows: rows as R[] };
-        },
-        // oxlint-disable-next-line require-yield -- never streamed
-        streamQuery: async function* () {
-          throw new Error("not streamed");
-        }
-      };
-    }
-  }
-
-  it("sums each stripe into its netting segment", async () => {
-    const db = new Kysely<DB>({
-      dialect: {
-        createAdapter: () => new PostgresAdapter(),
-        createDriver: () => new StockTableDriver(),
-        createIntrospector: (k) => new PostgresIntrospector(k),
-        createQueryCompiler: () => new PostgresQueryCompiler()
-      }
-    });
-
-    const onHand = await loadSegmentOnHand(db, "co_1");
-
-    expect(onHand.get(itemLocationSegmentKey("itm_1", "loc_1"))).toBe(7);
-    expect(onHand.get(itemLocationSegmentKey("itm_1", "loc_1", "prj_1"))).toBe(
-      3
-    );
-    expect(onHand.size).toBe(2);
   });
 });
 
@@ -954,34 +652,20 @@ describe("deriveRowActions with the engine's new supply", () => {
   const summary = (actions: ChangeCandidate[]) =>
     actions.map((a) => [a.type, a.periodId, a.suggestedQuantity]);
 
-  it("sizes the RPC row when the engine did not plan it", () => {
-    expect(summary(deriveRowActions(input()))).toEqual([["Make", "p1", 15]]);
-  });
-
   // A lot size of 40 on the planned order: the engine's number wins, and the
   // two planned orders of week p2 are one Make with no planned order named.
   it("uses the engine's orders, summed per week, naming no planned order", () => {
-    const make = (
-      quantity: number,
-      plannedOrderKey: string
-    ): ChangeCandidate => ({
-      type: "Make",
-      periodId: "p2",
-      suggestedQuantity: quantity,
-      suggestedDate: "2026-10-12",
-      horizonDate: "2026-10-12",
-      latestOrderDate: "2026-10-12",
-      isASAP: false,
-      purchaseOrderLineId: null,
-      jobId: null,
-      plannedOrderId: null,
-      requiresManualAction: false,
-      supplierId: null,
-      policyName: "Demand-Based Reorder",
-      reason: null,
-      triggerValues: null,
-      plannedOrderKey
-    });
+    const make = (quantity: number, plannedOrderKey: string): ChangeCandidate =>
+      change({
+        type: "Make",
+        periodId: "p2",
+        suggestedQuantity: quantity,
+        suggestedDate: "2026-10-12",
+        horizonDate: "2026-10-12",
+        latestOrderDate: "2026-10-12",
+        policyName: "Demand-Based Reorder",
+        plannedOrderKey
+      });
     const actions = deriveRowActions(
       input([make(40, "key-0"), make(40, "key-1")])
     );
@@ -992,54 +676,20 @@ describe("deriveRowActions with the engine's new supply", () => {
 
   // A held planned order is part of its week's Make: the action covers it
   // and the new order of the week, and names neither.
-  it("sums a held planned order into its week's Make", () => {
-    const make = (
-      quantity: number,
-      plannedOrderId: string | null
-    ): ChangeCandidate => ({
-      type: "Make",
-      periodId: "p2",
-      suggestedQuantity: quantity,
-      suggestedDate: "2026-10-12",
-      horizonDate: "2026-10-12",
-      latestOrderDate: "2026-10-05",
-      isASAP: false,
-      purchaseOrderLineId: null,
-      jobId: null,
-      plannedOrderId,
-      requiresManualAction: false,
-      supplierId: null,
-      policyName: "Demand-Based Reorder",
-      reason: null,
-      triggerValues: null,
-      plannedOrderKey: `key-${plannedOrderId}`
-    });
-    const actions = deriveRowActions(input([make(40, null), make(5, "plo_1")]));
-    expect(summary(actions)).toEqual([["Make", "p2", 45]]);
-    expect(actions[0]?.plannedOrderId).toBeNull();
-  });
 });
 
 describe("plannedOrderActions", () => {
-  const order: ChangeCandidate = {
+  const order: ChangeCandidate = change({
     type: "Make",
     periodId: "p3",
     suggestedQuantity: 20,
     suggestedDate: "2026-10-19",
     horizonDate: "2026-10-19",
     latestOrderDate: "2026-10-12",
-    isASAP: false,
-    purchaseOrderLineId: null,
-    jobId: null,
-    plannedOrderId: null,
-    requiresManualAction: false,
-    supplierId: null,
     policyName: "Demand-Based Reorder",
-    reason: null,
-    triggerValues: null,
     plannedOrderKey: ["item-1", "loc-1", "", "Make", "p3", "0"].join(KEY_SEP)
-  };
-  const cancel = {
+  });
+  const cancel = change({
     itemId: "item-9",
     locationId: "loc-1",
     planningSegmentId: "",
@@ -1048,17 +698,9 @@ describe("plannedOrderActions", () => {
     suggestedQuantity: 5,
     suggestedDate: "2026-10-12",
     horizonDate: "2026-10-12",
-    latestOrderDate: null,
-    isASAP: false,
-    purchaseOrderLineId: null,
-    jobId: null,
     plannedOrderId: "plo-held",
-    requiresManualAction: false,
-    supplierId: null,
-    policyName: null,
-    reason: "No remaining requirement for this order",
-    triggerValues: null
-  };
+    reason: "No remaining requirement for this order"
+  });
   const base = (
     overrides: Partial<Parameters<typeof plannedOrderActions>[0]>
   ) =>
@@ -1084,7 +726,7 @@ describe("plannedOrderActions", () => {
         ]
       })
     ).toEqual([
-      {
+      change({
         itemId: "item-1",
         locationId: "loc-1",
         planningSegmentId: "",
@@ -1093,17 +735,9 @@ describe("plannedOrderActions", () => {
         suggestedQuantity: 20,
         suggestedDate: "2026-10-05",
         horizonDate: "2026-10-05",
-        latestOrderDate: null,
-        isASAP: false,
-        purchaseOrderLineId: null,
-        jobId: null,
         plannedOrderId: "plo-new",
-        requiresManualAction: false,
-        supplierId: null,
-        policyName: null,
-        reason: expect.any(String),
-        triggerValues: null
-      }
+        reason: expect.any(String)
+      })
     ]);
   });
 

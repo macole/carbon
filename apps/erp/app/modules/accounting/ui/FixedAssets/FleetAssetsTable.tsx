@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { MenuIcon, MenuItem } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -24,12 +25,12 @@ import {
 import { useFetcher, useNavigate } from "react-router";
 import { Hyperlink, Table } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
+import Money from "~/components/Money";
 import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUser } from "~/hooks";
-import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
+import { visibleFleetStatuses } from "~/modules/accounting/accounting.models";
+import type { getFleetAssets } from "~/modules/accounting/accounting.service";
 import { path } from "~/utils/path";
-import { visibleFleetStatuses } from "../../accounting.models";
-import type { getFleetAssets } from "../../accounting.service";
 import FleetStatus from "./FleetStatus";
 
 export type FleetAssetRow = NonNullable<
@@ -55,10 +56,6 @@ const FleetAssetsTable = memo(
     const fetcher = useFetcher();
     const permissions = usePermissions();
     const { company } = useUser();
-    const currencyFormatter = useCurrencyFormatter({
-      currency: company.baseCurrencyCode
-    });
-
     const columns = useMemo<ColumnDef<FleetAssetRow>[]>(
       () => [
         {
@@ -126,8 +123,12 @@ const FleetAssetsTable = memo(
         {
           accessorKey: "netBookValue",
           header: t`Net Book Value`,
-          cell: ({ row }) =>
-            currencyFormatter.format(Number(row.original.netBookValue ?? 0)),
+          cell: ({ row }) => (
+            <Money
+              value={Number(row.original.netBookValue ?? 0)}
+              currency={company.baseCurrencyCode}
+            />
+          ),
           meta: {
             icon: <LuCircleDollarSign />
           }
@@ -148,7 +149,7 @@ const FleetAssetsTable = memo(
           }
         }
       ],
-      [currencyFormatter, t]
+      [t, company.baseCurrencyCode]
     );
 
     const renderContextMenu = useCallback(
@@ -157,13 +158,13 @@ const FleetAssetsTable = memo(
         if (!id) return null;
         const onBooks = isOnBooks(row);
         const isOutOfService = Boolean(row.outOfServiceSince);
-        const canUpdate = permissions.has({ "accounting.assets": "Edit" });
-        const canCreate = permissions.has({ "accounting.assets": "Create" });
+        const canUpdate = permissions.has(Permissions.Accounting.Assets.Edit);
+        const canCreate = permissions.has(Permissions.Accounting.Assets.Create);
 
         return (
           <>
             <MenuItem
-              disabled={!permissions.has({ "accounting.assets": "View" })}
+              disabled={!permissions.has(Permissions.Accounting.Assets.View)}
               onClick={() => navigate(path.to.fixedAsset(id))}
             >
               <MenuIcon icon={<LuPencil />} />
@@ -172,7 +173,7 @@ const FleetAssetsTable = memo(
             {row.fleetStatus === "Available" && (
               <MenuItem
                 disabled={
-                  !permissions.has({ "sales.rentalAgreements": "Create" })
+                  !permissions.has(Permissions.Sales.RentalAgreements.Create)
                 }
                 onClick={() =>
                   navigate(`${path.to.newRentalAgreement}?fixedAssetId=${id}`)

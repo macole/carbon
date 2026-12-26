@@ -3,23 +3,27 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { getLogger } from "@carbon/logger";
 import type { LoaderFunctionArgs } from "react-router";
 import { getShippedTrackedEntitiesForCustomer } from "~/modules/sales/sales.service";
 
 const logger = getLogger("erp", "receipt", "return-entities");
 
-// Candidate serials/batches for a sales-return receipt line — the picker
-// source for return-receipt tracking (ReturnEntityForm). "Which serial is it"
-// lives entirely on the receipt: candidates are every entity of the line's
-// item shipped to this return's customer on a posted shipment, not a
-// pre-picked list on the RMA. `lineId` is the RMA line id; `receiptLineId`
-// additionally returns the entities currently assigned to that receipt line
-// (attributes "Receipt Line").
+/**
+ * Candidate serials/batches for a sales-return receipt line — the picker
+ * source for return-receipt tracking (ReturnEntityForm). "Which serial is it"
+ * lives entirely on the receipt: candidates are every entity of the line's
+ * item shipped to this return's customer on a posted shipment, not a
+ * pre-picked list on the RMA. `lineId` is the RMA line id; `receiptLineId`
+ * additionally returns the entities currently assigned to that receipt line
+ * (attributes "Receipt Line").
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "inventory.receipts": "View"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Inventory.Receipts.View
+  );
   const url = new URL(request.url);
   const lineId = url.searchParams.get("lineId");
   const receiptLineId = url.searchParams.get("receiptLineId");

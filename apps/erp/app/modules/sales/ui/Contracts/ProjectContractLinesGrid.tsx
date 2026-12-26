@@ -2,6 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import { useLoaderQuery } from "@carbon/query";
 import {
   Button,
@@ -11,7 +13,7 @@ import {
   MenuItem,
   useDisclosure
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP, round } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { ReactNode } from "react";
@@ -26,6 +28,7 @@ import {
   EditableText
 } from "~/components/Editable";
 import { ConfirmDelete } from "~/components/Modals";
+import Money from "~/components/Money";
 import {
   rowMenuColumn,
   setupGridHeight,
@@ -40,13 +43,13 @@ import {
   useSettings
 } from "~/hooks";
 import { useGovernmentContracting } from "~/modules/projects/ui/useGovernmentContracting";
-import { path } from "~/utils/path";
 import {
   type contractBillingMethods,
   type contractRevenueMethods,
   contractRevenueMethodsFor,
   isProjectBillingMethod
-} from "../../sales.models";
+} from "~/modules/sales/sales.models";
+import { path } from "~/utils/path";
 import {
   contractLineFormValues,
   contractLineName,
@@ -54,7 +57,6 @@ import {
 } from "./contractGrid";
 import { useBillingMethodLabels } from "./ContractLineBillingFields";
 import ContractLineForm from "./ContractLineForm";
-import ContractMoney from "./ContractMoney";
 import type { Contract, ContractLine } from "./types";
 
 type BillingMethod = (typeof contractBillingMethods)[number];
@@ -124,7 +126,7 @@ const ProjectContractLinesGrid = ({
   const contractId = contract.id!;
   const { currencyCode } = contract;
   const currencyDecimals = useCurrencyDecimals(currencyCode);
-  const canEdit = permissions.has({ "sales.serviceContracts": "Edit" });
+  const canEdit = permissions.has(Permissions.Sales.ServiceContracts.Edit);
   // In DCAA mode the funding actions own a line's funded amount.
   const fundedByActions = settings.timekeepingControls === "DCAA";
   // The CLIN column shows only to a company that does government contracting.
@@ -299,10 +301,7 @@ const ProjectContractLinesGrid = ({
           row.original.fundedAmount === null ? (
             <Dash />
           ) : (
-            <ContractMoney
-              value={row.original.fundedAmount}
-              currencyCode={currencyCode}
-            />
+            <Money value={row.original.fundedAmount} currency={currencyCode} />
           )
       },
       {
@@ -316,10 +315,7 @@ const ProjectContractLinesGrid = ({
           row.original.ceilingAmount === null ? (
             <Dash />
           ) : (
-            <ContractMoney
-              value={row.original.ceilingAmount}
-              currencyCode={currencyCode}
-            />
+            <Money value={row.original.ceilingAmount} currency={currencyCode} />
           )
       },
       {
@@ -340,10 +336,7 @@ const ProjectContractLinesGrid = ({
         cell: ({ row }) =>
           row.original.billingMethod === "Fixed" ? (
             <span className="font-medium">
-              <ContractMoney
-                value={row.original.rate}
-                currencyCode={currencyCode}
-              />
+              <Money value={row.original.rate} currency={currencyCode} />
             </span>
           ) : (
             <Dash />
@@ -428,10 +421,7 @@ const ProjectContractLinesGrid = ({
             {props.row.fundedAmount === null ? (
               <Dash />
             ) : (
-              <ContractMoney
-                value={props.row.fundedAmount}
-                currencyCode={currencyCode}
-              />
+              <Money value={props.row.fundedAmount} currency={currencyCode} />
             )}
           </ReadOnlyCell>
         ),
@@ -505,7 +495,7 @@ const ProjectContractLinesGrid = ({
           <MenuItem
             shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
-            disabled={!permissions.has({ "sales.serviceContracts": "Full" })}
+            disabled={!permissions.has(Permissions.Sales.ServiceContracts.Full)}
             onClick={() => openDelete(line)}
           >
             <MenuIcon icon={<LuTrash />} />
@@ -546,7 +536,7 @@ const ProjectContractLinesGrid = ({
             className="mt-4"
             leftIcon={<LuPlus />}
             isDisabled={
-              !permissions.has({ "sales.serviceContracts": "Create" })
+              !permissions.has(Permissions.Sales.ServiceContracts.Create)
             }
             onClick={openAddLine}
           >
@@ -581,7 +571,7 @@ const ProjectContractLinesGrid = ({
               variant="secondary"
               leftIcon={<LuPlus />}
               isDisabled={
-                !permissions.has({ "sales.serviceContracts": "Create" })
+                !permissions.has(Permissions.Sales.ServiceContracts.Create)
               }
               onClick={openAddLine}
             >

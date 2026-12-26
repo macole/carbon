@@ -17,6 +17,7 @@ import {
   toast,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import {
@@ -27,8 +28,11 @@ import {
   Submit
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
+import {
+  storageTypesGate,
+  storageTypeValidator
+} from "~/modules/inventory/inventory.models";
 import { path } from "~/utils/path";
-import { storageTypesGate, storageTypeValidator } from "../../inventory.models";
 
 type StorageTypeFormProps = {
   initialValues: z.infer<typeof storageTypeValidator>;
@@ -69,6 +73,7 @@ const StorageTypeForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "storageType")}
             validator={storageTypeValidator}
             method="post"
             action={

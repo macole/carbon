@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import type {
   ApprovalDecision,
   DocumentApprovalState
@@ -39,6 +40,7 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback } from "react";
 import {
@@ -166,7 +168,7 @@ const SupplierHeader = () => {
       <DropdownMenuSeparator />
       <DropdownMenuItem
         shortcut={MENU_ITEM_SHORTCUTS.delete}
-        disabled={!permissions.has({ "purchasing.suppliers": "Full" })}
+        disabled={!permissions.has(Permissions.Purchasing.Suppliers.Full)}
         destructive
         onClick={deleteModal.onOpen}
       >
@@ -218,10 +220,15 @@ const SupplierHeader = () => {
                       leftIcon={<LuClipboardCheck />}
                       variant="primary"
                       isDisabled={
-                        !permissions.has({ "purchasing.suppliers": "Edit" }) ||
-                        requestApprovalFetcher.state !== "idle"
+                        !permissions.has(
+                          Permissions.Purchasing.Suppliers.Edit
+                        ) || requestApprovalFetcher.state !== "idle"
                       }
                       isLoading={requestApprovalFetcher.state !== "idle"}
+                      data-testid={getTestId(
+                        "action",
+                        "supplier.requestApproval"
+                      )}
                       onClick={submitRequestApproval}
                     >
                       <Trans>Request Approval</Trans>
@@ -251,6 +258,7 @@ const SupplierHeader = () => {
                       isDisabled={
                         !canApprove || requestApprovalFetcher.state !== "idle"
                       }
+                      data-testid={getTestId("action", "supplier.approve")}
                       onClick={() => approval.open("Approved")}
                     >
                       <Trans>Approve</Trans>

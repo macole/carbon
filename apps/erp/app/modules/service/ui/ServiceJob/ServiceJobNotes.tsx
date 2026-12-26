@@ -3,6 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
+import { RoundingMode, round } from "@carbon/database/precision";
 import {
   convertKbToString,
   downloadUrl,
@@ -44,7 +46,6 @@ import {
   useViewport
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
-import { RoundingMode, round } from "@carbon/utils";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { FileObject } from "@supabase/storage-js";
 import type { ChangeEvent, ReactNode } from "react";
@@ -103,7 +104,8 @@ export function ServiceJobProblem({
   const { t } = useLingui();
   const permissions = usePermissions();
   const onUpdate = useUpdateServiceJobField(id);
-  const isReadOnly = isDisabled || !permissions.has({ "service.jobs": "Edit" });
+  const isReadOnly =
+    isDisabled || !permissions.has(Permissions.Service.Jobs.Edit);
   const [repairable, setRepairable] = useState(initialRepairable);
 
   return (
@@ -146,7 +148,7 @@ export function ServiceJobProblem({
                 key={option.value}
                 value={option.value}
                 className={cn(
-                  "rounded-full bg-transparent text-muted-foreground transition-all duration-200 hover:bg-active hover:text-active-foreground data-[state=on]:shadow-sm",
+                  "rounded-full bg-transparent text-muted-foreground transition-[background-color,color,box-shadow] duration-200 hover:bg-active hover:text-active-foreground data-[state=on]:shadow-sm",
                   "h-7 px-4 text-sm",
                   option.on
                 )}
@@ -206,7 +208,7 @@ export function ServiceJobNotes({
         </CardTitle>
       </CardHeader>
       <CardContent>
-        {permissions.has({ "service.jobs": "Edit" }) && !isDisabled ? (
+        {permissions.has(Permissions.Service.Jobs.Edit) && !isDisabled ? (
           <Editor
             initialValue={(content ?? {}) as JSONContent}
             onUpload={onUploadImage}
@@ -280,7 +282,7 @@ export function ServiceJobFiles({
                 jobId={jobId}
                 files={resolvedFiles ?? []}
                 isReadOnly={
-                  !permissions.has({ "service.jobs": "Edit" }) || isDisabled
+                  !permissions.has(Permissions.Service.Jobs.Edit) || isDisabled
                 }
               />
             )}

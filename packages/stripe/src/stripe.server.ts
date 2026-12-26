@@ -15,7 +15,8 @@ import {
 import { redis } from "@carbon/kv";
 import { trigger } from "@carbon/lib/trigger";
 import { getLogger } from "@carbon/logger";
-import { async, companyPlanCacheKey, Edition, Plan } from "@carbon/utils";
+import { async } from "@carbon/utils/async";
+import { companyPlanCacheKey, Edition, Plan } from "@carbon/utils/types";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { Stripe } from "stripe";
 import { z } from "zod";
@@ -257,7 +258,9 @@ function getStripeWebhookEvent({
   }
 }
 
-// A company gets one free trial: any earlier subscription means it was used.
+/**
+ * A company gets one free trial: any earlier subscription means it was used.
+ */
 export async function hasUsedFreeTrial(companyId: string) {
   if (CarbonEdition !== Edition.Cloud || !stripe) {
     return false;
@@ -539,12 +542,17 @@ async function sendNewCustomerNotification(
   );
 
   if (CarbonEdition === Edition.Cloud) {
-    trigger("onboard", {
-      type: "customer",
-      companyId,
-      userId,
-      plan: plan.data?.name
-    });
+    async.background(
+      () =>
+        trigger("onboard", {
+          type: "customer",
+          companyId,
+          userId,
+          plan: plan.data?.name
+        }),
+      (error) =>
+        log.error("Failed to start the onboarding job", { companyId, error })
+    );
   }
 }
 

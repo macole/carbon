@@ -3,6 +3,7 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -34,7 +35,7 @@ import {
   Tr,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -53,16 +54,17 @@ import {
   StorageUnit,
   Submit
 } from "~/components/Form";
-import { useCurrencyFormatter, usePermissions, useUser } from "~/hooks";
+import Money from "~/components/Money";
+import { usePermissions, useUser, useBaseCurrency } from "~/hooks";
 import { useDrawerItem } from "~/hooks/useDrawerItem";
 import { useQuantityFormatter } from "~/hooks/useQuantityFormatter";
-import { useItems } from "~/stores";
-import { path } from "~/utils/path";
-import { projectStockTransferLineValidator } from "../../projects.models";
+import { projectStockTransferLineValidator } from "~/modules/projects/projects.models";
 import type {
   ProjectStockTransfer,
   ProjectStockTransferLine
-} from "../../types";
+} from "~/modules/projects/types";
+import { useItems } from "~/stores";
+import { path } from "~/utils/path";
 import { StockOwner } from "./StockOwner";
 
 type OnHandRow = {
@@ -304,13 +306,13 @@ export default function ProjectStockTransferLines({
   const permissions = usePermissions();
   const [items] = useItems();
   const formatQuantity = useQuantityFormatter();
-  const formatCost = useCurrencyFormatter({ rate: true });
+  const baseCurrency = useBaseCurrency();
   const deleteFetcher = useFetcher<{}>();
   const editing = useDrawerItem<EditingLine>();
 
   const isEditable =
     transfer.status === "Draft" &&
-    permissions.has({ "projects.projects": "Edit" });
+    permissions.has(Permissions.Projects.Projects.Edit);
   const isPosted = transfer.status === "Posted";
 
   return (
@@ -395,9 +397,15 @@ export default function ProjectStockTransferLines({
                       </Td>
                       {isPosted && (
                         <Td className="tabular-nums">
-                          {line.unitCost === null
-                            ? ""
-                            : formatCost.format(Number(line.unitCost))}
+                          {line.unitCost === null ? (
+                            ""
+                          ) : (
+                            <Money
+                              value={Number(line.unitCost)}
+                              currency={baseCurrency}
+                              rate
+                            />
+                          )}
                         </Td>
                       )}
                       <Td>

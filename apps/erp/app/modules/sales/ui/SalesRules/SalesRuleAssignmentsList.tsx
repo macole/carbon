@@ -8,6 +8,7 @@
 // path constants, storage SurfaceChips, and targetType copy; a fork is the
 // smaller diff and leaves storage behavior untouched.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   Button,
@@ -28,7 +29,7 @@ import {
   Thead,
   Tr
 } from "@carbon/react";
-import { SALES_RULE_SURFACES, type SalesRuleSurface } from "@carbon/utils";
+import type { SalesRuleSurface } from "@carbon/utils/rules";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMemo } from "react";
 import { LuLibrary, LuPlus, LuShieldCheck, LuTrash } from "react-icons/lu";
@@ -45,12 +46,6 @@ import {
 import { usePermissions } from "~/hooks";
 import { usePlanGate } from "~/hooks/usePlanGate";
 import { path } from "~/utils/path";
-
-const SALES_RULE_SURFACE_LABELS: Record<SalesRuleSurface, string> = {
-  quoteLine: "Quote line",
-  salesOrderLine: "Sales order line",
-  salesInvoiceLine: "Sales invoice line"
-};
 
 type AssignedSalesRule = {
   ruleId: string;
@@ -95,7 +90,7 @@ export default function SalesRuleAssignmentsList({
   const { isGated } = usePlanGate({ feature: "SALES_RULES" });
   // Assignment mutations are gated on Edit on Sales Rules (the assign and
   // unassign routes), so the UI mirrors that single permission.
-  const canUpdate = permissions.has({ "sales.salesRules": "Edit" });
+  const canUpdate = permissions.has(Permissions.Sales.SalesRules.Edit);
   const description = t`Enforce checks on quote, sales order, and sales invoice lines for this item.`;
 
   const assignedSet = useMemo(
@@ -244,20 +239,11 @@ export default function SalesRuleAssignmentsList({
     <Table>
       <Thead>
         <Tr>
-          <Th>
+          <Th className="w-full">
             <Trans>Name</Trans>
           </Th>
           <Th>
             <Trans>Severity</Trans>
-          </Th>
-          <Th>
-            <Trans>Surfaces</Trans>
-          </Th>
-          <Th>
-            <Trans>Status</Trans>
-          </Th>
-          <Th>
-            <Trans>Message</Trans>
           </Th>
           <Th />
         </Tr>
@@ -265,18 +251,17 @@ export default function SalesRuleAssignmentsList({
       <Tbody>
         {assignments.map((a) => {
           const isBroadcast = a.inheritedFromId === "__all__";
-          const surfaces =
-            a.salesRule.surfaces && a.salesRule.surfaces.length > 0
-              ? a.salesRule.surfaces
-              : [...SALES_RULE_SURFACES];
           return (
             <Tr key={a.ruleId}>
-              <Td className="whitespace-nowrap">
+              <Td className="w-full max-w-0">
                 <HStack className="gap-2 items-center flex-wrap">
-                  <Hyperlink to={path.to.salesRule(a.ruleId)}>
-                    <HStack className="gap-2 items-center">
+                  <Hyperlink
+                    to={path.to.salesRule(a.ruleId)}
+                    className="min-w-0"
+                  >
+                    <HStack className="min-w-0 gap-2 items-center">
                       <LuShieldCheck className="text-muted-foreground shrink-0" />
-                      <span>{a.salesRule.name}</span>
+                      <span className="truncate">{a.salesRule.name}</span>
                     </HStack>
                   </Hyperlink>
                   {isBroadcast && (
@@ -286,6 +271,11 @@ export default function SalesRuleAssignmentsList({
                     >
                       {a.inheritedFromName ?? <Trans>All items</Trans>}
                     </Badge>
+                  )}
+                  {!a.salesRule.active && (
+                    <Status color="gray">
+                      <Trans>Inactive</Trans>
+                    </Status>
                   )}
                 </HStack>
               </Td>
@@ -299,31 +289,6 @@ export default function SalesRuleAssignmentsList({
                     <Trans>Warning</Trans>
                   </Badge>
                 )}
-              </Td>
-              <Td>
-                <div className="flex items-center gap-1">
-                  {surfaces.map((s) => (
-                    <Badge key={s} variant="secondary">
-                      {SALES_RULE_SURFACE_LABELS[s]}
-                    </Badge>
-                  ))}
-                </div>
-              </Td>
-              <Td>
-                {a.salesRule.active ? (
-                  <Status color="green">
-                    <Trans>Active</Trans>
-                  </Status>
-                ) : (
-                  <Status color="gray">
-                    <Trans>Inactive</Trans>
-                  </Status>
-                )}
-              </Td>
-              <Td className="w-full max-w-0">
-                <p className="text-muted-foreground truncate max-w-xl">
-                  {a.salesRule.message}
-                </p>
               </Td>
               <Td className="text-right">
                 <Form

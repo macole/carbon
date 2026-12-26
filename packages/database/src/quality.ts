@@ -10,21 +10,22 @@
  *
  * Every function takes a Kysely client as its first argument (each app passes
  * its own `getDatabaseClient()` singleton). Kysely bypasses RLS — the calling
- * route's `requirePermissions` is the auth gate.
+ * route's `authorize` is the auth gate.
  */
 import type { NotNull, Selectable, Transaction } from "kysely";
 import { sql } from "kysely";
 import type { Kysely, KyselyDatabase } from "./client.ts";
+import { classify } from "./database-error.ts";
 import {
   computeLotStatus,
   deriveSampleStatus,
   valuateMeasurement
 } from "./inspection-verdict.ts";
+import { inspectionSampleStatus, inspectionStatus } from "./lifecycle/index.ts";
 import {
   assertReceiptNotVoided,
   engineErrResult,
   errResult,
-  INSPECTION_CLOSED_STATUSES,
   type InspectionSource,
   isInspectionClosed,
   type Result
@@ -39,7 +40,6 @@ export {
   engineErrResult,
   errResult,
   type InspectionSource,
-  isDatabaseError,
   isInspectionClosed,
   type Result
 } from "./quality-core.ts";
@@ -48,7 +48,8 @@ export {
 export {
   dispositionInspection,
   type InspectionDispositionInput,
-  isRejectableWithoutReason
+  isRejectableWithoutReason,
+  rejectWriteOffEstimate
 } from "./quality-disposition.ts";
 export {
   drawHeldStripes,
@@ -79,8 +80,10 @@ export {
 } from "./quality-sampling.ts";
 export { valuateMeasurement };
 
-// Plain input shapes (structurally assignable from the apps' zod-inferred
-// validator types — zod stays app-side, the engine takes data).
+/**
+ * Plain input shapes (structurally assignable from the apps' zod-inferred
+ * validator types — zod stays app-side, the engine takes data).
+ */
 export type InspectionSampleInput = {
   inspectionId: string;
   // Optional: update an existing sample in place (the grid's "Overall result"
@@ -457,7 +460,7 @@ export async function upsertInspectionSample(
           })
           .where("id", "=", sample.inspectionId)
           .where("companyId", "=", sample.companyId)
-          .where("status", "not in", [...INSPECTION_CLOSED_STATUSES])
+          .where("status", "in", inspectionStatus.from(nextStatus))
           .execute();
       }
 
@@ -474,11 +477,13 @@ export async function upsertInspectionSample(
 // 3. Measurements (document-driven lots)
 // -------------------------------------------------------------
 
-// Records one cell of the features x samples grid. Valuates the reading,
-// upserts the measurement, derives the sample's status from its required
-// measurements (strict: no override), applies serial-entity side effects on
-// status transitions (Receipt source only), and recomputes the non-terminal
-// lot status.
+/**
+ * Records one cell of the features x samples grid. Valuates the reading,
+ * upserts the measurement, derives the sample's status from its required
+ * measurements (strict: no override), applies serial-entity side effects on
+ * status transitions (Receipt source only), and recomputes the non-terminal
+ * lot status.
+ */
 export async function upsertInspectionMeasurement(
   db: Kysely<KyselyDatabase>,
   args: InspectionMeasurementInput
@@ -519,17 +524,25 @@ export async function upsertInspectionMeasurement(
         args.inspectionId,
         "update"
       );
+      // A feature of the lot's plan: another plan's reading would judge its sample.
       const feature = await trx
         .selectFrom("inspectionFeature")
+        .innerJoin(
+          "inspectionSamplingPlan as plan",
+          "plan.inspectionFeatureId",
+          "inspectionFeature.id"
+        )
         .select([
-          "id",
+          "inspectionFeature.id",
           "type",
           "nominalValue",
           "tolerancePlus",
           "toleranceMinus"
         ])
-        .where("id", "=", args.inspectionFeatureId)
-        .where("companyId", "=", args.companyId)
+        .where("inspectionFeature.id", "=", args.inspectionFeatureId)
+        .where("inspectionFeature.companyId", "=", args.companyId)
+        .where("plan.inspectionId", "=", args.inspectionId)
+        .where("plan.companyId", "=", args.companyId)
         .executeTakeFirst();
       if (!feature) throw new Error("Inspection feature not found");
 
@@ -652,6 +665,8 @@ export async function upsertInspectionMeasurement(
             updatedAt: nowIso
           })
           .where("id", "=", sample.id)
+          .where("companyId", "=", args.companyId)
+          .where("status", "in", inspectionSampleStatus.from(derivedStatus))
           .execute();
 
         if (
@@ -690,7 +705,7 @@ export async function upsertInspectionMeasurement(
           })
           .where("id", "=", args.inspectionId)
           .where("companyId", "=", args.companyId)
-          .where("status", "not in", [...INSPECTION_CLOSED_STATUSES])
+          .where("status", "in", inspectionStatus.from(nextStatus))
           .execute();
       }
 
@@ -1095,7 +1110,7 @@ export async function getOrCreateJobOperationInspection(
     // Concurrent first-open race: the partial unique index on
     // (sourceDocument, sourceDocumentLineId) rejects the second insert with a
     // unique violation. The winner's lot is the lot.
-    if ((err as { code?: string })?.code === "23505") {
+    if (classify(err)?.kind === "duplicate") {
       const existing = await selectExisting();
       if (existing)
         return { data: { id: existing.id, created: false }, error: null };

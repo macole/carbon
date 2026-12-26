@@ -12,6 +12,7 @@ import {
   type ServiceContext,
   type ServiceFn
 } from "@carbon/api/service-fn.server";
+import { isPage } from "@carbon/api/service-tools.server";
 import { ORPCError } from "@orpc/server";
 import type { z } from "zod";
 import { router as services } from "~/modules/router.server";
@@ -50,16 +51,23 @@ function serviceFnAt(path: string[]): ServiceFn<z.ZodType, unknown> {
  * company they belong to, and an id from another one must match nothing.
  */
 export function contextFromAuthed(context: AuthedContext): ServiceContext {
-  return serviceContext({
-    caller: context.authKind === "api-key" ? "apiKey" : "session",
-    userId: context.userId,
-    permissions: context.permissions,
-    companyId: context.companyId,
-    companyGroupId: context.companyGroupId,
-    client: scopedToCompany(context.client, context.companyId, COMPANY_TABLES),
-    role: context.role,
-    origin: context.origin
-  });
+  return serviceContext(
+    {
+      caller: context.authKind === "api-key" ? "apiKey" : "session",
+      userId: context.userId,
+      permissions: context.permissions,
+      companyId: context.companyId,
+      companyGroupId: context.companyGroupId,
+      client: scopedToCompany(
+        context.client,
+        context.companyId,
+        COMPANY_TABLES
+      ),
+      role: context.role,
+      origin: context.origin
+    },
+    context.workflowRunId
+  );
 }
 
 /** Run the operation's service function; a refusal becomes an `ORPCError`. */
@@ -79,21 +87,18 @@ export async function callServiceFn<I extends z.ZodType>(
   input: z.input<I>
 ): Promise<{ data: unknown; count?: number }> {
   const result = await fn(contextFromAuthed(context), input);
-  if (result.error) {
-    const { category, message, status } = result.error;
+  if (result.isErr()) {
+    const { _tag, category, message, status } = result.error;
     throw new ORPCError(CODES[category], {
       status,
       message,
-      data: { category, ...refusalDetail(result.error) }
+      data: { category, code: _tag, ...refusalDetail(result.error) }
     });
   }
-  if (meta.paginates) {
+  if (meta.paginates && isPage(result.value)) {
     // A `paged` result: the rows go out as the list, the total beside them.
-    const { rows, count } = result.data as {
-      rows: unknown;
-      count: number | null;
-    };
+    const { rows, count } = result.value;
     return { data: rows, ...(count !== null ? { count } : {}) };
   }
-  return { data: result.data };
+  return { data: result.value };
 }

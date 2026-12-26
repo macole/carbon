@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { MenuIcon, MenuItem, useDisclosure } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -20,13 +21,14 @@ import {
 import { useNavigate } from "react-router";
 import { CustomerAvatar, Hyperlink, New, Table } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
+import Money from "~/components/Money";
 import type { InfiniteOptions } from "~/components/Table";
-import { useDateFormatter, usePermissions } from "~/hooks";
+import { useDateFormatter, usePermissions, useBaseCurrency } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
+import { rentalAgreementStatuses } from "~/modules/sales/sales.models";
+import { canDeleteRentalAgreement } from "~/modules/sales/sales.utils";
 import { useCustomers } from "~/stores";
 import { path } from "~/utils/path";
-import { rentalAgreementStatuses } from "../../sales.models";
-import RentalMoney from "./RentalMoney";
 import RentalStatus from "./RentalStatus";
 import type { RentalAgreementListItem } from "./types";
 
@@ -38,6 +40,7 @@ type RentalAgreementsTableProps = {
 
 const RentalAgreementsTable = memo(
   ({ data, count, infinite }: RentalAgreementsTableProps) => {
+    const baseCurrency = useBaseCurrency();
     const { t } = useLingui();
     const permissions = usePermissions();
     const navigate = useNavigate();
@@ -143,9 +146,9 @@ const RentalAgreementsTable = memo(
           accessorKey: "unbilledAmount",
           header: t`Unbilled`,
           cell: ({ row }) => (
-            <RentalMoney
+            <Money
               value={row.original.unbilledAmount}
-              currencyCode={row.original.currencyCode}
+              currency={row.original.currencyCode ?? baseCurrency}
             />
           ),
           meta: {
@@ -163,13 +166,13 @@ const RentalAgreementsTable = memo(
       ];
 
       return [...defaultColumns, ...customColumns];
-    }, [customers, customColumns, formatDate, t]);
+    }, [customers, customColumns, formatDate, t, baseCurrency]);
 
     const renderContextMenu = useMemo(() => {
       return (row: RentalAgreementListItem) => (
         <>
           <MenuItem
-            disabled={!permissions.has({ "sales.rentalAgreements": "View" })}
+            disabled={!permissions.has(Permissions.Sales.RentalAgreements.View)}
             onClick={() => {
               navigate(path.to.rentalAgreement(row.id!));
             }}
@@ -179,8 +182,8 @@ const RentalAgreementsTable = memo(
           </MenuItem>
           <MenuItem
             disabled={
-              !permissions.has({ "sales.rentalAgreements": "Full" }) ||
-              row.status !== "Draft"
+              !permissions.has(Permissions.Sales.RentalAgreements.Full) ||
+              !canDeleteRentalAgreement(row)
             }
             destructive
             onClick={() => {
@@ -206,7 +209,7 @@ const RentalAgreementsTable = memo(
             left: ["rentalAgreementId"]
           }}
           primaryAction={
-            permissions.has({ "sales.rentalAgreements": "Create" }) && (
+            permissions.has(Permissions.Sales.RentalAgreements.Create) && (
               <New
                 label={t`Rental Agreement`}
                 to={path.to.newRentalAgreement}

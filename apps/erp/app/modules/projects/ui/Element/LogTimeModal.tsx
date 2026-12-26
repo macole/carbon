@@ -18,7 +18,7 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { LuTriangleAlert } from "react-icons/lu";
 import {
@@ -31,8 +31,8 @@ import {
 } from "~/components/Form";
 import { useCompanyToday } from "~/hooks";
 import { useSettings } from "~/hooks/useSettings";
+import { logTimeValidator } from "~/modules/projects/projects.models";
 import { path } from "~/utils/path";
-import { logTimeValidator } from "../../projects.models";
 
 type LogTimeModalProps = {
   open?: boolean;

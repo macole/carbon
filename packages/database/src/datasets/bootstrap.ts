@@ -22,6 +22,7 @@ import {
   groups,
   nonConformanceRequiredActions,
   nonConformanceTypes,
+  pauseReasons,
   paymentTerms,
   periodCloseTaskDefinitions,
   returnReasons,
@@ -67,7 +68,7 @@ export async function bootstrap(
       companyName: DEV_COMPANY_NAME
     });
     // The dataset's tier 01 gives the company its accounting cutover, so its
-    // posting flows write Posted journals (spec 2026-10-08-accounting-cutover).
+    // posting flows write Posted journals.
     await client.query("COMMIT");
     return { companyId, userId };
   } catch (err) {
@@ -154,6 +155,13 @@ export async function seedCompanyReferenceData(
   for (const name of scrapReasons) {
     await client.query(
       `INSERT INTO "scrapReason" (name, "companyId", "createdBy") VALUES ($1, $2, 'system')`,
+      [name, companyId]
+    );
+  }
+
+  for (const name of pauseReasons) {
+    await client.query(
+      `INSERT INTO "pauseReason" (name, "companyId", "createdBy") VALUES ($1, $2, 'system')`,
       [name, companyId]
     );
   }

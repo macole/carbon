@@ -5,6 +5,7 @@
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { getCompanyTimeZone } from "@carbon/database";
+import { equals } from "@carbon/database/precision";
 import { validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
 import { useAction } from "@carbon/query";
@@ -29,18 +30,19 @@ import {
   useDisclosure
 } from "@carbon/react";
 import { WeekHoursChart, weekHoursTones } from "@carbon/react/WeekHours";
+import { formatDate } from "@carbon/utils/date";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import type {
+  ServiceTimeRow,
+  ServiceTimeRowJob
+} from "@carbon/utils/service-job";
+import { TIMESHEET_ENTRY_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
 import {
   certificationTextFor,
-  equals,
-  formatDate,
-  INPUT_FORMAT,
-  type ServiceTimeRow,
-  type ServiceTimeRowJob,
-  TIMESHEET_ENTRY_STATUS_COLOR_MAP,
   timesheetCellReasons,
   timesheetWeek,
   weekStartOf
-} from "@carbon/utils";
+} from "@carbon/utils/timekeeping";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -58,19 +60,19 @@ import { Link, useLoaderData } from "react-router";
 import {
   TimesheetReasonModal,
   type TimesheetReasons
-} from "~/components/Timesheet/TimesheetReasonModal";
-import { WeekCertificationModal } from "~/components/Timesheet/WeekCertificationModal";
-import { getDatabaseClient } from "~/services/database.server";
+} from "#/components/Timesheet/TimesheetReasonModal";
+import { WeekCertificationModal } from "#/components/Timesheet/WeekCertificationModal";
+import { getDatabaseClient } from "#/services/database.server";
 import {
   serviceDayHoursValidator,
   timesheetCellValidator
-} from "~/services/models";
-import { timesheetBudgetWarning } from "~/services/project-budget.server";
+} from "#/services/models";
+import { timesheetBudgetWarning } from "#/services/project-budget.server";
 import type {
   ChargeNumber,
   RdActivityRole,
   TimesheetRow
-} from "~/services/projects.service";
+} from "#/services/projects.service";
 import {
   getChargeNumbers,
   getLaborCategoriesList,
@@ -81,13 +83,13 @@ import {
   saveTimesheetEntry,
   submitTimesheetWeek,
   timesheetRowKey
-} from "~/services/projects.service";
+} from "#/services/projects.service";
 import {
   getServiceTimeWeek,
   postServiceJobTime,
   saveServiceDayHours
-} from "~/services/service.service";
-import { path } from "~/utils/path";
+} from "#/services/service.service";
+import { path } from "#/utils/path";
 
 const logger = getLogger("mes", "timesheet");
 
@@ -202,6 +204,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
 }
 
 export async function action({ request }: ActionFunctionArgs) {
+  // `{}`, as the ERP's My Time: every write here is the person's own time.
   const { client, companyId, userId } = await authorize(request, {});
 
   const formData = await request.formData();
@@ -285,6 +288,7 @@ export async function action({ request }: ActionFunctionArgs) {
     }
     const result = await saveTimesheetEntry({
       ...validation.data,
+      client,
       companyId,
       employeeId: userId,
       userId
@@ -301,7 +305,7 @@ export async function action({ request }: ActionFunctionArgs) {
     }
     // Budget control (Government Contracting 5c): a timesheet only warns.
     // The cell toasts the warning; the entry is already saved.
-    const warning = await timesheetBudgetWarning(getDatabaseClient(), client, {
+    const warning = await timesheetBudgetWarning(getDatabaseClient(), {
       ...validation.data,
       companyId
     });
@@ -320,6 +324,7 @@ export async function action({ request }: ActionFunctionArgs) {
     const certificationText = formData.get("certificationText");
 
     const submitted = await submitTimesheetWeek({
+      client,
       companyId,
       employeeId: userId,
       weekStart: weekStartOf(from),
@@ -367,7 +372,9 @@ export async function action({ request }: ActionFunctionArgs) {
       };
     }
 
+    // As the system: the ids are the user's own, just submitted above.
     const posting = await postTimesheetEntries({
+      client: getCarbonServiceRole(),
       timesheetEntryIds: ids,
       companyId,
       userId
@@ -834,7 +841,7 @@ export default function MESTimesheetPage() {
                     }
                   }}
                   className={cn(
-                    "flex min-h-16 cursor-pointer flex-col gap-2 rounded-lg border border-border bg-card p-3 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring",
+                    "flex min-h-16 shrink-0 cursor-pointer flex-col gap-2 rounded-lg border border-border bg-card p-3 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring",
                     isSelected && "border-primary bg-accent/50"
                   )}
                 >
@@ -1123,7 +1130,7 @@ function ServiceRowCard({
         }
       }}
       className={cn(
-        "flex min-h-16 cursor-pointer flex-col gap-2 rounded-lg border border-border bg-card p-3 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring",
+        "flex min-h-16 shrink-0 cursor-pointer flex-col gap-2 rounded-lg border border-border bg-card p-3 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring",
         isSelected && "border-primary bg-accent/50"
       )}
     >

@@ -2,6 +2,7 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -16,6 +17,7 @@ import {
   toast,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { parseDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
@@ -30,9 +32,9 @@ import {
   Submit
 } from "~/components/Form";
 import { useCompanyToday, usePermissions } from "~/hooks";
+import { customerPortalValidator } from "~/modules/sales/sales.models";
+import { customerPortalEarliestExpiry } from "~/modules/sales/sales.utils";
 import { path } from "~/utils/path";
-import { customerPortalValidator } from "../../sales.models";
-import { customerPortalEarliestExpiry } from "../../sales.utils";
 
 type CustomerPortalFormProps = {
   initialValues: z.infer<typeof customerPortalValidator>;
@@ -70,8 +72,8 @@ const CustomerPortalForm = ({
   );
 
   const isDisabled = isEditing
-    ? !permissions.has({ "sales.portals": "Edit" })
-    : !permissions.has({ "sales.portals": "Create" });
+    ? !permissions.has(Permissions.Sales.Portals.Edit)
+    : !permissions.has(Permissions.Sales.Portals.Create);
 
   return (
     <ModalDrawerProvider type={type}>
@@ -83,6 +85,7 @@ const CustomerPortalForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "customerPortal")}
             validator={customerPortalValidator}
             method="post"
             action={

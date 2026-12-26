@@ -2,8 +2,11 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { cn } from "@carbon/react";
-import { DEFAULT_CURRENCY_DECIMALS, moneyFormatOptions } from "@carbon/utils";
+import { cn, MoneyText } from "@carbon/react";
+import {
+  DEFAULT_CURRENCY_DECIMALS,
+  moneyFormatOptions
+} from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { memo, useMemo, useRef } from "react";
@@ -16,13 +19,14 @@ import {
   useTree
 } from "~/components/TreeView";
 import { useRealtime, useUrlParams } from "~/hooks";
+import type { LedgerPath } from "~/modules/accounting/accounting.utils";
 import {
   getTrialBalanceRows,
   getTrialBalanceTotals,
   hasYearEndClose,
   type TrialBalanceAccount,
   type TrialBalanceRow
-} from "../../trial-balance";
+} from "~/modules/accounting/accounting.utils";
 import { reportFrameClassName, useReportColumnStep } from "./ColumnStepper";
 import {
   treegridBodyProps,
@@ -36,7 +40,7 @@ type TrialBalanceListProps = {
   parentCurrency?: string | null;
   search: string;
   /** When provided, clicking an account opens its ledger drill-down */
-  ledgerPath?: (accountId: string) => string;
+  ledgerPath?: LedgerPath;
 };
 
 const cellClass = "w-32 text-right tabular-nums shrink-0 px-2";
@@ -60,7 +64,11 @@ const TrialBalanceList = memo(
       [locale]
     );
     const format = (value: number | null) =>
-      value == null || value === 0 ? "-" : formatter.format(value);
+      value == null || value === 0 ? (
+        "-"
+      ) : (
+        <MoneyText value={value} formatter={formatter} />
+      );
 
     // The close column only when the range crosses a fiscal year end.
     const showClose = useMemo(

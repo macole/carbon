@@ -13,7 +13,7 @@ import { getProcessPool } from "@carbon/database/client";
 import { initFlags } from "@carbon/env/flags.server";
 import { redisFlagsStore } from "@carbon/kv";
 import { createTracing } from "@carbon/logger/tracing.server";
-import { async } from "@carbon/utils";
+import { async } from "@carbon/utils/async";
 import { attachDatabasePool, waitUntil } from "@vercel/functions";
 import { handleRequest as vercelHandleRequest } from "@vercel/react-router/entry.server";
 import type { EntryContext, RouterContextProvider } from "react-router";
@@ -47,8 +47,7 @@ export const streamTimeout = 60_000;
 // hardening) is still this safe subset — object-src 'none' (no plugins),
 // base-uri 'self', frame-ancestors 'self' (no cross-origin framing while still
 // allowing same-origin embeds like previews). The strict nonce policy runs
-// report-only beside it until its reports are clean
-// (.ai/plans/2026-09-28-csp-csrf.md).
+// report-only beside it until its reports are clean.
 const BASELINE_CSP_DIRECTIVES = [
   "object-src 'none'",
   "base-uri 'self'",

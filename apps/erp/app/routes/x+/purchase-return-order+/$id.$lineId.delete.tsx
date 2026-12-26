@@ -5,7 +5,8 @@
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
 import { isPurchaseReturnOrderLocked } from "~/modules/purchasing/purchasing.models";
 import {
@@ -22,9 +23,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!orderId) throw notFound("Could not find orderId");
   if (!lineId) throw notFound("Could not find lineId");
 
-  const { client: viewClient } = await authorize(request, {
-    "purchasing.returns": "View"
-  });
+  const { client: viewClient } = await authorize(
+    request,
+    Permissions.Purchasing.Returns.View
+  );
 
   const [purchaseReturnOrder, line] = await Promise.all([
     getPurchaseReturnOrder(viewClient, orderId),
@@ -60,7 +62,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
     );
   }
 
-  const { client } = await authorize(request, { "purchasing.returns": "Full" });
+  const { client } = await authorize(
+    request,
+    Permissions.Purchasing.Returns.Full
+  );
 
   const { error: deleteLineError } = await deletePurchaseReturnOrderLine(
     client,

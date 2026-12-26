@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { useAction } from "@carbon/query";
 import {
   Button,
@@ -17,7 +18,8 @@ import {
   PopoverContent,
   PopoverHeader,
   PopoverTrigger,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
 import { parseDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
@@ -106,7 +108,9 @@ export function InventoryValuationWorkbench({
   const unitOfMeasures = useUnitOfMeasure();
 
   const money = useCallback(
-    (n: number) => currencyFormatter.format(Number(n)),
+    (n: number) => (
+      <MoneyText value={Number(n)} formatter={currencyFormatter} />
+    ),
     [currencyFormatter]
   );
   const quantity = useCallback((n: number) => Number(n).toLocaleString(), []);
@@ -568,7 +572,7 @@ export function InventoryValuationWorkbench({
                 </span>
               </div>
               {hasVariance &&
-              permissions.has({ "accounting.journalEntries": "Create" }) ? (
+              permissions.has(Permissions.Accounting.JournalEntries.Create) ? (
                 <reconcileFetcher.Form
                   method="post"
                   action={path.to.inventoryValuationReconcile}

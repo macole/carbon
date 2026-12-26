@@ -17,12 +17,13 @@ import {
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Link } from "react-router";
 import Empty from "~/components/Empty";
-import { useCurrencyFormatter, useUser } from "~/hooks";
+import Money from "~/components/Money";
+import { useUser } from "~/hooks";
 import { usePercentFormatter } from "~/hooks/usePercentFormatter";
+import type { ProjectContractRevenue } from "~/modules/projects/projects.service";
+import type { ContractBillingLine } from "~/modules/projects/types";
 import { FundingBar } from "~/modules/sales/ui/Contracts";
 import { path } from "~/utils/path";
-import type { ProjectContractRevenue } from "../../projects.service";
-import type { ContractBillingLine } from "../../types";
 
 type Position = { billed: number; unbilled: number; incurred: number };
 
@@ -45,9 +46,8 @@ export default function ProjectBillingLines({
 }) {
   const { t } = useLingui();
   const { company } = useUser();
-  // Billing lines need the contract currency to be the base currency (P5).
+  // Billing lines need the contract currency to be the base currency.
   const currencyCode = company.baseCurrencyCode ?? "USD";
-  const formatMoney = useCurrencyFormatter({ currency: currencyCode });
   const formatPercent = usePercentFormatter();
   // A Right to Invoice line has no progress: it recognizes what it bills.
   const formatProgress = (line: ContractBillingLine) => {
@@ -130,7 +130,10 @@ export default function ProjectBillingLines({
               )}
               {revenue && (
                 <Td className="text-right tabular-nums">
-                  {formatMoney.format(revenue[line.id]?.recognizedToDate ?? 0)}
+                  <Money
+                    value={revenue[line.id]?.recognizedToDate ?? 0}
+                    currency={currencyCode}
+                  />
                 </Td>
               )}
             </Tr>

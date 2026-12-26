@@ -2,7 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -12,13 +12,10 @@ import {
   CardHeader,
   CardTitle,
   cn,
-  toast,
-  toastError,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
-import { flushSync } from "react-dom";
 import type { z } from "zod";
 import {
   Currency,
@@ -34,11 +31,12 @@ import {
   Submit
 } from "~/components/Form";
 import { usePermissions, useRouteData } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   isSalesReturnOrderLocked,
   salesReturnOrderValidator
-} from "../../sales.models";
+} from "~/modules/sales/sales.models";
+import { useCustomerAutofill } from "~/modules/sales/ui/Customer/useCustomerAutofill";
+import { path } from "~/utils/path";
 
 type SalesReturnOrderFormValues = z.infer<typeof salesReturnOrderValidator>;
 
@@ -49,7 +47,6 @@ type SalesReturnOrderFormProps = {
 const SalesReturnOrderForm = ({ initialValues }: SalesReturnOrderFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const { carbon } = useCarbon();
   const [customer, setCustomer] = useState<{
     id: string | undefined;
     currencyCode: string | undefined;
@@ -71,54 +68,17 @@ const SalesReturnOrderForm = ({ initialValues }: SalesReturnOrderFormProps) => {
     routeData?.salesReturnOrder?.status
   );
 
-  const onCustomerChange = async (
-    newValue: {
-      value: string | undefined;
-    } | null
-  ) => {
-    if (!carbon) {
-      toast.error(t`Carbon client not found`);
-      return;
-    }
-
-    if (newValue?.value) {
-      flushSync(() => {
-        // update the customer immediately
-        setCustomer({
-          id: newValue?.value,
-          currencyCode: undefined,
-          customerContactId: undefined,
-          customerLocationId: undefined
-        });
-      });
-
-      const { data, error } = await carbon
-        ?.from("customer")
-        .select(
-          "currencyCode, salesContactId, customerShipping!customerShipping_customerId_fkey(shippingCustomerLocationId)"
-        )
-        .eq("id", newValue.value)
-        .single();
-      if (error) {
-        toastError(t`Error fetching customer data`, error);
-      } else {
-        setCustomer((prev) => ({
-          ...prev,
-          currencyCode: data.currencyCode ?? undefined,
-          customerContactId: data.salesContactId ?? undefined,
-          customerLocationId:
-            data.customerShipping?.[0]?.shippingCustomerLocationId ?? undefined
-        }));
-      }
-    } else {
-      setCustomer({
-        id: undefined,
-        currencyCode: undefined,
-        customerContactId: undefined,
-        customerLocationId: undefined
-      });
-    }
+  // Picking a customer clears the fields that belong to the previous one;
+  // the customer's currency, contact and location then fill in.
+  const onCustomerChange = (newValue: { value: string | undefined } | null) => {
+    setCustomer({
+      id: newValue?.value,
+      currencyCode: undefined,
+      customerContactId: undefined,
+      customerLocationId: undefined
+    });
   };
+  const customerAutofill = useCustomerAutofill(customer, setCustomer);
 
   return (
     <Card>
@@ -165,6 +125,7 @@ const SalesReturnOrderForm = ({ initialValues }: SalesReturnOrderFormProps) => {
                 autoFocus={!isEditing}
                 name="customerId"
                 label={t`Customer`}
+                isLoading={customerAutofill.isFetching}
                 onChange={onCustomerChange}
               />
               <Input
@@ -178,12 +139,21 @@ const SalesReturnOrderForm = ({ initialValues }: SalesReturnOrderFormProps) => {
                 label={t`Customer Contact`}
                 customer={customer.id}
                 value={customer.customerContactId}
+                onChange={(contact) =>
+                  setCustomer((c) => ({ ...c, customerContactId: contact?.id }))
+                }
               />
               <CustomerLocation
                 name="customerLocationId"
                 label={t`Customer Location`}
                 customer={customer.id}
                 value={customer.customerLocationId}
+                onChange={(location) =>
+                  setCustomer((c) => ({
+                    ...c,
+                    customerLocationId: location?.id
+                  }))
+                }
               />
 
               <DatePicker name="orderDate" label={t`Order Date`} />
@@ -222,8 +192,8 @@ const SalesReturnOrderForm = ({ initialValues }: SalesReturnOrderFormProps) => {
           <Submit
             isDisabled={
               isEditing
-                ? !permissions.has({ "sales.returns": "Edit" })
-                : !permissions.has({ "sales.returns": "Create" })
+                ? !permissions.has(Permissions.Sales.Returns.Edit)
+                : !permissions.has(Permissions.Sales.Returns.Create)
             }
           >
             <Trans>Save</Trans>

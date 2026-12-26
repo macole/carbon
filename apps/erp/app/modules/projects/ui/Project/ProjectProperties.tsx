@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -21,14 +22,12 @@ import { zfd } from "zod-form-data";
 import { Customer, Employee, Location } from "~/components/Form";
 import { useAccounts } from "~/components/Form/Account";
 import { usePermissions, useRouteData } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   costObjectivesForTreatment,
-  projectCostTreatments,
   projectElementPriorities
-} from "../../projects.models";
-import type { Project, ProjectMilestone } from "../../types";
-import type { PropertySave } from "../Element/PropertyFields";
+} from "~/modules/projects/projects.models";
+import type { Project, ProjectMilestone } from "~/modules/projects/types";
+import type { PropertySave } from "~/modules/projects/ui/Element/PropertyFields";
 import {
   hideOptionalTags,
   PropertyCombobox,
@@ -43,14 +42,19 @@ import {
   PropertySwitch,
   PropertyText,
   usePropertyFieldLabel
-} from "../Element/PropertyFields";
+} from "~/modules/projects/ui/Element/PropertyFields";
 import {
   ElementPriorityIcon,
   usePriorityLabels
-} from "../Elements/ElementProperties";
-import { useCipClasses, usePlanningGroups } from "../Projects/ProjectForm";
-import ProjectStatus from "../Projects/ProjectStatus";
-import { useGovernmentContracting } from "../useGovernmentContracting";
+} from "~/modules/projects/ui/Elements/ElementProperties";
+import {
+  useCipClasses,
+  usePlanningGroups
+} from "~/modules/projects/ui/Projects/ProjectForm";
+import ProjectStatus from "~/modules/projects/ui/Projects/ProjectStatus";
+import { useCostTreatments } from "~/modules/projects/ui/useCostTreatments";
+import { useGovernmentContracting } from "~/modules/projects/ui/useGovernmentContracting";
+import { path } from "~/utils/path";
 import ProjectControlSettings from "./ProjectControlSettings.ee";
 
 /**
@@ -99,6 +103,7 @@ export function ProjectProperties() {
   const permissions = usePermissions();
   const priorityLabels = usePriorityLabels();
   const isGovernmentContracting = useGovernmentContracting();
+  const costTreatments = useCostTreatments();
   const routeData = useRouteData<{
     project: Project;
     milestones: ProjectMilestone[];
@@ -115,7 +120,7 @@ export function ProjectProperties() {
   if (!project) return null;
 
   const isDisabled =
-    !permissions.has({ "projects.projects": "Edit" }) ||
+    !permissions.has(Permissions.Projects.Projects.Edit) ||
     project.status === "Closed";
   const common = { projectId, elementId: "", isDisabled };
 
@@ -185,10 +190,7 @@ export function ProjectProperties() {
                   termId="cost-treatment"
                   value={project.costTreatment}
                   isOptional={false}
-                  options={projectCostTreatments.map((treatment) => ({
-                    value: treatment,
-                    label: treatment
-                  }))}
+                  options={costTreatments.options}
                 />
                 {project.costTreatment === "Capitalize" ? (
                   <PropertySelect

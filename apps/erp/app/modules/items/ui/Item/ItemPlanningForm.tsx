@@ -15,6 +15,7 @@ import {
   HStack,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { plural } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
@@ -31,12 +32,12 @@ import {
   Submit
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
-import type { ListItem } from "~/types";
-import { path } from "~/utils/path";
 import {
   itemPlanningValidator,
   itemReorderingPolicies
-} from "../../items.models";
+} from "~/modules/items/items.models";
+import type { ListItem } from "~/types";
+import { path } from "~/utils/path";
 import { ItemReorderPolicy } from "./ItemReorderPolicy";
 
 type ItemPlanningFormProps = {
@@ -94,6 +95,7 @@ const ItemPlanningForm = ({
   return (
     <Card>
       <ValidatedForm
+        data-testid={getTestId("form", "part.planning")}
         method="post"
         validator={itemPlanningValidator}
         defaultValues={defaultValues}
@@ -243,6 +245,17 @@ const ItemPlanningForm = ({
                 label={t`Delivery Date Check`}
                 placeholder={t`Company default`}
                 helperText={t`Leave empty to use the check in Settings → Sales.`}
+              />
+
+              <SelectForm
+                name="autoCreateJobs"
+                label={t`Auto-create jobs`}
+                helperText={t`Jobs MRP makes for this item here from its suggestions. Create and release also releases them to the floor.`}
+                options={[
+                  { label: t`Off`, value: "Off" },
+                  { label: t`Create`, value: "Create" },
+                  { label: t`Create and release`, value: "Create and release" }
+                ]}
               />
 
               <Employee

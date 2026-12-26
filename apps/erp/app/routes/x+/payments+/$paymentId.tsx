@@ -7,9 +7,12 @@ import { assertIsPost, error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
-import type { FundingSource } from "@carbon/utils";
-import { fundingScopeOf, getErrorMessage, redirect } from "@carbon/utils";
+import { getErrorMessage } from "@carbon/utils/errors";
+import type { FundingSource } from "@carbon/utils/payment-funding";
+import { fundingScopeOf } from "@carbon/utils/payment-funding";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type {
   ActionFunctionArgs,
@@ -61,9 +64,10 @@ export const meta: MetaFunction<typeof loader> = ({ data }) =>
   recordMeta(data?.payment?.paymentId, "Payment");
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId, api } = await authorize(request, {
-    "invoicing.payments": "View"
-  });
+  const { client, companyId, userId, api } = await authorize(
+    request,
+    Permissions.Invoicing.Payments.View
+  );
   const { paymentId } = params;
   if (!paymentId) throw notFound("Missing paymentId");
   const [payment, applications, forceDelete] = await Promise.all([
@@ -252,9 +256,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId, api } = await authorize(request, {
-    "invoicing.payments": "Edit"
-  });
+  const { client, companyId, userId, api } = await authorize(
+    request,
+    Permissions.Invoicing.Payments.Edit
+  );
   const { paymentId } = params;
   if (!paymentId) throw notFound("Missing paymentId");
 
@@ -350,6 +355,7 @@ export default function PaymentDetailRoute() {
     stagedCredits,
     depositDocuments,
     isAdmin,
+    forceDeleteApproval,
     forceDeleteRequest
   } = useLoaderData<typeof loader>();
   const locked = isPaymentLocked(payment.status);
@@ -411,7 +417,7 @@ export default function PaymentDetailRoute() {
         documentId={payment.id}
         readableId={payment.paymentId ?? payment.id}
         status={payment.status ?? "Draft"}
-        forceDelete={{ isAdmin, forceDeleteRequest }}
+        forceDelete={{ isAdmin, forceDeleteApproval, forceDeleteRequest }}
       />
       <PaymentPostingNotice
         status={payment.status}

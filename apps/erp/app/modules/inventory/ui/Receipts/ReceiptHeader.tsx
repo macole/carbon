@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { useRuleViolations } from "@carbon/ee/rules";
 import {
   Badge,
@@ -15,6 +16,7 @@ import {
   TooltipTrigger,
   useDisclosure
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import {
   LuArrowRightLeft,
@@ -115,7 +117,7 @@ const ReceiptHeader = () => {
   const putAwayReadyCount = routeData?.putAwayReadyCount ?? 0;
   const putAwayTransfers = routeData?.putAwayTransfers ?? [];
   const canPutAway =
-    permissions.has({ "inventory.stockTransfers": "Create" }) &&
+    permissions.has(Permissions.Inventory.StockTransfers.Create) &&
     permissions.is("employee");
   const putAwayRules = useRuleViolations({
     action: path.to.receiptPutAway(receiptId)
@@ -134,9 +136,9 @@ const ReceiptHeader = () => {
     Boolean(receipt.sourceDocumentId) &&
     !isInvoiced &&
     !isVoided &&
-    permissions.has({ "invoicing.purchaseInvoices": "View" });
+    permissions.has(Permissions.Invoicing.PurchaseInvoices.View);
   const canInvoice =
-    isPosted && permissions.has({ "invoicing.purchaseInvoices": "Create" });
+    isPosted && permissions.has(Permissions.Invoicing.PurchaseInvoices.Create);
   const isInvoicing =
     navigation.state !== "idle" &&
     navigation.location?.pathname === path.to.newPurchaseInvoice;
@@ -191,7 +193,7 @@ const ReceiptHeader = () => {
                 <DropdownMenuItem
                   disabled={
                     isInvoiced ||
-                    !permissions.has({ "inventory.receipts": "Edit" })
+                    !permissions.has(Permissions.Inventory.Receipts.Edit)
                   }
                   destructive
                   onClick={voidModal.onOpen}
@@ -205,7 +207,7 @@ const ReceiptHeader = () => {
             <DropdownMenuItem
               shortcut={MENU_ITEM_SHORTCUTS.delete}
               disabled={
-                !permissions.has({ "inventory.receipts": "Full" }) ||
+                !permissions.has(Permissions.Inventory.Receipts.Full) ||
                 !permissions.is("employee")
               }
               destructive
@@ -216,6 +218,7 @@ const ReceiptHeader = () => {
             </DropdownMenuItem>
             <DocumentForceDeleteMenuItem
               forceDelete={routeData}
+              status={receipt.status ?? "Draft"}
               onClick={forceDeleteModal.onOpen}
             />
           </>
@@ -283,6 +286,7 @@ const ReceiptHeader = () => {
                   <span tabIndex={postDisabled ? 0 : undefined}>
                     <Button
                       variant="primary"
+                      data-testid={getTestId("action", "receipt.post")}
                       onClick={postModal.onOpen}
                       isDisabled={postDisabled}
                       leftIcon={<LuCheckCheck />}
@@ -314,7 +318,7 @@ const ReceiptHeader = () => {
         }
       />
 
-      <putAwayRules.ViolationModal />
+      {putAwayRules.violationModal}
       <ReceiptPostModal open={postModal.isOpen} onClose={postModal.onClose} />
       <ReceiptVoidModal
         open={voidModal.isOpen}
@@ -335,6 +339,10 @@ const ReceiptHeader = () => {
           documentId={receiptId}
           readableId={receipt.receiptId ?? receiptId}
           status={receipt.status ?? "Draft"}
+          approval={routeData.forceDeleteApproval}
+          onVoid={
+            isPosted && isVoidable && !isInvoiced ? voidModal.onOpen : undefined
+          }
           open={forceDeleteModal.isOpen}
           onClose={forceDeleteModal.onClose}
         />

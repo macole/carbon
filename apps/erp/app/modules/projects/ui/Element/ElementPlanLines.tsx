@@ -3,7 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
-import { ValidatedForm } from "@carbon/form";
+import { Permissions } from "@carbon/database/access";
+import { useAutofillQuery, ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
   Alert,
@@ -28,9 +29,10 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import {
   type ReactNode,
@@ -72,10 +74,6 @@ import {
   useUser
 } from "~/hooks";
 import { useDrawerItem } from "~/hooks/useDrawerItem";
-import { methodType } from "~/modules/shared/shared.models";
-import type { loader as createPurchaseOrderLineLoader } from "~/routes/x+/project+/$projectId.elements.$elementId.create-po-line";
-import { useItems } from "~/stores";
-import { path } from "~/utils/path";
 import {
   createJobFromMaterialValidator,
   createPurchaseOrderLineFromMaterialValidator,
@@ -84,13 +82,17 @@ import {
   projectElementLaborValidator,
   projectElementMaterialValidator,
   remainingMaterialQuantity
-} from "../../projects.models";
-import type { ProjectElementPage } from "../../projects.service";
+} from "~/modules/projects/projects.models";
+import type { ProjectElementPage } from "~/modules/projects/projects.service";
 import {
   useActiveChangeRequestId,
   withChangeRequest
-} from "../ChangeRequests/useActiveChangeRequest";
-import { useElementRoutes } from "../Elements/ElementRoutes";
+} from "~/modules/projects/ui/ChangeRequests/useActiveChangeRequest";
+import { useElementRoutes } from "~/modules/projects/ui/Elements/ElementRoutes";
+import { methodType } from "~/modules/shared/shared.models";
+import type { loader as createPurchaseOrderLineLoader } from "~/routes/x+/project+/$projectId.elements.$elementId.create-po-line";
+import { useItems } from "~/stores";
+import { path } from "~/utils/path";
 import {
   type CostTypeFilter,
   costDescriptionKey,
@@ -240,10 +242,10 @@ export function ElementPlanLines({
   const methodLabels = useMethodTypeLabels();
   const [items] = useItems();
   const permissions = usePermissions();
-  const canCreateJob = permissions.has({ "production.jobs": "Create" });
-  const canCreatePurchaseOrderLine = permissions.has({
-    "purchasing.purchaseOrders": "Create"
-  });
+  const canCreateJob = permissions.has(Permissions.Production.Jobs.Create);
+  const canCreatePurchaseOrderLine = permissions.has(
+    Permissions.Purchasing.PurchaseOrders.Create
+  );
   const changeRequestId = useActiveChangeRequestId();
   const routes = useElementRoutes(projectId);
   const action = withChangeRequest(routes.plan(elementId), changeRequestId);
@@ -567,9 +569,11 @@ export function ElementPlanLines({
     if (card.plannedAmount !== null || card.actualAmount !== 0) {
       parts.push(
         <span key="amount">
-          {card.plannedAmount === null
-            ? money(card.actualAmount)
-            : t`${money(card.actualAmount)} of ${money(card.plannedAmount)}`}
+          {card.plannedAmount === null ? (
+            <MoneyText value={card.actualAmount} formatter={formatMoney} />
+          ) : (
+            t`${money(card.actualAmount)} of ${money(card.plannedAmount)}`
+          )}
         </span>
       );
     }
@@ -829,26 +833,37 @@ function PlanLineBody({
   const [unitOfMeasureCode, setUnitOfMeasureCode] = useState(
     row.unitOfMeasureCode ?? ""
   );
-  const onItemChange = async (itemId: string | undefined) => {
-    if (!itemId) return;
-    setUnitOfMeasureCode(
-      items.find((item) => item.id === itemId)?.unitOfMeasureCode ?? ""
-    );
-    if (!carbon) return;
-    const cost = await carbon
-      .from("itemCost")
-      .select("unitCost")
-      .eq("itemId", itemId)
-      .eq("companyId", company.id)
-      .maybeSingle();
-    setUnitCost(
-      cost.error || cost.data?.unitCost == null
-        ? null
-        : Number(cost.data.unitCost)
-    );
-  };
+  const [itemId, setItemId] = useState<string>();
+  const costAutofill = useAutofillQuery({
+    key: ["project-element-material-cost", itemId],
+    enabled: !!itemId,
+    query: async () => {
+      const { data, error } = await carbon
+        .from("itemCost")
+        .select("unitCost")
+        .eq("itemId", itemId ?? "")
+        .eq("companyId", company.id)
+        .maybeSingle();
+      if (error) throw error;
+      return data;
+    },
+    values: { unitCost },
+    fields: (cost) => ({
+      unitCost: cost?.unitCost == null ? null : Number(cost.unitCost)
+    }),
+    onFill: (patch) => {
+      if (patch.unitCost !== undefined) setUnitCost(patch.unitCost);
+    },
+    fallback: {
+      values: { unitCost: null },
+      onFill: (patch) => {
+        if (patch.unitCost !== undefined) setUnitCost(patch.unitCost);
+      }
+    }
+  });
 
   const isNew = row.id === null;
+  const unit = unitOfMeasureCode;
   const title =
     row.type === "material"
       ? isNew
@@ -887,7 +902,16 @@ function PlanLineBody({
                   label: item.readableIdWithRevision,
                   helper: item.name
                 }))}
-                onChange={(option) => onItemChange(option?.value)}
+                isLoading={costAutofill.isFetching}
+                onChange={(option) => {
+                  const pickedId = option?.value;
+                  if (!pickedId) return;
+                  setUnitOfMeasureCode(
+                    items.find((item) => item.id === pickedId)
+                      ?.unitOfMeasureCode ?? ""
+                  );
+                  setItemId(pickedId);
+                }}
               />
               <Select
                 name="methodType"
@@ -899,7 +923,7 @@ function PlanLineBody({
               />
               <NumberField
                 name="quantity"
-                label={t`Quantity`}
+                label={unit ? t`Quantity (${unit})` : t`Quantity`}
                 minValue={0}
                 formatOptions={INPUT_FORMAT.quantity}
                 step={INPUT_STEP.quantity}

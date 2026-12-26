@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import {
   Badge,
   MENU_ITEM_SHORTCUTS,
@@ -41,16 +42,16 @@ import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUrlParams } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import { useRealtime } from "~/hooks/useRealtime";
-import { useItems } from "~/stores/items";
-import { usePeople } from "~/stores/people";
-import type { ListItem } from "~/types";
-import { path } from "~/utils/path";
 import {
   type ChangeNoticeChangeType,
   changeNoticePriority,
   changeNoticeStatus
-} from "../../items.models";
-import type { ChangeNoticeListItem } from "../../types";
+} from "~/modules/items/items.models";
+import type { ChangeNoticeListItem } from "~/modules/items/types";
+import { useItems } from "~/stores/items";
+import { usePeople } from "~/stores/people";
+import type { ListItem } from "~/types";
+import { path } from "~/utils/path";
 import ChangeNoticePriority from "./ChangeNoticePriority";
 import ChangeNoticeStatus from "./ChangeNoticeStatus";
 import ChangeTypeBadge from "./ChangeTypeBadge";
@@ -105,14 +106,14 @@ const ChangeNoticesTable = memo(
           header: t`Change Notice`,
           cell: ({ row }) => (
             <Hyperlink to={path.to.changeNotice(row.original.id!)}>
-              <div className="flex flex-col gap-0">
-                <span className="text-sm font-medium">
+              <div className="flex min-w-0 flex-col gap-0">
+                <span className="truncate text-sm font-medium">
                   <Highlight
                     text={row.original.changeOrderId}
                     ranges={searchMatches(row.original.changeOrderId, search)}
                   />
                 </span>
-                <span className="text-xs text-muted-foreground">
+                <span className="truncate text-xs text-muted-foreground">
                   <Highlight
                     text={row.original.name}
                     ranges={searchMatches(row.original.name, search)}
@@ -316,7 +317,7 @@ const ChangeNoticesTable = memo(
           <>
             <MenuItem
               shortcut={MENU_ITEM_SHORTCUTS.edit}
-              disabled={!permissions.has({ "parts.changeNotices": "Edit" })}
+              disabled={!permissions.has(Permissions.Parts.ChangeNotices.Edit)}
               onClick={() => {
                 navigate(path.to.changeNotice(row.id!));
               }}
@@ -327,7 +328,7 @@ const ChangeNoticesTable = memo(
             <MenuItem
               shortcut={MENU_ITEM_SHORTCUTS.delete}
               destructive
-              disabled={!permissions.has({ "parts.changeNotices": "Full" })}
+              disabled={!permissions.has(Permissions.Parts.ChangeNotices.Full)}
               onClick={() => {
                 flushSync(() => {
                   setSelectedChangeNotice(row);
@@ -352,7 +353,7 @@ const ChangeNoticesTable = memo(
           columns={columns}
           count={count}
           primaryAction={
-            permissions.has({ "parts.changeNotices": "Create" }) && (
+            permissions.has(Permissions.Parts.ChangeNotices.Create) && (
               <New label={t`Change Notice`} to={path.to.newChangeNotice} />
             )
           }

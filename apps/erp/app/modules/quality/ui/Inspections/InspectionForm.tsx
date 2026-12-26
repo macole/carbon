@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Alert,
@@ -18,7 +19,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
-import { distinctItemText } from "@carbon/utils";
+import { distinctItemText } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { LuTriangleAlert } from "react-icons/lu";
 import { useFetcher } from "react-router";
@@ -67,7 +68,7 @@ const InspectionForm = ({
   const showFourEyesWarning =
     enforceFourEyes && !!receiverId && receiverId === currentUserId;
 
-  const canUpdate = permissions.has({ "quality.inspections": "Edit" });
+  const canUpdate = permissions.has(Permissions.Quality.Inspections.Edit);
 
   return (
     <ModalDrawerProvider type="drawer">

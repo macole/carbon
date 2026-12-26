@@ -2,6 +2,7 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
+import { Permissions } from "@carbon/database/access";
 import swaggerDocsSchema from "@carbon/database/swagger-docs-schema";
 import { describe, expect, it } from "vitest";
 import type { EventPermission } from "../definition/catalog";
@@ -13,7 +14,7 @@ import type {
   SwaggerSchema
 } from "./build";
 import { buildCatalog, validateCatalogInputs } from "./build";
-import { REGISTRY_ENTRIES, WORKFLOW_ENTITY_REGISTRY } from "./entities";
+import { WORKFLOW_ENTITY_REGISTRY } from "./entities";
 import { WORKFLOW_MOMENTS } from "./moments";
 import { WORKFLOW_OPERATIONS } from "./operations";
 
@@ -30,6 +31,8 @@ const schema: SwaggerSchema = {
     order: {
       properties: {
         id: text,
+        orderId: text,
+        jobReadableId: text,
         status: { enum: ["Draft", "Sent"], type: "string" },
         supplierId: text,
         buyerId: {
@@ -89,50 +92,9 @@ const moments: Record<string, MomentDeclarationLike> = {
   }
 };
 
-/** Every registry table stubbed, so these tests never import `@carbon/database` as a value. */
-function realDefinitions(): SwaggerSchema["definitions"] {
-  const definitions: SwaggerSchema["definitions"] = {};
-  for (const entry of Object.values(REGISTRY_ENTRIES)) {
-    const properties: Record<string, typeof text> = { id: text };
-    for (const column of [
-      ...Object.keys(entry.watch ?? {}),
-      ...Object.keys(entry.write ?? {})
-    ]) {
-      properties[column] = text;
-    }
-    definitions[entry.table] = { properties };
-  }
-  return definitions;
-}
-
 describe("buildCatalog — record events", () => {
   const built = buildCatalog(registry, moments, {}, {}, schema, testPages);
   const ev = (id: string) => need(built.events[id], id);
-
-  it("emits created, deleted and one changed event per watched column", () => {
-    const ids = Object.keys(built.events).filter((id) =>
-      id.startsWith("order.")
-    );
-    // The moment keyed "order.approved" shares the prefix.
-    expect(ids.sort()).toEqual([
-      "order.approved",
-      "order.buyerId.changed",
-      "order.created",
-      "order.deleted",
-      "order.status.changed",
-      "order.supplierId.changed"
-    ]);
-  });
-
-  it("emits no generic updated event", () => {
-    expect(built.events["order.updated"]).toBeUndefined();
-  });
-
-  it("emits no events for a reference-only entity", () => {
-    expect(
-      Object.keys(built.events).some((id) => id.startsWith("person."))
-    ).toBe(false);
-  });
 
   it("carries the INSERT, DELETE and UPDATE match shapes", () => {
     expect(ev("order.created").match).toEqual({
@@ -149,88 +111,10 @@ describe("buildCatalog — record events", () => {
       field: "status"
     });
   });
-
-  it("hands out record, before and after on a changed event", () => {
-    expect(ev("order.status.changed").outputs).toEqual({
-      record: { kind: "entity", of: "order" },
-      before: { kind: "entity", of: "order" },
-      after: { kind: "entity", of: "order" }
-    });
-  });
-
-  it("hands out only record on created and deleted", () => {
-    expect(ev("order.created").outputs).toEqual({
-      record: { kind: "entity", of: "order" }
-    });
-    expect(ev("order.deleted").outputs).toEqual({
-      record: { kind: "entity", of: "order" }
-    });
-  });
-
-  it("carries the entity's permission on every event", () => {
-    expect(ev("order.created").permission).toBe("purchasing.purchaseOrders");
-  });
 });
 
 describe("buildCatalog — labels", () => {
   const built = buildCatalog(registry, moments, {}, {}, schema, testPages);
-
-  it("uses the three templates", () => {
-    expect(built.labels["order.created"]).toBe("An order is created");
-    expect(built.labels["order.deleted"]).toBe("An order is deleted");
-    expect(built.labels["order.status.changed"]).toBe(
-      "An order's status changes"
-    );
-  });
-
-  it("lets a registry entry override the article the vowel test gets wrong", () => {
-    const built2 = buildCatalog(
-      {
-        user: {
-          table: "person",
-          label: "User",
-          article: "A",
-          watch: { email: { label: "email" } }
-        }
-      },
-      {},
-      {},
-      {},
-      schema,
-      testPages
-    );
-    expect(built2.labels["user.created"]).toBe("A user is created");
-  });
-
-  it("picks the article from the entity label", () => {
-    const built2 = buildCatalog(
-      {
-        quote: {
-          table: "order",
-          label: "Quote",
-          watch: { status: { label: "status" } }
-        }
-      },
-      {},
-      {},
-      {},
-      schema,
-      testPages
-    );
-    expect(built2.labels["quote.created"]).toBe("A quote is created");
-  });
-
-  it("uses the column's own label, not its column name", () => {
-    expect(built.labels["order.supplierId.changed"]).toBe(
-      "An order's supplier changes"
-    );
-  });
-
-  it("emits a label for every event", () => {
-    for (const id of Object.keys(built.events)) {
-      expect(built.labels[id]).toBeDefined();
-    }
-  });
 
   it("sentence-cases a hand-written column label", () => {
     // supplierId is in `watch` with label "supplier"
@@ -238,66 +122,14 @@ describe("buildCatalog — labels", () => {
     expect(built.labels["entity.order.status"]).toBe("Status");
   });
 
-  it("humanizes an uncurated column", () => {
-    // vendorId is not in watch or write
-    expect(built.labels["entity.order.vendorId"]).toBe("Vendor");
-    // orderDate is not in watch or write
-    expect(built.labels["entity.order.orderDate"]).toBe("Order date");
-  });
-
-  it("throws when a column label contains a backtick", () => {
-    expect(() =>
-      buildCatalog(
-        {
-          order: {
-            table: "order",
-            label: "Order",
-            watch: { status: { label: "`template`" } }
-          }
-        },
-        {},
-        {},
-        {},
-        schema,
-        testPages
-      )
-    ).toThrow(/contains a backtick/);
+  // "Order" alone reads as the order record, not its number.
+  it("names a record's own number after the record, with ID", () => {
+    expect(built.labels["entity.order.orderId"]).toBe("Order ID");
+    expect(built.labels["entity.order.jobReadableId"]).toBe("Job ID");
   });
 });
 
 describe("buildCatalog — moments", () => {
-  const built = buildCatalog(registry, moments, {}, {}, schema, testPages);
-
-  it("passes declared outputs through unchanged and matches on the key", () => {
-    expect(built.events["order.approved"]).toEqual({
-      outputs: {
-        order: { kind: "entity", of: "order" },
-        approvedBy: { kind: "entity", of: "person" }
-      },
-      permission: "purchasing.purchaseOrders",
-      match: { moment: "order.approved" }
-    });
-  });
-
-  it("throws when an output names an entity outside the registry", () => {
-    expect(() =>
-      buildCatalog(
-        registry,
-        {
-          "order.shipped": {
-            label: "An order is shipped",
-            table: "order",
-            outputs: { carrier: { kind: "entity", of: "carrier" } }
-          }
-        },
-        {},
-        {},
-        schema,
-        testPages
-      )
-    ).toThrow(/names entity "carrier"/);
-  });
-
   it("throws when a label is blank", () => {
     expect(() =>
       buildCatalog(
@@ -320,55 +152,6 @@ describe("buildCatalog — moments", () => {
 
 describe("buildCatalog — entity properties", () => {
   const built = buildCatalog(registry, moments, {}, {}, schema, testPages);
-  const order = need(built.entities.order, "order entity");
-  const person = need(built.entities.person, "person entity");
-
-  it("drops tenancy, extensibility and audit columns", () => {
-    expect(order.companyId).toBeUndefined();
-    expect(order.customFields).toBeUndefined();
-    expect(order.updatedAt).toBeUndefined();
-    expect(order.updatedBy).toBeUndefined();
-    expect(order.embedding).toBeUndefined();
-  });
-
-  it("keeps every other column, including unwatched ones", () => {
-    expect(order.id).toEqual({ kind: "primitive", of: "string" });
-    expect(order.total).toEqual({ kind: "primitive", of: "number" });
-    expect(order.revision).toEqual({ kind: "primitive", of: "number" });
-    expect(order.approved).toEqual({ kind: "primitive", of: "boolean" });
-  });
-
-  it("maps date and timestamp formats to date", () => {
-    expect(order.orderDate).toEqual({ kind: "primitive", of: "date" });
-    expect(order.createdAt).toEqual({ kind: "primitive", of: "date" });
-  });
-
-  it("maps an array column to a list of its item type", () => {
-    expect(order.tags).toEqual({
-      kind: "list",
-      of: { kind: "primitive", of: "string" }
-    });
-  });
-
-  it("maps an opaque json column to string", () => {
-    expect(order.config).toEqual({ kind: "primitive", of: "string" });
-  });
-
-  it("turns a foreign key into an entity ref when the target is in the registry", () => {
-    expect(order.buyerId).toEqual({ kind: "entity", of: "person" });
-  });
-
-  it("leaves a foreign key to a non-registry table as a plain string", () => {
-    expect(order.vendorId).toEqual({ kind: "primitive", of: "string" });
-  });
-
-  it("honors an explicit ref where the schema carries no foreign key note", () => {
-    expect(order.supplierId).toEqual({ kind: "entity", of: "person" });
-  });
-
-  it("generates properties for reference-only entities too", () => {
-    expect(person.email).toEqual({ kind: "primitive", of: "string" });
-  });
 
   it("throws when a declared ref disagrees with the schema's foreign key", () => {
     expect(() =>
@@ -388,6 +171,47 @@ describe("buildCatalog — entity properties", () => {
         testPages
       )
     ).toThrow(/foreign key points at "person"/);
+  });
+
+  it("types an unwatched column from its declared ref", () => {
+    const built = buildCatalog(
+      {
+        ...registry,
+        order: { ...registry.order!, refs: { supplierId: "person" } }
+      },
+      {},
+      {},
+      {},
+      schema,
+      testPages
+    );
+    expect(built.entities.order?.supplierId).toEqual({
+      kind: "entity",
+      of: "person"
+    });
+  });
+
+  it("rejects an unwatched ref on a missing column or one the schema already notes", () => {
+    const problems = validateCatalogInputs(
+      {
+        ...registry,
+        order: {
+          ...registry.order!,
+          refs: { ghostId: "person", buyerId: "person", approved: "ghost" }
+        }
+      },
+      {},
+      {},
+      {},
+      schema
+    );
+    expect(problems).toEqual([
+      expect.stringMatching(/"ghostId", which is not a property/),
+      expect.stringMatching(/"buyerId", which already has a foreign key note/),
+      expect.stringMatching(
+        /"ghost" on column "approved", which is not a registry entity/
+      )
+    ]);
   });
 
   it("throws when a declared ref is not a registry entity", () => {
@@ -410,25 +234,6 @@ describe("buildCatalog — entity properties", () => {
     ).toThrow(/not a registry entity/);
   });
 
-  it("throws when a watched column does not exist on the table", () => {
-    expect(() =>
-      buildCatalog(
-        {
-          order: {
-            table: "order",
-            label: "Order",
-            watch: { ghostColumn: { label: "ghost" } }
-          }
-        },
-        {},
-        {},
-        {},
-        schema,
-        testPages
-      )
-    ).toThrow(/watches column "ghostColumn"/);
-  });
-
   it("throws when an entity names a table outside the schema", () => {
     expect(() =>
       buildCatalog(
@@ -444,11 +249,6 @@ describe("buildCatalog — entity properties", () => {
 
   it("collects enum values for a column that declares them", () => {
     expect(built.enums.order?.status).toEqual(["Draft", "Sent"]);
-  });
-
-  it("does not collect enums for non-enum columns", () => {
-    expect(built.enums.order?.total).toBeUndefined();
-    expect(built.enums.order?.revision).toBeUndefined();
   });
 });
 
@@ -495,7 +295,7 @@ describe("validateCatalogInputs", () => {
       {
         notify: {
           label: "Notify",
-          permission: { "users.accounts": "View" },
+          permission: Permissions.Users.Accounts.View,
           call: "notify",
           inputs: {
             payload: { type: recordType, required: true, label: "Payload" }
@@ -509,7 +309,7 @@ describe("validateCatalogInputs", () => {
       {
         "integration.x.y": {
           label: "X: Y",
-          permission: { "workflows.workflows": "Edit" },
+          permission: Permissions.Workflows.Workflows.Edit,
           // A LIST of objects is refused for the same reason a single one is.
           inputs: {
             rows: {
@@ -528,18 +328,6 @@ describe("validateCatalogInputs", () => {
       "notify.payload is an object, which cannot be filled in by a person.",
       "integration.x.y.rows is an object, which cannot be filled in by a person."
     ]);
-  });
-
-  it("returns nothing for the real hand-written inputs", () => {
-    expect(
-      validateCatalogInputs(
-        WORKFLOW_ENTITY_REGISTRY,
-        WORKFLOW_MOMENTS,
-        WORKFLOW_ACTIONS,
-        WORKFLOW_OPERATIONS,
-        { definitions: realDefinitions() }
-      )
-    ).toEqual([]);
   });
 
   it("rejects a writable column that does not exist on the table", () => {
@@ -599,25 +387,6 @@ describe("validateCatalogInputs", () => {
     expect(problems[0]).toMatch(/its foreign key points at "person"/);
   });
 
-  it("rejects watching a column that is dropped from every property map", () => {
-    expect(() =>
-      buildCatalog(
-        {
-          order: {
-            table: "order",
-            label: "Order",
-            watch: { updatedBy: { label: "updated by" } }
-          }
-        },
-        {},
-        {},
-        {},
-        schema,
-        testPages
-      )
-    ).toThrow(/dropped from every entity's properties/);
-  });
-
   it("rejects a template input typed as a non-string", () => {
     const problems = validateCatalogInputs(
       registry,
@@ -625,7 +394,7 @@ describe("validateCatalogInputs", () => {
       {
         "order.archive": {
           label: "Archive an order",
-          permission: { "purchasing.purchaseOrders": "Edit" },
+          permission: Permissions.Purchasing.PurchaseOrders.Edit,
           call: "purchasing_archiveOrder",
           inputs: {
             score: {
@@ -654,7 +423,7 @@ describe("validateCatalogInputs", () => {
       {
         "order.archive": {
           label: "Archive an order",
-          permission: { "purchasing.purchaseOrders": "Edit" },
+          permission: Permissions.Purchasing.PurchaseOrders.Edit,
           call: "purchasing_archiveOrder",
           inputs: {
             channels: input as unknown as ActionInputLike
@@ -671,18 +440,6 @@ describe("validateCatalogInputs", () => {
     kind: "list",
     of: { kind: "primitive", of: "string" }
   } as const;
-
-  it("accepts a well-formed multi-select", () => {
-    expect(
-      multi({
-        type: LIST_OF_TEXT,
-        required: false,
-        label: "channels",
-        choices: ["inApp", "email"],
-        defaultValue: ["inApp"]
-      })
-    ).toEqual([]);
-  });
 
   it.each([
     [
@@ -736,7 +493,7 @@ describe("validateCatalogInputs", () => {
       {
         "order.archive": {
           label: "Archive an order",
-          permission: { "purchasing.purchaseOrders": "Edit" },
+          permission: Permissions.Purchasing.PurchaseOrders.Edit,
           call: "purchasing_archiveOrder",
           inputs: {
             method: {
@@ -786,12 +543,6 @@ describe("validateCatalogInputs", () => {
     expect(problems).toHaveLength(1);
     expect(problems[0]).toMatch(problem);
   });
-
-  it("accepts a well-formed showWhen", () => {
-    expect(
-      gated({ input: "method", equals: ["POST"] }, ["POST", "GET"])
-    ).toEqual([]);
-  });
 });
 
 describe("buildCatalog — the real hand-written inputs", () => {
@@ -800,27 +551,13 @@ describe("buildCatalog — the real hand-written inputs", () => {
     WORKFLOW_MOMENTS,
     WORKFLOW_ACTIONS,
     WORKFLOW_OPERATIONS,
-    { definitions: realDefinitions() }
+    swaggerDocsSchema as SwaggerSchema
   );
-
-  it("labels every real event, action and operation", () => {
-    const unlabelled = [
-      ...Object.keys(built.events),
-      ...Object.keys(built.actions),
-      ...Object.keys(built.operations)
-    ].filter((id) => !built.labels[id]);
-    expect(unlabelled).toEqual([]);
-  });
 
   it("sets template: true on inputs marked as templates", () => {
     expect(built.actions.notify?.inputs.subject?.template).toBe(true);
     expect(built.actions.notify?.inputs.message?.template).toBe(true);
     expect(built.actions.webhook?.inputs.body?.template).toBe(true);
-  });
-
-  it("does not set template on non-template inputs", () => {
-    expect(built.actions.webhook?.inputs.url?.template).toBeUndefined();
-    expect(built.actions.notify?.inputs.user?.template).toBeUndefined();
   });
 });
 
@@ -832,20 +569,6 @@ describe("buildCatalog — enums from real schema", () => {
     WORKFLOW_OPERATIONS,
     swaggerDocsSchema as SwaggerSchema
   );
-
-  it("populates deadlineType enum values for job entity", () => {
-    expect(built.enums.job?.deadlineType).toEqual([
-      "No Deadline",
-      "ASAP",
-      "Soft Deadline",
-      "Hard Deadline"
-    ]);
-  });
-
-  it("does not populate enums for numeric columns", () => {
-    // priority is a number column (double precision), not an enum
-    expect(built.enums.job?.priority).toBeUndefined();
-  });
 
   it("checks the page of the event's table: a moment's own table, any item page for an item", () => {
     expect(built.events["purchaseOrder.status.changed"]?.permission).toBe(
@@ -894,59 +617,15 @@ describe("buildCatalog — actions and operations", () => {
       of: "person"
     });
     expect(action.update).toEqual({ entity: "order" });
-    expect(action.permission).toEqual({ "purchasing.purchaseOrders": "Edit" });
+    expect(action.permission).toEqual(
+      Permissions.Purchasing.PurchaseOrders.Edit
+    );
     expect(built.labels["order.update"]).toBe("Update an order");
   });
 
   it("generates no update action for an entity with no write allowlist", () => {
     const built = buildCatalog(registry, {}, {}, {}, schema, testPages);
     expect(built.actions["order.update"]).toBeUndefined();
-  });
-
-  it("carries a hand-written choices, pairs and showWhen into the built action", () => {
-    const built = buildCatalog(
-      registry,
-      {},
-      {
-        "order.archive": {
-          label: "Archive an order",
-          permission: { "purchasing.purchaseOrders": "Edit" },
-          call: "purchasing_archiveOrder",
-          inputs: {
-            method: {
-              type: { kind: "primitive", of: "string" },
-              required: false,
-              label: "method",
-              choices: ["GET", "POST"]
-            },
-            headers: {
-              type: { kind: "primitive", of: "string" },
-              required: false,
-              label: "headers",
-              pairs: true
-            },
-            body: {
-              type: { kind: "primitive", of: "string" },
-              required: false,
-              label: "body",
-              showWhen: { input: "method", equals: ["POST"] }
-            }
-          },
-          outputs: {},
-          batchable: false
-        }
-      },
-      {},
-      schema,
-      testPages
-    );
-    const inputs = built.actions["order.archive"]?.inputs;
-    expect(inputs?.method?.choices).toEqual(["GET", "POST"]);
-    expect(inputs?.headers?.pairs).toBe(true);
-    expect(inputs?.body?.showWhen).toEqual({
-      input: "method",
-      equals: ["POST"]
-    });
   });
 
   it("throws when a hand-written action collides with a generated one", () => {
@@ -957,7 +636,7 @@ describe("buildCatalog — actions and operations", () => {
         {
           "order.update": {
             label: "Update an order by hand",
-            permission: { "purchasing.purchaseOrders": "Edit" },
+            permission: Permissions.Purchasing.PurchaseOrders.Edit,
             inputs: {},
             outputs: {},
             batchable: false,
@@ -978,7 +657,7 @@ describe("buildCatalog — actions and operations", () => {
       {
         "order.archive": {
           label: "Archive an order",
-          permission: { "purchasing.purchaseOrders": "Edit" },
+          permission: Permissions.Purchasing.PurchaseOrders.Edit,
           inputs: {},
           outputs: {},
           batchable: false

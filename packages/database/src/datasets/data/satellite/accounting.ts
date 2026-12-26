@@ -362,8 +362,10 @@ export const JOURNAL_ENTRIES: JournalEntrySpec[] = [
   }
 ];
 
-// Credit/Debit Note Issued invoices settle by their memos as zero-cash credit
-// applications, the way applyCreditsToInvoices records them.
+/**
+ * Credit/Debit Note Issued invoices settle by their memos as zero-cash credit
+ * applications, the way applyCreditsToInvoices records them.
+ */
 export const PAYMENTS: PaymentSpec[] = [
   {
     key: "orbsec-ach",
@@ -1074,7 +1076,7 @@ export const PLANNING_GROUPS: PlanningGroupSpec[] = [
  * Government contracting Phase 5b: the A&D cost structure. Fringe on total
  * labor, overhead on direct labor and G&A on total cost input. Administrative
  * salaries are G&A cost and part of the fringe base, so the fringe on them
- * carries into G&A (decision B3). Burden and Actual rates come from the
+ * carries into G&A. Burden and Actual rates come from the
  * period run, which the seed does not run.
  */
 export const INDIRECT_POOLS: IndirectPoolSpec[] = [
@@ -1135,7 +1137,9 @@ export const LABOR_CATEGORIES: LaborCategorySpec[] = [
   }
 ];
 
-// Draft this week, Submitted last week: the timesheet and the approvals queue.
+/**
+ * Draft this week, Submitted last week: the timesheet and the approvals queue.
+ */
 export const TIMESHEET_ENTRIES: TimesheetEntrySpec[] = [
   {
     project: "orbsec-block2",

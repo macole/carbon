@@ -2,21 +2,23 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { Button, cn, HStack, PrefetchLink, VStack } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { LuCirclePlus } from "react-icons/lu";
 import { useNavigate, useParams } from "react-router";
 import { Empty, ItemThumbnail } from "~/components";
+import Money from "~/components/Money";
 import {
   useDateFormatter,
   useOptimisticLocation,
   usePermissions,
-  useRouteData
+  useRouteData,
+  useBaseCurrency
 } from "~/hooks";
+import { isProjectBillingMethod } from "~/modules/sales/sales.models";
 import { path } from "~/utils/path";
-import { isProjectBillingMethod } from "../../sales.models";
 import { useBillingMethodLabels } from "./ContractLineBillingFields";
-import ContractMoney from "./ContractMoney";
 import type { ContractLine, ContractRouteData } from "./types";
 
 /** The contract's lines, one-time first then recurring, as one list like a
@@ -34,7 +36,7 @@ export default function ContractExplorer() {
   const lines = routeData?.lines ?? [];
   const isDraft = contract?.status === "Draft";
   const canAdd =
-    isDraft && permissions.has({ "sales.serviceContracts": "Create" });
+    isDraft && permissions.has(Permissions.Sales.ServiceContracts.Create);
 
   if (!contract) return null;
 
@@ -111,6 +113,7 @@ function ExplorerLine({
   currencyCode: string | null;
   isReplaced: boolean;
 }) {
+  const baseCurrency = useBaseCurrency();
   const { t } = useLingui();
   const location = useOptimisticLocation();
   const { formatDate } = useDateFormatter();
@@ -170,9 +173,9 @@ function ExplorerLine({
               <span className="text-muted-foreground text-xs truncate w-full">
                 <span className="tabular-nums">{Number(line.quantity)}</span>
                 {" × "}
-                <ContractMoney
+                <Money
                   value={line.rate}
-                  currencyCode={currencyCode}
+                  currency={currencyCode ?? baseCurrency}
                   rate
                 />
                 {line.revenueType === "Recurring"

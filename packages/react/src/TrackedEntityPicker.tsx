@@ -4,7 +4,8 @@
 
 "use client";
 
-import { formatDate } from "@carbon/utils";
+import { sortLotsByPickMethod } from "@carbon/database/pick-order";
+import { formatDate } from "@carbon/utils/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useId, useMemo, useState } from "react";
 import {
@@ -47,9 +48,11 @@ export type TrackedEntityOption = {
   createdAt?: string | null;
 };
 
-// Values match the `pickMethodSortMethod` DB enum so a stored pick order can be
-// passed straight to `defaultOrder` with no translation. "Default" = the smart
-// order (expiring soonest first, then oldest).
+/**
+ * Values match the `pickMethodSortMethod` DB enum so a stored pick order can be
+ * passed straight to `defaultOrder` with no translation. "Default" = the smart
+ * order (expiring soonest first, then oldest).
+ */
 export type TrackedEntityPickOrder = "Default" | "FEFO" | "FIFO" | "LIFO";
 
 /**
@@ -120,35 +123,6 @@ function expiryState(
   return "ok";
 }
 
-function sortEntities(
-  entities: TrackedEntityOption[],
-  order: TrackedEntityPickOrder
-): TrackedEntityOption[] {
-  const byExpiry = (a: TrackedEntityOption, b: TrackedEntityOption) => {
-    // nulls last
-    if (!a.expirationDate && !b.expirationDate) return 0;
-    if (!a.expirationDate) return 1;
-    if (!b.expirationDate) return -1;
-    return a.expirationDate.localeCompare(b.expirationDate);
-  };
-  const byCreated =
-    (dir: 1 | -1) => (a: TrackedEntityOption, b: TrackedEntityOption) =>
-      dir * (a.createdAt ?? "").localeCompare(b.createdAt ?? "");
-
-  const copy = [...entities];
-  switch (order) {
-    case "FEFO":
-      return copy.sort((a, b) => byExpiry(a, b) || byCreated(1)(a, b));
-    case "FIFO":
-      return copy.sort(byCreated(1));
-    case "LIFO":
-      return copy.sort(byCreated(-1));
-    default:
-      // Default: expiring soonest first, then oldest first
-      return copy.sort((a, b) => byExpiry(a, b) || byCreated(1)(a, b));
-  }
-}
-
 export function TrackedEntityPicker({
   open = true,
   onClose,
@@ -196,7 +170,7 @@ function TrackedEntityPickerBody({
   const orderOptions = usePickOrderOptions();
 
   const ordered = useMemo(
-    () => sortEntities(entities, order),
+    () => sortLotsByPickMethod(entities, order),
     [entities, order]
   );
 
@@ -327,7 +301,10 @@ function TrackedEntityPickerBody({
                             blocked && "opacity-50"
                           )}
                         >
-                          <VStack spacing={0} className="min-w-0 items-start">
+                          <VStack
+                            spacing={0}
+                            className="min-w-0 items-start [&>*]:max-w-full"
+                          >
                             <p className="text-base font-medium truncate">
                               {e.readableId ?? e.trackedEntityId}
                             </p>

@@ -13,22 +13,26 @@
 // returning need re-surfaces, and Actioned rows are terminal. Failures
 // PROPAGATE to the caller — a run must not report success with stale actions.
 
+import type { WeekStartDay } from "@carbon/database";
 import type { DB } from "@carbon/database/client";
+import { planningActionStatus } from "@carbon/database/lifecycle";
 import { COMMON_SEGMENT, KEY_SEP } from "@carbon/database/mrp-engine";
 import { lockCompanyPlanning } from "@carbon/database/planning-lock";
+import { equals } from "@carbon/database/precision";
 import type {
   GroupPegInput,
   PegPriorityRule,
   WriteGroupPegs
 } from "@carbon/ee/pegging";
 import { getLogger } from "@carbon/logger";
-import { datetime, equals } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { type Kysely, sql } from "kysely";
 import { lastSavedMrpRunStartedAt, newestRunSaves } from "../run-order.ts";
 import { toIsoDate } from "../scheduling/date-utils.ts";
 import { jsonEquals } from "./json-equals.ts";
 import {
   assertPlannedOrdersUnchanged,
+  assertPlanningWeekUnchanged,
   type PlannedOrderSnapshot
 } from "./planned-order-write.ts";
 import type {
@@ -362,6 +366,10 @@ export async function writePlanningActionDiff(
       )
     );
     const valueColumns = sql.join(["id", ...columns].map((c) => sql.id(c)));
+    // The diff's only status patch reopens a dismissed action.
+    const reopens = columns.includes("status")
+      ? sql`AND t."status"::text = ANY(${[...planningActionStatus.from("Open")]}::text[])`
+      : sql``;
 
     for (let i = 0; i < rows.length; i += BATCH_SIZE) {
       const values = sql.join(
@@ -374,6 +382,7 @@ export async function writePlanningActionDiff(
         WHERE t."id" = v."id"
           AND t."companyId" = ${companyId}
           AND t."status" <> 'Actioned'
+          ${reopens}
       `.execute(trx);
     }
   }
@@ -524,6 +533,10 @@ export async function writePlanningActions(
      *  started later has saved since, it writes the actions and this one
      *  writes none (null). */
     runStartedAt?: string;
+    /** The planning week start day the run planned in (`periods` are its
+     *  weeks): when the company's day changed since, the write throws
+     *  `PlanningWeekChangedError` before any read or write. */
+    weekStartDay?: WeekStartDay;
   }
 ): Promise<PlanningActionDiff | null> {
   const { companyId, userId, candidates, periods, pegging } = args;
@@ -543,6 +556,9 @@ export async function writePlanningActions(
         runStartedAt: args.runStartedAt
       });
       return null;
+    }
+    if (args.weekStartDay) {
+      await assertPlanningWeekUnchanged(trx, companyId, args.weekStartDay);
     }
     if (args.plannedOrderSnapshot) {
       await assertPlannedOrdersUnchanged(

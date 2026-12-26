@@ -24,17 +24,27 @@ export const PAGES = [
       "jobOperationParameter",
       "jobOperationStep",
       "jobOperationStepRecord",
+      "jobOperationStepRecordFile",
+      "jobOperationStepResult",
+      "jobOperationStepResultFile",
       "jobOperationStepSlide",
       "jobOperationTool",
       "jobOperationToolStep",
       "jobOperationTrackedEntity",
       "productionEvent",
       "productionQuantity",
+      "productionRecord",
       "rework",
-      "capacityReservation"
+      "capacityReservation",
+      "scrapRequest"
     ],
     readers: ["ability"],
-    paths: ["/x/production/jobs", "/x/job/", "/x/production/time-analysis"]
+    paths: [
+      "/x/production/jobs",
+      "/x/job/",
+      "/x/production/time-analysis",
+      "/x/production/scrap-approvals"
+    ]
   },
   {
     id: "production.batches",
@@ -42,6 +52,17 @@ export const PAGES = [
     maxLevel: "Full",
     tables: ["jobOperationBatch"],
     paths: ["/x/production/batches"]
+  },
+  // Rewrites what a finished unit's history says: its own page, so Edit on Jobs
+  // does not carry it.
+  {
+    id: "production.traceabilityCorrections",
+    label: "Traceability Corrections",
+    maxLevel: "Edit",
+    tables: [],
+    exactReads: true,
+    paths: ["/x/job/$jobId/unit"],
+    alsoNeeds: ["production.jobs"]
   },
   {
     id: "production.unattributedTime",
@@ -136,6 +157,13 @@ export const PAGES = [
     maxLevel: "Full",
     tables: ["procedure", "procedureParameter", "procedureStep"],
     paths: ["/x/production/procedures", "/x/procedure/"]
+  },
+  {
+    id: "production.pauseReasons",
+    label: "Pause Reasons",
+    maxLevel: "Full",
+    tables: ["pauseReason"],
+    paths: ["/x/production/pause-reasons"]
   },
   {
     id: "production.scrapReasons",

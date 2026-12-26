@@ -5,8 +5,8 @@
 import type { Database } from "@carbon/database";
 import type { PostgrestError } from "@supabase/supabase-js";
 import type { z } from "zod";
-import type { jobStatus } from "../production/production.models";
-import type { QuantityEffect } from "../shared/types";
+import type { jobStatus } from "~/modules/production/production.models";
+import type { QuantityEffect } from "~/modules/shared/types";
 import type {
   getCustomer,
   getCustomerBankAccounts,
@@ -41,7 +41,6 @@ import type {
   QuoteLinePriceSource
 } from "./sales.utils";
 
-// Pricing types
 export type MatchedRule = {
   id: string;
   name: string;
@@ -133,10 +132,12 @@ export type PriceTraceStep = {
   label?: string;
 };
 
-// One quantity break of a quote line: `trace` is how its price was reached
-// (stored with the price; null for a manual price or one set before traces
-// were recorded), `currentTrace` what today's rules would produce (null for a
-// manual price).
+/**
+ * One quantity break of a quote line: `trace` is how its price was reached
+ * (stored with the price; null for a manual price or one set before traces
+ * were recorded), `currentTrace` what today's rules would produce (null for a
+ * manual price).
+ */
 export type QuoteLinePriceTrace = {
   quantity: number;
   unitPrice: number;
@@ -229,10 +230,12 @@ export type QuotationMakeMethod = NonNullable<
   Awaited<ReturnType<typeof getQuoteMakeMethod>>["data"]
 >;
 
-// The `X`/`XListItem` pairs below are deliberately separate: `X` is the full
-// view row that detail screens read, `XListItem` is exactly what the list
-// query selects. Defining `X` from the list getter is what broke ~250 call
-// sites when the list selects were narrowed.
+/**
+ * The `X`/`XListItem` pairs below are deliberately separate: `X` is the full
+ * view row that detail screens read, `XListItem` is exactly what the list
+ * query selects. Defining `X` from the list getter is what broke ~250 call
+ * sites when the list selects were narrowed.
+ */
 export type Quotation = Database["public"]["Views"]["quotes"]["Row"];
 
 export type QuotationListItem = NonNullable<

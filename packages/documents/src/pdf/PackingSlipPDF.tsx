@@ -19,7 +19,9 @@ import { DocumentPage } from "./blocks/DocumentPage";
 import type {
   PackingSlipData,
   PackingSlipDocumentType,
-  PackingSlipRentalUnit
+  PackingSlipItemFacts,
+  PackingSlipRentalUnit,
+  PackingSlipTrackedEntity
 } from "./blocks/packingSlip";
 import {
   buildPackingSlipVars,
@@ -40,7 +42,9 @@ interface PackingSlipProps extends PDF {
   paymentTerm: { id: string; name: string };
   shippingMethod: { id: string; name: string };
   terms: JSONContent;
-  trackedEntities: Database["public"]["Tables"]["trackedEntity"]["Row"][];
+  trackedEntitiesByLine: Record<string, PackingSlipTrackedEntity[]>;
+  /** What a line prints about its item, keyed by item id. */
+  itemFacts?: Record<string, PackingSlipItemFacts>;
   rentalUnits?: PackingSlipRentalUnit[];
   thumbnails?: Record<string, string | null>;
   template?: DocumentTemplate | null;
@@ -66,8 +70,9 @@ const PackingSlipPDF = ({
   paymentTerm,
   shippingMethod,
   documentType = "packingSlip",
-  locale,
-  trackedEntities,
+  formats,
+  trackedEntitiesByLine,
+  itemFacts,
   rentalUnits,
   thumbnails,
   template,
@@ -89,7 +94,7 @@ const PackingSlipPDF = ({
       shippingMethod,
       paymentTerm,
       company,
-      locale
+      formats
     })
   );
   const chrome = documentChrome({
@@ -119,7 +124,7 @@ const PackingSlipPDF = ({
     documentTitle,
     documentNumber,
     company,
-    locale,
+    formats,
     customer,
     customerReference,
     documentType,
@@ -131,7 +136,8 @@ const PackingSlipPDF = ({
     paymentTerm,
     shippingMethod,
     terms,
-    trackedEntities,
+    trackedEntitiesByLine,
+    itemFacts,
     rentalUnits,
     thumbnails,
     theme,

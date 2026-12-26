@@ -3,8 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { Status } from "@carbon/react";
-import { SUPPLIER_QUOTE_STATUS_COLOR_MAP } from "@carbon/utils";
-import type { supplierQuoteStatusType } from "../../purchasing.models";
+import { SUPPLIER_QUOTE_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
+import type { supplierQuoteStatusType } from "~/modules/purchasing/purchasing.models";
 
 type SupplierQuoteStatusProps = {
   status?: (typeof supplierQuoteStatusType)[number] | null;

@@ -6,9 +6,11 @@ import { error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { flags } from "@carbon/env/flags.server";
 import { useRouteDialog } from "@carbon/react";
-import { isInternalEmail, redirect } from "@carbon/utils";
+import { isInternalEmail } from "@carbon/utils/const";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
@@ -19,9 +21,10 @@ import {
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, email } = await authorize(request, {
-    "settings.companies": "View"
-  });
+  const { client, companyId, email } = await authorize(
+    request,
+    Permissions.Settings.Companies.View
+  );
 
   // Multi-company management: Carbon staff, and the companies the
   // `multi-company-management` flag turns it on for.
@@ -47,9 +50,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { companyGroupId, companyId, email } = await authorize(request, {
-    "settings.companies": "Full"
-  });
+  const { companyGroupId, companyId, email } = await authorize(
+    request,
+    Permissions.Settings.Companies.Full
+  );
 
   // Multi-company management: Carbon staff, and the companies the
   // `multi-company-management` flag turns it on for.

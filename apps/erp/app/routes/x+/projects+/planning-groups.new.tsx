@@ -5,11 +5,12 @@
 import { assertIsPost, error, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { requireFeature } from "@carbon/ee/plan.server";
 import { validationError, validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data, useLoaderData } from "react-router";
 import { planningGroupValidator } from "~/modules/projects/projects.models";
@@ -20,13 +21,13 @@ import { path } from "~/utils/path";
 const logger = getLogger("erp", "planning-group-new");
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await authorize(request, {
-    "projects.planningGroups": "Create"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Projects.PlanningGroups.Create
+  );
 
   await requireFeature({
     request,
-    client,
     companyId,
     feature: "PLANNING_GROUPS",
     redirectTo: path.to.planningGroups

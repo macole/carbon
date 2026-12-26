@@ -2,19 +2,8 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { afterAll, describe, expect, it, vi } from "vitest";
-
-// Import-safety only: the module builds a Supabase client and a Redis
-// connection at import.
-vi.hoisted(() => {
-  vi.stubEnv("SUPABASE_URL", "http://supabase.test");
-  vi.stubEnv("SUPABASE_ANON_KEY", "anon-key");
-});
-vi.mock("@carbon/kv", () => ({ redis: {} }));
-
-afterAll(() => vi.unstubAllEnvs());
-
-import { planIdFromCache } from "./company.server";
+import { describe, expect, it } from "vitest";
+import { planIdFromCache, toPlanRead } from "./company.server";
 
 describe("planIdFromCache", () => {
   it("returns a cached plan id", () => {
@@ -22,11 +11,27 @@ describe("planIdFromCache", () => {
   });
 
   // Companies with no plan row were re-read from the database on every request.
-  it("treats an empty string as a cached missing row, not a miss", () => {
-    expect(planIdFromCache("")).toBeNull();
-  });
-
   it("treats an unset key, or Redis being down, as a miss", () => {
     expect(planIdFromCache(null)).toBeUndefined();
+  });
+});
+
+describe("toPlanRead", () => {
+  it("reads the plan, and a company with no row has none", () => {
+    expect(toPlanRead({ data: { planId: "BUSINESS" }, error: null })).toEqual({
+      ok: true,
+      planId: "BUSINESS"
+    });
+    expect(toPlanRead({ data: null, error: null })).toEqual({
+      ok: true,
+      planId: null
+    });
+  });
+
+  // "No plan" would gate the company; a failed read must say it failed.
+  it("says the read failed", () => {
+    expect(toPlanRead({ data: null, error: { message: "down" } })).toEqual({
+      ok: false
+    });
   });
 });

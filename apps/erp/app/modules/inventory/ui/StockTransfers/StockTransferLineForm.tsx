@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import { useAction } from "@carbon/query";
 import {
@@ -16,6 +17,7 @@ import {
   toast,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { useParams } from "react-router";
@@ -109,8 +111,8 @@ const StockTransferLineForm = ({
   const isDisabled =
     isLocked ||
     (isEditing
-      ? !permissions.has({ "inventory.stockTransfers": "Edit" })
-      : !permissions.has({ "inventory.stockTransfers": "Create" }));
+      ? !permissions.has(Permissions.Inventory.StockTransfers.Edit)
+      : !permissions.has(Permissions.Inventory.StockTransfers.Create));
 
   return (
     <ModalDrawerProvider type={type}>
@@ -122,6 +124,7 @@ const StockTransferLineForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "stockTransfer.line")}
             validator={stockTransferLineValidator}
             method="post"
             action={

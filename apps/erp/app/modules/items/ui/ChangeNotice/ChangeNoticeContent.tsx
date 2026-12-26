@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import type { JSONContent } from "@carbon/react";
 import {
   Card,
@@ -18,12 +19,14 @@ import { useFetcher } from "react-router";
 import { useImageUpload, usePermissions } from "~/hooks";
 import { path } from "~/utils/path";
 
-// The two rich-text columns on the changeOrder header (reasonForChange +
-// description). Both are stored as JSON and read/written the same way; the
-// debounced writer posts to $id.content so the engineering lock is enforced
-// server-side (a direct supabase write had no such gate). Rendered as full Cards
-// on the top-level CO detail route; `embedded` drops the Card chrome for callers
-// that supply their own frame.
+/**
+ * The two rich-text columns on the changeOrder header (reasonForChange +
+ * description). Both are stored as JSON and read/written the same way; the
+ * debounced writer posts to $id.content so the engineering lock is enforced
+ * server-side (a direct supabase write had no such gate). Rendered as full Cards
+ * on the top-level CO detail route; `embedded` drops the Card chrome for callers
+ * that supply their own frame.
+ */
 export function ChangeNoticeContentSection({
   id,
   title,
@@ -60,7 +63,7 @@ export function ChangeNoticeContentSection({
   );
 
   const body =
-    permissions.has({ "parts.changeNotices": "Edit" }) && !isDisabled ? (
+    permissions.has(Permissions.Parts.ChangeNotices.Edit) && !isDisabled ? (
       <Editor
         label={title}
         className="[&_.ProseMirror]:text-sm"

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Alert,
@@ -18,7 +19,8 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { LuInfo } from "react-icons/lu";
 import { useFetcher } from "react-router";
@@ -32,9 +34,9 @@ import {
   Number,
   Submit
 } from "~/components/Form";
+import Money from "~/components/Money";
 import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
-import { useCurrencyFormatter } from "~/hooks/useCurrencyFormatter";
-import { fixedAssetCapitalizeValidator } from "../../accounting.models";
+import { fixedAssetCapitalizeValidator } from "~/modules/accounting/accounting.models";
 
 type FixedAssetCapitalizeFormProps = {
   initialValues: z.infer<typeof fixedAssetCapitalizeValidator>;
@@ -61,16 +63,13 @@ const FixedAssetCapitalizeForm = ({
   const permissions = usePermissions();
   const fetcher = useFetcher();
   const { company } = useUser();
-  const currencyFormatter = useCurrencyFormatter({
-    currency: company.baseCurrencyCode
-  });
   const currencyDecimals = useCurrencyDecimals(company.baseCurrencyCode);
   // A unit inventory carries at nothing — made by a job that recorded no
   // production or material, or issued at no cost — takes the cost entered
   // here instead.
   const hasNoCost = cost !== null && cost <= 0;
   // Entering a cost is recosting, which takes accounting update.
-  const canEnterCost = permissions.has({ "accounting.assets": "Edit" });
+  const canEnterCost = permissions.has(Permissions.Accounting.Assets.Edit);
 
   return (
     <ModalDrawerProvider type="modal">
@@ -82,6 +81,7 @@ const FixedAssetCapitalizeForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "fixedAsset.capitalize")}
             validator={fixedAssetCapitalizeValidator}
             method="post"
             fetcher={fetcher}
@@ -108,7 +108,14 @@ const FixedAssetCapitalizeForm = ({
                   </DetailRow>
                   <DetailRow label={t`Cost`}>
                     <span className="tabular-nums">
-                      {cost === null ? "—" : currencyFormatter.format(cost)}
+                      {cost === null ? (
+                        "—"
+                      ) : (
+                        <Money
+                          value={cost}
+                          currency={company.baseCurrencyCode}
+                        />
+                      )}
                     </span>
                   </DetailRow>
                 </div>
@@ -174,7 +181,7 @@ const FixedAssetCapitalizeForm = ({
               <HStack>
                 <Submit
                   isDisabled={
-                    !permissions.has({ "accounting.assets": "Create" }) ||
+                    !permissions.has(Permissions.Accounting.Assets.Create) ||
                     (hasNoCost && !canEnterCost)
                   }
                 >

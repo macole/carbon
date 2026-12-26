@@ -13,15 +13,19 @@ import {
   FormLabel,
   LabelWithHelp
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
-import type { CalendarDate } from "@internationalized/date";
-import { parseDate } from "@internationalized/date";
+import { getTestId } from "@carbon/testing";
+import { DATE_YEAR_RANGE, formatDate } from "@carbon/utils/date";
+import { CalendarDate, parseDate } from "@internationalized/date";
 import { useLocale } from "@react-aria/i18n";
 import { useEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import { useField } from "../hooks";
 import { useFormStateContext } from "../internal/formStateContext";
 import { useInlineField } from "../internal/inlineField";
+
+// Shows a year outside DATE_YEAR_RANGE as invalid while it is typed.
+const defaultMinValue = new CalendarDate(DATE_YEAR_RANGE.min, 1, 1);
+const defaultMaxValue = new CalendarDate(DATE_YEAR_RANGE.max, 12, 31);
 
 const log = getLogger("form");
 
@@ -130,7 +134,11 @@ const DatePicker = ({
   );
 
   return (
-    <FormControl isInvalid={!!error} isRequired={isRequired}>
+    <FormControl
+      data-testid={getTestId("field", name)}
+      isInvalid={!!error}
+      isRequired={isRequired}
+    >
       {label && inlineField.showLabel && (
         <FormLabel
           htmlFor={name}
@@ -143,8 +151,8 @@ const DatePicker = ({
       <DatePickerBase
         value={date}
         isDisabled={isDisabled}
-        minValue={minValue}
-        maxValue={maxValue}
+        minValue={minValue ?? defaultMinValue}
+        maxValue={maxValue ?? defaultMaxValue}
         onChange={handleChange as any}
         inline={inline ? DatePickerPreview : undefined}
         inlinePlaceholder={inlineField.placeholder}

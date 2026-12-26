@@ -2,9 +2,11 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { useAction } from "@carbon/query";
 import {
   Button,
+  DisabledReason,
   DropdownMenuIcon,
   DropdownMenuItem,
   Modal,
@@ -14,13 +16,13 @@ import {
   ModalHeader,
   ModalOverlay,
   ModalTitle,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
   toast,
   useDisclosure
 } from "@carbon/react";
-import { isServiceJobLocked, serviceJobPrimaryAction } from "@carbon/utils";
+import {
+  isServiceJobLocked,
+  serviceJobPrimaryAction
+} from "@carbon/utils/service-job";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useRef } from "react";
 import {
@@ -37,8 +39,20 @@ import {
   LuUndo2
 } from "react-icons/lu";
 import { Link, useParams } from "react-router";
+import {
+  EditDocumentMenuItem,
+  useDocumentEditModal
+} from "~/components/DocumentEditModal";
 import { RecordAction, RecordHeader } from "~/components/Layout/RecordHeader";
 import { usePermissions, useRouteData } from "~/hooks";
+import type { ServiceJobStatusAction } from "~/modules/service/service.models";
+import { SERVICE_JOB_STATUS_TRANSITIONS } from "~/modules/service/service.models";
+import type {
+  ServiceJobDetail,
+  ServiceJobEstimateLine,
+  ServiceJobItem,
+  ServiceJobTime
+} from "~/modules/service/types";
 import type { action as completeAction } from "~/routes/x+/service-job+/$jobId.complete";
 import type { action as estimateReopenAction } from "~/routes/x+/service-job+/$jobId.estimate.reopen";
 import type { action as responseAction } from "~/routes/x+/service-job+/$jobId.estimate.response";
@@ -46,14 +60,6 @@ import type { action as reopenAction } from "~/routes/x+/service-job+/$jobId.reo
 import type { action as statusAction } from "~/routes/x+/service-job+/$jobId.status";
 import type { action as stopClockAction } from "~/routes/x+/service-job+/$jobId.stop-clock";
 import { path } from "~/utils/path";
-import type { ServiceJobStatusAction } from "../../service.models";
-import { SERVICE_JOB_STATUS_TRANSITIONS } from "../../service.models";
-import type {
-  ServiceJobDetail,
-  ServiceJobEstimateLine,
-  ServiceJobItem,
-  ServiceJobTime
-} from "../../types";
 import CoverageBadge from "./CoverageBadge";
 import EstimateSendModal from "./EstimateSendModal";
 import ServiceJobActionModal from "./ServiceJobActionModal";
@@ -75,6 +81,8 @@ const ServiceJobHeader = () => {
   const returnLine = job?.salesReturnOrderLine;
   const returnOrder = returnLine?.salesReturnOrder;
   const hasEstimateLines = (routeData?.estimateLines.length ?? 0) > 0;
+  const hasEstimate = job?.coverage === "Billable" || hasEstimateLines;
+  const documentEdit = useDocumentEditModal("serviceJobEstimate", jobId);
   const time = routeData?.time ?? [];
   const hasRunningClock = time.some(
     (entry) => entry.startTime !== null && entry.endTime === null
@@ -87,7 +95,7 @@ const ServiceJobHeader = () => {
     job?.billingMethod === "Fixed Price" && job?.fixedPrice === null;
 
   const permissions = usePermissions();
-  const canUpdate = permissions.has({ "service.jobs": "Edit" });
+  const canUpdate = permissions.has(Permissions.Service.Jobs.Edit);
   const cancelModal = useDisclosure();
   const sendModal = useDisclosure();
   const completeModal = useDisclosure();
@@ -178,10 +186,12 @@ const ServiceJobHeader = () => {
     !isBusy &&
     (status === "Open" || status === "In Progress" || status === "On Hold");
   const canInvoice =
-    permissions.has({
-      "service.jobs": "Edit",
-      "invoicing.salesInvoices": "Create"
-    }) &&
+    permissions.has(
+      Permissions.all(
+        Permissions.Service.Jobs.Edit,
+        Permissions.Invoicing.SalesInvoices.Create
+      )
+    ) &&
     !isBusy &&
     status === "Completed" &&
     job?.coverage === "Billable";
@@ -258,6 +268,11 @@ const ServiceJobHeader = () => {
           <Trans>Open in MES</Trans>
         </a>
       </DropdownMenuItem>
+      {hasEstimate && documentEdit.canEdit && (
+        <EditDocumentMenuItem onSelect={documentEdit.openEditor}>
+          <Trans>Edit estimate document</Trans>
+        </EditDocumentMenuItem>
+      )}
       <DropdownMenuItem
         disabled={!isAllowed("Hold")}
         onClick={() => submitStatus("Hold")}
@@ -280,20 +295,15 @@ const ServiceJobHeader = () => {
         <Trans>Reopen</Trans>
       </DropdownMenuItem>
       {hasWork ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            {/* A disabled item fires no pointer events: the span does. */}
-            <span tabIndex={0} className="block">
-              <DropdownMenuItem destructive disabled>
-                <DropdownMenuIcon icon={<LuCircleX />} />
-                <Trans>Cancel Job</Trans>
-              </DropdownMenuItem>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent side="left">
-            <Trans>Remove the time entries and return the parts first.</Trans>
-          </TooltipContent>
-        </Tooltip>
+        <DisabledReason
+          className="block"
+          reason={t`Remove the time entries and return the parts first.`}
+        >
+          <DropdownMenuItem destructive disabled>
+            <DropdownMenuIcon icon={<LuCircleX />} />
+            <Trans>Cancel Job</Trans>
+          </DropdownMenuItem>
+        </DisabledReason>
       ) : (
         <DropdownMenuItem
           destructive
@@ -388,7 +398,7 @@ const ServiceJobHeader = () => {
                 </Button>
               </RecordAction>
             )}
-            {(job?.coverage === "Billable" || hasEstimateLines) && (
+            {hasEstimate && (
               <RecordAction slot="icon">
                 <Button
                   leftIcon={<LuEye />}
@@ -549,6 +559,7 @@ const ServiceJobHeader = () => {
           </ModalFooter>
         </ModalContent>
       </Modal>
+      {documentEdit.modal}
     </>
   );
 };

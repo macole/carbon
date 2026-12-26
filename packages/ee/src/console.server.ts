@@ -2,21 +2,19 @@
 // Carbon Enterprise file, licensed only under the Carbon Commercial License
 // (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
 
-import { randomInt } from "node:crypto";
 import type { Database } from "@carbon/database";
 import { readGrants } from "@carbon/database/access-write";
 import type { Kysely, KyselyDatabase } from "@carbon/database/client";
+import { InternalError, type ServiceError } from "@carbon/errors";
 import { getLogger } from "@carbon/logger";
+import { randomDigits } from "@carbon/utils/random";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { sql } from "kysely";
 import { CONSOLE_OPERATOR_GRANTS, consoleOperatorWork } from "./console-grants";
+import { CONSOLE_PIN_LENGTH, isEasyPin } from "./console-pin";
 import { SUBJECT_RULES } from "./permission-grants";
-import {
-  type AccessWriteError,
-  subjectEntitlement,
-  writeAccessGrants
-} from "./permissions.server";
-import { companyHasFeature } from "./plan.server";
+import { subjectEntitlement, writeAccessGrants } from "./permissions.server";
+import { companyFeatureState } from "./plan.server";
 
 const logger = getLogger("ee", "console");
 
@@ -32,8 +30,8 @@ const logger = getLogger("ee", "console");
  * writing it. Every MES path that enters or honours console mode must ask this
  * instead of reading the flag.
  *
- * `true` / `false` are definite answers. `null` means the settings row could
- * not be read: a caller that would ENTER console mode treats it as false
+ * `true` / `false` are definite answers. `null` means the settings row or the
+ * plan could not be read: a caller that would ENTER console mode treats it as false
  * (`!result`), but one that would tear a live console session down must not —
  * a transient read error is not the company switching console mode off.
  *
@@ -63,7 +61,7 @@ export async function isConsoleModeEnabledForCompany(
   }
 
   if (!consoleEnabled) return false;
-  return companyHasFeature(client, companyId, {
+  return companyFeatureState(companyId, {
     feature: SUBJECT_RULES.role.feature
   });
 }
@@ -73,11 +71,16 @@ export async function isConsoleModeEnabledForCompany(
  * `20260926141957_employee-pin`). That table has RLS on with no policies and no
  * API-role privileges, so it is reachable only over the server's direct Kysely
  * connection — never through a Supabase client, which is why these take `db`.
- * The plaintext PIN exists only in the request that creates it: it is
- * generated here, on the server, and shown to the admin once.
+ * The plaintext PIN exists only in the request that sets it: the admin chooses
+ * it (`consolePinSchema`) or it is generated here, and it is shown to the admin
+ * once. A generated PIN is never an easy one (`isEasyPin`). Two people may
+ * have the same PIN: at a console the operator picks their name first.
  */
 export function generateConsolePin(): string {
-  return randomInt(0, 10000).toString().padStart(4, "0");
+  for (;;) {
+    const pin = randomDigits(CONSOLE_PIN_LENGTH);
+    if (!isEasyPin(pin)) return pin;
+  }
 }
 
 export async function setEmployeePin(
@@ -127,6 +130,21 @@ export async function verifyEmployeePin(
   return { hasPin: row?.hasPin === true, valid: row?.valid === true };
 }
 
+/** The employees among `employeeIds` who have a console PIN, in one query. */
+export async function employeesWithPin(
+  db: Kysely<KyselyDatabase>,
+  { companyId, employeeIds }: { companyId: string; employeeIds: string[] }
+): Promise<Set<string>> {
+  if (employeeIds.length === 0) return new Set();
+  const rows = await db
+    .selectFrom("employeePin")
+    .select("employeeId")
+    .where("companyId", "=", companyId)
+    .where("employeeId", "in", employeeIds)
+    .execute();
+  return new Set(rows.map((row) => row.employeeId));
+}
+
 /**
  * Commercial (Enterprise) console / kiosk mode. Enabling it provisions the
  * protected "Console Operator" employee type (MES-only permissions) and a PIN
@@ -145,7 +163,6 @@ export async function verifyEmployeePin(
  * could not be created; console mode is enabled regardless.
  */
 export async function updateConsoleSetting(
-  client: SupabaseClient<Database>,
   db: Kysely<KyselyDatabase>,
   {
     companyId,
@@ -159,20 +176,15 @@ export async function updateConsoleSetting(
     pinUserId?: string;
   }
 ): Promise<{
-  error: AccessWriteError | null;
+  error: ServiceError | null;
   pin: string | null;
   pinError: string | null;
 }> {
-  const unentitled = await subjectEntitlement(client, companyId, "role");
+  const unentitled = await subjectEntitlement(companyId, "role");
   if (unentitled) return { error: unentitled, pin: null, pinError: null };
 
   if (consoleEnabled) {
-    const provisioned = await provisionConsoleOperator(
-      client,
-      db,
-      companyId,
-      actorId
-    );
+    const provisioned = await provisionConsoleOperator(db, companyId, actorId);
     if (provisioned.error) {
       return { error: provisioned.error, pin: null, pinError: null };
     }
@@ -186,11 +198,10 @@ export async function updateConsoleSetting(
       .execute();
   } catch (err) {
     return {
-      error: {
-        code: "internal",
+      error: new InternalError({
         message: "Failed to update console mode",
         cause: err
-      },
+      }),
       pin: null,
       pinError: null
     };
@@ -235,11 +246,10 @@ export async function updateConsoleSetting(
  * for this company only.
  */
 async function provisionConsoleOperator(
-  client: SupabaseClient<Database>,
   db: Kysely<KyselyDatabase>,
   companyId: string,
   actorId: string
-): Promise<{ error: AccessWriteError | null }> {
+): Promise<{ error: ServiceError | null }> {
   let existing: { id: string; grantCount: number } | undefined;
   try {
     const type = await db
@@ -255,18 +265,17 @@ async function provisionConsoleOperator(
     };
   } catch (err) {
     return {
-      error: {
-        code: "internal",
+      error: new InternalError({
         message: "Failed to read the Console Operator type",
         cause: err
-      }
+      })
     };
   }
 
   const work = consoleOperatorWork(existing);
   if (!work) return { error: null };
   const id = existing?.id ?? crypto.randomUUID();
-  return writeAccessGrants(client, db, {
+  return writeAccessGrants(db, {
     companyId,
     subject: { employeeTypeId: id },
     change: { set: CONSOLE_OPERATOR_GRANTS },

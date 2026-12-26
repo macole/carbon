@@ -6,7 +6,7 @@ import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { fetchAllFromTable } from "@carbon/database";
 import { getLogger } from "@carbon/logger";
 import { NotificationEvent } from "@carbon/notifications";
-import { pluckUnique } from "@carbon/utils";
+import { pluckUnique } from "@carbon/utils/arrays";
 import {
   getDayOfWeek,
   now,
@@ -92,9 +92,11 @@ async function isHoliday(
 }
 
 /**
- * Catch up a schedule's preventive-maintenance dispatches: create one for every
- * occurrence that is already due (`nextDueAt` on or before now), then advance
- * `nextDueAt` to the next future occurrence.
+ * Catch up a schedule's preventive-maintenance dispatches: create one for the
+ * latest occurrence that is already due (`nextDueAt` on or before now), then
+ * advance `nextDueAt` to the next future occurrence. A schedule behind by
+ * several occurrences (a past Next Due Date typed on save, or the job down for
+ * days) gets one dispatch, not one per missed occurrence.
  *
  * Catch-up only — it never pre-creates a future occurrence or advances a future
  * `nextDueAt`. A schedule whose next date is still in the future is left exactly
@@ -130,9 +132,13 @@ export async function generateDispatchesForSchedule(args: {
 
   let dispatchesCreated = 0;
 
-  let currentNextDueAt = schedule.nextDueAt
-    ? parseAbsolute(schedule.nextDueAt, timeZone)
-    : advanceByFrequency(currentDateTime, schedule.frequency);
+  let currentNextDueAt = latestDueOccurrence(
+    schedule.nextDueAt
+      ? parseAbsolute(schedule.nextDueAt, timeZone)
+      : advanceByFrequency(currentDateTime, schedule.frequency),
+    currentDateTime,
+    schedule.frequency
+  );
 
   // Create dispatches only for occurrences that are already due (<= now).
   while (currentNextDueAt.compare(currentDateTime) <= 0) {
@@ -363,6 +369,26 @@ export async function generateDispatchesForSchedule(args: {
   return dispatchesCreated;
 }
 
+/**
+ * The last occurrence from `from` that is on or before `now`, or `from` itself
+ * when the next one is already in the future.
+ */
+export function latestDueOccurrence(
+  from: ZonedDateTime,
+  now: ZonedDateTime,
+  frequency: string
+): ZonedDateTime {
+  let latest = from;
+  for (
+    let next = advanceByFrequency(latest, frequency);
+    next.compare(now) <= 0 && next.compare(latest) > 0;
+    next = advanceByFrequency(next, frequency)
+  ) {
+    latest = next;
+  }
+  return latest;
+}
+
 // Advance a date to the next occurrence for a given frequency. `add` clamps
 // month-ends (e.g. Jan 31 + 1 month → Feb 28), unlike a raw Date.
 function advanceByFrequency(
@@ -386,8 +412,7 @@ function advanceByFrequency(
 }
 
 export const dispatchFunction = inngest.createFunction(
-  { id: "dispatch", retries: 2 },
-  { cron: "0 6 * * *" },
+  { id: "dispatch", retries: 2, triggers: { cron: "0 6 * * *" } },
   async ({ step, logger }) => {
     const serviceRole = getCarbonServiceRole();
 
@@ -498,9 +523,9 @@ export const generateMaintenanceForScheduleFunction = inngest.createFunction(
     // overlapping runs can't race to create the same dispatch. Combined with the
     // per-day existence check in generateDispatchesForSchedule, this keeps
     // generation idempotent per occurrence.
-    concurrency: { limit: 1, key: "event.data.scheduleId" }
+    concurrency: { limit: 1, key: "event.data.scheduleId" },
+    triggers: { event: "carbon/generate-maintenance" }
   },
-  { event: "carbon/generate-maintenance" },
   async ({ event, step, logger }) => {
     const { companyId, scheduleId } = event.data;
 

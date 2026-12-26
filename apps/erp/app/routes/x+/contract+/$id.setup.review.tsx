@@ -3,12 +3,13 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { equals } from "@carbon/database/precision";
 import { getLogger } from "@carbon/logger";
-import { equals } from "@carbon/utils";
 import { Plural, Trans } from "@lingui/react/macro";
 import { LuCircleCheck, LuTriangleAlert } from "react-icons/lu";
 import type { LoaderFunctionArgs } from "react-router";
 import { Link, useParams } from "react-router";
+import Money from "~/components/Money";
 import { SetupBody, SetupSection } from "~/components/Setup";
 import { useRouteData } from "~/hooks";
 import type {
@@ -25,7 +26,6 @@ import type {
   ProjectContractReviewData
 } from "~/modules/sales/ui/Contracts";
 import {
-  ContractMoney,
   ContractSummary,
   contractLineName,
   useProjectContractGaps
@@ -34,8 +34,8 @@ import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "contract-setup-review");
 
-/** A project contract's Review step also lists what its setup still lacks
- *  (spec section 5). The reads are best effort: a fact the user may not read
+/** A project contract's Review step also lists what its setup still lacks.
+ * The reads are best effort: a fact the user may not read
  *  (RLS) or that fails to load is unknown, and gives no gap. */
 export async function loader({
   request,
@@ -278,8 +278,8 @@ export default function ContractSetupReviewRoute() {
               >
                 <Trans>
                   {nameOf(lineId)} has{" "}
-                  <ContractMoney value={residual} currencyCode={currencyCode} />{" "}
-                  left to invoice.
+                  <Money value={residual} currency={currencyCode} /> left to
+                  invoice.
                 </Trans>
               </Gap>
             ))}
@@ -290,8 +290,8 @@ export default function ContractSetupReviewRoute() {
               >
                 <Trans>
                   {nameOf(lineId)} has{" "}
-                  <ContractMoney value={residual} currencyCode={currencyCode} />{" "}
-                  left to recognize.
+                  <Money value={residual} currency={currencyCode} /> left to
+                  recognize.
                 </Trans>
               </Gap>
             ))}
@@ -364,7 +364,7 @@ function ProjectGap({
     case "costTreatment":
       return (
         <Gap to={path.to.project(gap.projectId)}>
-          <Trans>The project's cost treatment is not Contract.</Trans>
+          <Trans>The project's cost treatment is not Contract WIP.</Trans>
         </Gap>
       );
     case "currency":
@@ -381,8 +381,8 @@ function ProjectGap({
         <Gap to={path.to.contractSetup(contractId, "invoicing")}>
           <Trans>
             The billing events of {nameOf(gap.lineId)} have{" "}
-            <ContractMoney value={gap.residual} currencyCode={currencyCode} />{" "}
-            left to invoice.
+            <Money value={gap.residual} currency={currencyCode} /> left to
+            invoice.
           </Trans>
         </Gap>
       );

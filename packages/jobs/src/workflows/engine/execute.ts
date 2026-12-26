@@ -6,7 +6,6 @@ import type { ExpandedClaims } from "@carbon/database/access";
 import {
   batchCandidates,
   buildCatalogOverlay,
-  type CustomFieldDef,
   createWorkflowCatalog,
   eventGate,
   executorFor,
@@ -25,9 +24,12 @@ import {
   type WorkflowDefinition,
   type WorkflowNode
 } from "@carbon/ee/workflows";
-import { workflowsEnabledForCompany } from "@carbon/ee/workflows.server";
+import {
+  readWorkflowCustomFields,
+  workflowsEnabledForCompany
+} from "@carbon/ee/workflows.server";
 import { NotificationEvent } from "@carbon/notifications";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { NonRetriableError } from "inngest";
 import { getJobDatabaseClient, type JobDatabase } from "../../db";
 import { buildNotificationLink } from "../../inngest/functions/notifications/content";
@@ -39,8 +41,13 @@ import {
   type RunLedger,
   settleStep
 } from "./ledger";
-import { createEntityLoader, type EntityCache, triggerOutputs } from "./loader";
-import { claimRun, finishRun, loadRunContext } from "./log";
+import {
+  createEntityLoader,
+  type EntityCache,
+  invalidateActionRecord,
+  triggerOutputs
+} from "./loader";
+import { claimRun, finishRun, loadRunContext, type RunContext } from "./log";
 import { getOwnerClient, ownerRefusal, readOwnerPermissions } from "./owner";
 import {
   advance,
@@ -100,7 +107,50 @@ export function createDatabaseLedger(
   };
 }
 
-interface StepOutcome {
+/** Who a walk acts as, and what its steps may read and do as them. */
+interface WalkOwner {
+  permissions(): Promise<ExpandedClaims | null>;
+  /** A fresh owner connection for one step: its reads and its actions. */
+  forStep(
+    cache: EntityCache,
+    permissions: ExpandedClaims
+  ): Promise<Pick<RuntimeContext, "loader" | "services">>;
+}
+
+/** The workflow's owner, with the real actions. */
+function workflowOwner(
+  payload: RunPayload,
+  companyGroupId: string,
+  catalog: WorkflowCatalog
+): WalkOwner {
+  const client = () => getOwnerClient(payload.ownerId, payload.runId);
+  return {
+    permissions: async () =>
+      readOwnerPermissions(await client(), payload.ownerId, payload.companyId),
+    forStep: async (cache, permissions) => {
+      const ownerClient = await client();
+      return {
+        loader: createEntityLoader({
+          client: ownerClient,
+          companyId: payload.companyId,
+          cache
+        }),
+        services: createWorkflowServices({
+          client: ownerClient,
+          catalog,
+          companyId: payload.companyId,
+          companyGroupId,
+          ownerId: payload.ownerId,
+          permissions,
+          runId: payload.runId,
+          workflowId: payload.workflowId
+        })
+      };
+    }
+  };
+}
+
+export interface StepOutcome {
   status: NodeResult["status"];
   handle: string | null;
   outputs: Record<string, RuntimeValue> | null;
@@ -122,7 +172,7 @@ interface NodeArgs {
   permissions: ExpandedClaims;
   catalog: WorkflowCatalog;
   cache: EntityCache;
-  companyGroupId: string;
+  owner: WalkOwner;
   /** The item a batched node is on; unset outside a batch. */
   item?: RuntimeValue;
   record?: (key: string, value: RuntimeValue) => void;
@@ -130,12 +180,12 @@ interface NodeArgs {
 
 // A fresh five-minute connection per step, always tagged with the run.
 async function contextFor(args: NodeArgs): Promise<RuntimeContext> {
-  const { payload, catalog, cache } = args;
-  const client = await getOwnerClient(payload.ownerId, payload.runId);
+  const { payload, catalog, cache, owner } = args;
+  const { loader, services } = await owner.forStep(cache, args.permissions);
 
   return {
     catalog,
-    loader: createEntityLoader({ client, companyId: payload.companyId, cache }),
+    loader,
     outputs: args.outputs,
     // The one place a workflow value becomes a URL. `/api/link` performs the company
     // switch before redirecting, so a recipient whose active company differs still
@@ -151,16 +201,7 @@ async function contextFor(args: NodeArgs): Promise<RuntimeContext> {
       ),
     ...(args.item === undefined ? {} : { item: args.item }),
     ...(args.record === undefined ? {} : { record: args.record }),
-    services: createWorkflowServices({
-      client,
-      catalog,
-      companyId: payload.companyId,
-      companyGroupId: args.companyGroupId,
-      ownerId: payload.ownerId,
-      permissions: args.permissions,
-      runId: payload.runId,
-      workflowId: payload.workflowId
-    })
+    services
   };
 }
 
@@ -223,6 +264,7 @@ async function recordStep(
 
   await ledger.settleStep({
     stepRunId: claim.stepRunId,
+    nodeType: node.type,
     status: result.status,
     statusReason:
       result.status === "Skipped"
@@ -285,6 +327,43 @@ function batchSummary(ran: number, dropped: number, failed: number): string {
   return `${parts.join("; ")}.`;
 }
 
+/**
+ * A batched node's one result from its items': the items that succeeded, in
+ * item order, as the action's first declared output (what the rest of the
+ * graph reads). It is where a dropped or failed item is visible, and its
+ * handle is what the walk follows.
+ */
+export function batchAggregate(args: {
+  results: StepOutcome[];
+  dropped: number;
+  action: ReturnType<WorkflowCatalog["getAction"]>;
+}): { aggregate: NodeResult; failed: number; summary: string } {
+  const { results } = args;
+  const succeeded = results.filter((one) => one.status === "Succeeded");
+  const failed = results.filter((one) => one.status === "Failed").length;
+  const summary = batchSummary(results.length, args.dropped, failed);
+
+  const [name, type] = Object.entries(args.action?.outputs ?? {})[0] ?? [];
+  const outputs =
+    name === undefined || type === undefined || type.kind === "list"
+      ? {}
+      : {
+          [name]: listValue(
+            type,
+            succeeded.flatMap((one) => {
+              const value = one.outputs?.[name];
+              return value === undefined ? [] : [value];
+            })
+          ).value
+        };
+
+  const aggregate: NodeResult =
+    succeeded.length === 0
+      ? { status: "Failed", error: summary, handle: FAILURE_HANDLE }
+      : { status: "Succeeded", outputs, handle: SUCCESS_HANDLE, summary };
+  return { aggregate, failed, summary };
+}
+
 /** One durable step per item, then one aggregated outcome for the walk. */
 async function runBatchedNode(
   step: EngineStep,
@@ -321,35 +400,14 @@ async function runBatchedNode(
     );
   }
 
-  const succeeded = results.filter((one) => one.status === "Succeeded");
-  const failed = results.filter((one) => one.status === "Failed").length;
-  const summary = batchSummary(results.length, plan.dropped, failed);
-
-  // The action's first declared output is what the rest of the graph reads.
-  const action =
-    node.type === "action"
-      ? args.catalog.getAction(node.data.action)
-      : undefined;
-  const [name, type] = Object.entries(action?.outputs ?? {})[0] ?? [];
-  const outputs =
-    name === undefined || type === undefined || type.kind === "list"
-      ? {}
-      : {
-          [name]: listValue(
-            type,
-            succeeded.flatMap((one) => {
-              const value = one.outputs?.[name];
-              return value === undefined ? [] : [value];
-            })
-          ).value
-        };
-
-  // One more row for the whole node: it is where a dropped or failed item is
-  // visible, and its handle is what the walk follows.
-  const aggregate: NodeResult =
-    succeeded.length === 0
-      ? { status: "Failed", error: summary, handle: FAILURE_HANDLE }
-      : { status: "Succeeded", outputs, handle: SUCCESS_HANDLE, summary };
+  const { aggregate, failed, summary } = batchAggregate({
+    results,
+    dropped: plan.dropped,
+    action:
+      node.type === "action"
+        ? args.catalog.getAction(node.data.action)
+        : undefined
+  });
 
   const outcome = await step.run(`node:${node.id}`, () =>
     recordStep(args, "", async () => aggregate)
@@ -363,6 +421,62 @@ async function runBatchedNode(
     failedItems: failed,
     error: outcome.error ?? (failed > 0 ? summary : null)
   };
+}
+
+/**
+ * How a walked run ends: Failed when a step or a batch item failed, the step
+ * cap was hit, or a step was left open. The cap is about the run as a whole,
+ * so it outranks any one step; otherwise the run says the first failure's
+ * reason, so the run page never reads "Failed at <step>." with the reason
+ * unread in the step row.
+ */
+export function runSettlement(args: {
+  failed: boolean;
+  capped: boolean;
+  interrupted: number;
+  firstError: string | null;
+}): { status: "Succeeded" | "Failed"; error: string | null } {
+  const { failed, capped, interrupted, firstError } = args;
+  const status =
+    failed || capped || interrupted > 0
+      ? ("Failed" as const)
+      : ("Succeeded" as const);
+  const error = capped
+    ? TOO_MANY_STEPS
+    : (firstError ?? (interrupted > 0 ? INTERRUPTED : null));
+  return { status, error };
+}
+
+/** What a queued run walks, or how it settles without walking anything. */
+export function startDecision(
+  context: RunContext,
+  entitled: boolean
+):
+  | { start: true; definition: WorkflowDefinition }
+  | { start: false; status: "Skipped"; statusReason: string }
+  | { start: false; status: "Failed"; error: string } {
+  const skip = (statusReason: string) => ({
+    start: false as const,
+    status: "Skipped" as const,
+    statusReason
+  });
+
+  // Commercial gate (DEGRADE, not throw): a run executes on a background event,
+  // bypassing the route-level `requireFeature`, so the lock is re-checked here.
+  // A queued run for a non-entitled company settles Skipped rather than firing.
+  if (!entitled) return skip(NOT_ENTITLED);
+
+  if (context.publishedVersionId === null) return skip(UNPUBLISHED);
+
+  // The run executes as the owner, so only the version the owner published may run.
+  if (context.publishedVersionId !== context.run.workflowVersionId) {
+    return skip(VERSION_NOT_PUBLISHED);
+  }
+
+  const read = readWorkflowVersion(context.version);
+  return read.ok
+    ? { start: true, definition: read.definition }
+    : { start: false, status: "Failed", error: read.message };
 }
 
 export async function executeWorkflowRun(params: {
@@ -381,53 +495,19 @@ export async function executeWorkflowRun(params: {
 
     const startedAt = datetime.timestamp();
 
-    // Commercial gate (DEGRADE, not throw): a run executes on a background event,
-    // bypassing the route-level `requireFeature`, so the lock is re-checked here.
-    // A queued run for a non-entitled company settles Skipped rather than firing.
-    if (!(await workflowsEnabledForCompany(payload.companyId))) {
+    const decision = startDecision(
+      context,
+      await workflowsEnabledForCompany(payload.companyId)
+    );
+    if (!decision.start) {
+      const { start: _, ...settled } = decision;
       await finishRun(db, {
         runId: payload.runId,
         companyId: payload.companyId,
-        status: "Skipped",
-        statusReason: NOT_ENTITLED,
+        ...settled,
         startedAt
       });
-      return { settled: "Skipped" as const };
-    }
-
-    if (context.publishedVersionId === null) {
-      await finishRun(db, {
-        runId: payload.runId,
-        companyId: payload.companyId,
-        status: "Skipped",
-        statusReason: UNPUBLISHED,
-        startedAt
-      });
-      return { settled: "Skipped" as const };
-    }
-
-    // The run executes as the owner, so only the version the owner published may run.
-    if (context.publishedVersionId !== context.run.workflowVersionId) {
-      await finishRun(db, {
-        runId: payload.runId,
-        companyId: payload.companyId,
-        status: "Skipped",
-        statusReason: VERSION_NOT_PUBLISHED,
-        startedAt
-      });
-      return { settled: "Skipped" as const };
-    }
-
-    const read = readWorkflowVersion(context.version);
-    if (!read.ok) {
-      await finishRun(db, {
-        runId: payload.runId,
-        companyId: payload.companyId,
-        status: "Failed",
-        error: read.message,
-        startedAt
-      });
-      return { settled: "Failed" as const };
+      return { settled: decision.status };
     }
 
     // The atomic double-delivery guard: only a Queued row flips to Running.
@@ -437,7 +517,7 @@ export async function executeWorkflowRun(params: {
 
     return {
       settled: null,
-      definition: read.definition,
+      definition: decision.definition,
       startedAt,
       // Read once per run: every create action needs it, no node can change it.
       companyGroupId: context.companyGroupId
@@ -456,21 +536,10 @@ export async function executeWorkflowRun(params: {
   // transient read failure retries without redoing the run claim above.
   const customFields = await step.run("custom-fields", async () => {
     const client = await getOwnerClient(payload.ownerId, payload.runId);
-    const { data, error } = await client
-      .from("customField")
-      .select("table, id, name, dataTypeId, listOptions, active")
-      .eq("companyId", payload.companyId)
-      .eq("active", true);
-    // A refused read is an empty set under RLS, not an error, so an error here is transient
-    // and worth the retry — swallowing it would silently run against the shipped catalog.
-    if (error)
-      throw new Error(`Could not read custom fields: ${error.message}`);
-    return data ?? [];
+    return readWorkflowCustomFields(client, payload.companyId);
   });
 
-  const catalog = createWorkflowCatalog(
-    buildCatalogOverlay(customFields as CustomFieldDef[])
-  );
+  const catalog = createWorkflowCatalog(buildCatalogOverlay(customFields));
 
   const ledger = createDatabaseLedger(getJobDatabaseClient(), {
     runId: payload.runId,
@@ -521,6 +590,7 @@ export async function walkWorkflow(params: {
     logger,
     triggerNodeId
   } = params;
+  const owner = workflowOwner(payload, companyGroupId, catalog);
 
   const granted = await step.run("permissions", async () => {
     const refuse = async (error: string) => {
@@ -528,12 +598,7 @@ export async function walkWorkflow(params: {
       return { ok: false as const, error };
     };
 
-    const client = await getOwnerClient(payload.ownerId, payload.runId);
-    const permissions = await readOwnerPermissions(
-      client,
-      payload.ownerId,
-      payload.companyId
-    );
+    const permissions = await owner.permissions();
     if (permissions === null) return refuse(NO_PERMISSIONS);
 
     // Checked explicitly as well as by RLS: RLS alone returns zero rows, which
@@ -584,6 +649,7 @@ export async function walkWorkflow(params: {
       if (!claim.claimed) return null;
       await ledger.settleStep({
         stepRunId: claim.stepRunId,
+        nodeType: trigger.type,
         status: "Succeeded",
         output: outputs[trigger.id] ?? {},
         startedAt: claimedAt
@@ -627,7 +693,7 @@ export async function walkWorkflow(params: {
       permissions: granted.permissions,
       catalog,
       cache,
-      companyGroupId
+      owner
     };
 
     const plan = await resolveBatchItems(args);
@@ -643,27 +709,25 @@ export async function walkWorkflow(params: {
       failed = true;
       if (firstError === null && outcome.error) firstError = outcome.error;
     }
-    if (outcome.outputs !== null) outputs[nodeId] = outcome.outputs;
+    if (outcome.outputs !== null) {
+      if (node.type === "action")
+        invalidateActionRecord(cache, outcome.outputs.record);
+      outputs[nodeId] = outcome.outputs;
+    }
     advance(state, definition, nodeId, outcome.handle);
   }
 
   const finished = await step.run("finish", async () => {
     const interrupted = await ledger.failInterruptedSteps();
-    const settled =
-      failed || capped || interrupted > 0
-        ? ("Failed" as const)
-        : ("Succeeded" as const);
-    // The cap is about the run as a whole, so it outranks any one step. Otherwise
-    // the run reports what actually broke: `error` was hard-coded null here, so
-    // every ordinary failure — the common case — reached the run page as "Failed
-    // at <step>." with the reason sitting unread in the step row.
-    // `finishRun` redacts and caps it as `settleStep` does the step row's.
-    const error = capped
-      ? TOO_MANY_STEPS
-      : (firstError ?? (interrupted > 0 ? INTERRUPTED : null));
-
-    await ledger.finishRun({ status: settled, error, startedAt });
-    return { status: settled, error };
+    const { status, error } = runSettlement({
+      failed,
+      capped,
+      interrupted,
+      firstError
+    });
+    // `finishRun` redacts and caps the error as `settleStep` does the step row's.
+    await ledger.finishRun({ status, error, startedAt });
+    return { status, error };
   });
 
   logger.info("Workflow run finished", {

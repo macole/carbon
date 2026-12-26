@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import { toastServiceError, useAction } from "@carbon/query";
 import {
   DropdownMenuContent,
@@ -15,7 +16,7 @@ import {
   Status,
   toast
 } from "@carbon/react";
-import { BATCH_STATUS_COLOR_MAP } from "@carbon/utils";
+import { BATCH_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
 import { plural } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -43,6 +44,11 @@ import {
 } from "~/hooks/useBulkAction";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import { useDrawerItem } from "~/hooks/useDrawerItem";
+import {
+  isBatchDissolvable,
+  isBatchReleasable
+} from "~/modules/production/production.models";
+import type { JobOperationBatch } from "~/modules/production/types";
 import type { action as releaseBatchesAction } from "~/routes/x+/production+/batches.release";
 import {
   bulkSelectionBody,
@@ -50,8 +56,6 @@ import {
 } from "~/utils/bulk-selection";
 import { path } from "~/utils/path";
 import { ALL_MATCHING_RELEASE_LIMIT } from "~/utils/table-jobs";
-import { isBatchDissolvable, isBatchReleasable } from "../../production.models";
-import type { JobOperationBatch } from "../../types";
 import { BATCH_LIST_EXPORT_VALUES } from "./batch-list-export";
 import { BatchReleaseModal } from "./BatchReleaseModal";
 import { useBatchRelease } from "./useBatchRelease";
@@ -69,12 +73,14 @@ const BATCH_STATUSES = [
   "Completed"
 ] as const;
 
-// The ONE status → badge map for batches: the list, its filter options, and the
-// detail drawer all render through it. Colors come from the shared
-// BATCH_STATUS_COLOR_MAP (same source-of-truth convention as JobStatus), so a
-// batch reads with the same color language as the jobs it dispatches. The stored
-// `Active` value is DISPLAYED as "Released" (exactly like jobs display `Ready` as
-// "Released"); `Planned` is the pre-floor state — composed, not yet dispatched.
+/**
+ * The ONE status → badge map for batches: the list, its filter options, and the
+ * detail drawer all render through it. Colors come from the shared
+ * BATCH_STATUS_COLOR_MAP (same source-of-truth convention as JobStatus), so a
+ * batch reads with the same color language as the jobs it dispatches. The stored
+ * `Active` value is DISPLAYED as "Released" (exactly like jobs display `Ready` as
+ * "Released"); `Planned` is the pre-floor state — composed, not yet dispatched.
+ */
 export function BatchStatus({ status }: { status: string | null }) {
   if (!status) return null;
   const color =
@@ -120,7 +126,7 @@ const BatchesTable = memo(({ data, count, infinite }: BatchesTableProps) => {
   );
   const permissions = usePermissions();
   const navigate = useNavigate();
-  const canUpdate = permissions.has({ "production.batches": "Edit" });
+  const canUpdate = permissions.has(Permissions.Production.Batches.Edit);
 
   // Release (Planned → Active) / Unrelease (Active → Planned) post to the
   // batching action; a refusal lands in the toast.
@@ -518,7 +524,7 @@ const BatchesTable = memo(({ data, count, infinite }: BatchesTableProps) => {
         count={count}
         infinite={infinite}
         primaryAction={
-          permissions.has({ "production.batches": "Create" }) && (
+          permissions.has(Permissions.Production.Batches.Create) && (
             <New label={t`Batch`} to={path.to.newOperationBatch} />
           )
         }

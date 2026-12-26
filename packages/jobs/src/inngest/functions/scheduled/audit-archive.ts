@@ -9,7 +9,7 @@ import { auditConfig } from "@carbon/database/audit.config";
 import type { AuditLogEntry } from "@carbon/database/audit.types";
 import { getCompanyPrivateBucket } from "@carbon/files";
 import { getLogger } from "@carbon/logger";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { inngest } from "../../client";
 
 const log = getLogger("jobs", "audit-archive");
@@ -133,8 +133,7 @@ async function archiveCompanyLogs(
 }
 
 export const auditArchiveFunction = inngest.createFunction(
-  { id: "audit-log-archive", retries: 2 },
-  { cron: "0 2 * * *" },
+  { id: "audit-log-archive", retries: 2, triggers: { cron: "0 2 * * *" } },
   async ({ step, logger }) => {
     const results = await step.run("archive-audit-logs", async () => {
       const client = getCarbonServiceRole();

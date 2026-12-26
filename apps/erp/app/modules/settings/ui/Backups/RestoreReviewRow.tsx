@@ -6,7 +6,7 @@ import { Button, HStack, VStack } from "@carbon/react";
 import { Plural, Trans } from "@lingui/react/macro";
 import { LuLoaderCircle } from "react-icons/lu";
 import { DateTime } from "~/components";
-import { totalScopeRows } from "../../settings.utils";
+import { totalScopeRows } from "~/modules/settings/settings.utils";
 import { ExcludedRowsInfo } from "./ExcludedRowsInfo";
 
 export type RestoreRun = {
@@ -30,7 +30,7 @@ export type RestoreRun = {
   violationRowsByTable: Array<{ table: string; rows: number }>;
 };
 
-// One row in the "Restored — review" card, branching on the run's status.
+/** One row in the "Restored — review" card, branching on the run's status. */
 export function RestoreReviewRow({
   run,
   onKeep,
@@ -48,7 +48,7 @@ export function RestoreReviewRow({
   const busy = run.status === "running" || run.status === "reverting";
   return (
     <HStack className="w-full justify-between border rounded-lg p-3">
-      <VStack spacing={0} className="min-w-0">
+      <VStack spacing={0} className="min-w-0 [&>*]:max-w-full">
         <span className="text-sm font-medium truncate">
           {run.label ?? <Trans>Restore</Trans>}
         </span>

@@ -5,8 +5,9 @@
 import { error, notFound, useCarbon } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { Button, Heading } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans } from "@lingui/react/macro";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { LuChevronUp } from "react-icons/lu";
@@ -28,9 +29,10 @@ import { getUserDefaults } from "~/modules/users/users.service";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId, api } = await authorize(request, {
-    "inventory.quantities": "View"
-  });
+  const { client, companyId, userId, api } = await authorize(
+    request,
+    Permissions.Inventory.Quantities.View
+  );
 
   const { itemId } = params;
   if (!itemId) throw notFound("itemId not found");
@@ -164,11 +166,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-// The feed keeps the pages it has loaded in state, seeded from the loader. A
-// reload for another location or highlight is a new feed: without the key it
-// kept showing the first one, with the new one's paging cursors. An entry
-// posted while the feed is open is deliberately not a new feed: remounting
-// would drop the older pages already loaded and the scroll position.
+/**
+ * The feed keeps the pages it has loaded in state, seeded from the loader. A
+ * reload for another location or highlight is a new feed: without the key it
+ * kept showing the first one, with the new one's paging cursors. An entry
+ * posted while the feed is open is deliberately not a new feed: remounting
+ * would drop the older pages already loaded and the scroll position.
+ */
 export default function ItemInventoryActivityRoute() {
   const { itemId, locationId, highlightId } = useLoaderData<typeof loader>();
   return (

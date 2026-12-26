@@ -12,20 +12,11 @@ import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { fetchAllByIds, fetchAllRecords } from "@carbon/database";
 import { anyOf } from "@carbon/database/access";
 import { CSV_CONTENT_TYPE, encodeCsvTable } from "@carbon/files/csv";
-import { resolveLanguage } from "@carbon/locale";
+import { createI18n, resolveLanguage } from "@carbon/locale";
 import { getLogger } from "@carbon/logger";
-import { getPreferenceHeaders } from "@carbon/utils";
+import { getPreferenceHeaders } from "@carbon/utils/headers";
 import { parseDate } from "@internationalized/date";
-import { setupI18n } from "@lingui/core";
 import ExcelJS from "exceljs";
-import {
-  type AgingCsvCounterparty,
-  type AgingCsvDocument,
-  type AgingCsvLabels,
-  agingBucketMessages,
-  agingCsvMessages,
-  agingCsvTable
-} from "~/modules/invoicing/invoicing.reports";
 import {
   getAgingParams,
   getAgingUnappliedPayments,
@@ -34,6 +25,14 @@ import {
   getArAging,
   getArOpenByCustomer
 } from "~/modules/invoicing/invoicing.service";
+import {
+  type AgingCsvCounterparty,
+  type AgingCsvDocument,
+  type AgingCsvLabels,
+  agingBucketMessages,
+  agingCsvMessages,
+  agingCsvTable
+} from "~/modules/invoicing/invoicing.utils";
 import { getCatalog, preloadCatalog } from "~/services/lingui";
 
 const logger = getLogger("erp", "reports-aging-export");
@@ -66,9 +65,7 @@ export async function getAgingCsvLabels(
 ): Promise<AgingCsvLabels> {
   const language = resolveLanguage(getPreferenceHeaders(request).locale);
   await preloadCatalog(language);
-  const i18n = setupI18n();
-  i18n.load(language, getCatalog(language));
-  i18n.activate(language);
+  const i18n = createI18n(language, getCatalog(language));
   const translate = i18n._.bind(i18n);
   const bucketMessages = agingBucketMessages(bucketDays);
 

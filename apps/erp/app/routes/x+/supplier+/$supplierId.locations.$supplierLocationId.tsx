@@ -11,19 +11,22 @@ import {
 } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import { useRouteDialog } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useLoaderData, useParams } from "react-router";
 import { supplierLocationValidator } from "~/modules/purchasing/purchasing.models";
-import { updateSupplierLocation } from "~/modules/purchasing/purchasing.service";
 import SupplierLocationForm from "~/modules/purchasing/ui/Supplier/SupplierLocationForm";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "purchasing.suppliers": "View" });
+  const { api } = await authorize(
+    request,
+    Permissions.Purchasing.Suppliers.View
+  );
 
   const { supplierId, supplierLocationId } = params;
   if (!supplierId) throw notFound("supplierId not found");
@@ -49,9 +52,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client } = await authorize(request, {
-    "purchasing.suppliers": "Edit"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Purchasing.Suppliers.Edit
+  );
 
   const { supplierId, supplierLocationId } = params;
   if (!supplierId) throw notFound("supplierId not found");
@@ -71,7 +75,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (addressId === undefined)
     throw badRequest("addressId is undefined in form data");
 
-  const update = await updateSupplierLocation(client, {
+  const update = await api.purchasing.updateSupplierLocation({
     addressId,
     name,
     address,

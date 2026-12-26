@@ -28,7 +28,8 @@ import {
 } from "@carbon/ee/accounting";
 import { validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
-import { getErrorMessage, redirect } from "@carbon/utils";
+import { getErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -46,7 +47,7 @@ import { getActivationCutover } from "~/modules/accounting/accounting.service";
 import {
   mapTrialBalanceAccounts,
   parseTrialBalanceCsv
-} from "~/modules/accounting/trial-balance-csv";
+} from "~/modules/accounting/accounting.utils";
 import {
   ActivationFooter,
   ApplyCarbonButton,

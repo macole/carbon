@@ -28,21 +28,23 @@ import { useParams } from "react-router";
 import {
   Boolean,
   CustomerContact,
-  EmailRecipients,
-  Hidden,
-  SelectControlled
+  Recipients,
+  Hidden
 } from "~/components/Form";
 import { useCompanySettings } from "~/hooks/useCompanySettings";
 import { useIntegrations } from "~/hooks/useIntegrations";
-import { path } from "~/utils/path";
-import { quoteFinalizeValidator } from "../../sales.models";
-import { getQuoteLinePricesByQuoteId, getQuoteLines } from "../../sales.utils";
+import { quoteFinalizeValidator } from "~/modules/sales/sales.models";
+import {
+  getQuoteLinePricesByQuoteId,
+  getQuoteLines
+} from "~/modules/sales/sales.utils";
 import type {
   Quotation,
   QuotationLine,
   QuotationPrice,
   QuotationShipment
-} from "../../types";
+} from "~/modules/sales/types";
+import { path } from "~/utils/path";
 
 type QuotationFinalizeModalProps = {
   open?: boolean;
@@ -233,40 +235,27 @@ const QuotationFinalizeBody = ({
               </Alert>
             )}
             {canEmail && (
-              <SelectControlled
-                label={t`Send Via`}
-                name="notification"
-                options={[
-                  {
-                    label: "None",
-                    value: "None"
-                  },
-                  {
-                    label: "Email",
-                    value: "Email"
-                  }
-                ]}
+              <Recipients.Send
+                aria-label={t`Send the quote`}
                 value={notificationType}
-                onChange={(t) => {
-                  if (t) setNotificationType(t.value);
-                }}
+                onChange={setNotificationType}
+                options={[
+                  { value: "Email", label: t`Email` },
+                  { value: "None", label: t`Don't send` }
+                ]}
+                hasDefaultCc={defaultCc.length > 0}
+                search={{ customerId: quote?.customerId ?? undefined }}
+                to={
+                  <CustomerContact
+                    name="customerContact"
+                    label=""
+                    aria-label={t`To`}
+                    customer={quote?.customerId ?? undefined}
+                    warnIfNoEmail={notificationType === "Email"}
+                    onMissingEmailChange={setContactMissingEmail}
+                  />
+                }
               />
-            )}
-            {notificationType === "Email" && (
-              <>
-                <CustomerContact
-                  name="customerContact"
-                  customer={quote?.customerId ?? undefined}
-                  warnIfNoEmail
-                  onMissingEmailChange={setContactMissingEmail}
-                />
-                <EmailRecipients
-                  name="cc"
-                  label={t`CC`}
-                  type="employee"
-                  customerId={quote?.customerId ?? undefined}
-                />
-              </>
             )}
             {digitalQuoteEnabled ? (
               <Boolean
@@ -297,7 +286,7 @@ const QuotationFinalizeBody = ({
           </Button>
         </ModalFooter>
       </ValidatedForm>
-      <ruleViolations.ViolationModal />
+      {ruleViolations.violationModal}
     </>
   );
 };

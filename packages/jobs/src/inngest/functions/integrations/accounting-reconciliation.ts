@@ -23,7 +23,7 @@ import {
 } from "@carbon/ee/accounting";
 import { getLogger } from "@carbon/logger";
 /**
- * Weekly reconciliation cron (posting sync, v3 spec §5 / v4 Pillar E) —
+ * Weekly reconciliation cron (posting sync) —
  * presence drift detection plus the per-period × per-account tie-out.
  *
  * Every Monday 03:00 UTC, per active accounting connection (any provider)
@@ -986,8 +986,12 @@ async function storeReconciliationReport(
 }
 
 export const accountingReconciliationFunction = inngest.createFunction(
-  { id: "accounting-reconciliation", retries: 2 },
-  { cron: "0 3 * * 1" }, // Mondays 03:00 UTC
+  {
+    id: "accounting-reconciliation",
+    retries: 2,
+    // Mondays 03:00 UTC
+    triggers: { cron: "0 3 * * 1" }
+  },
   async ({ step }) => {
     const client = getCarbonServiceRole();
 

@@ -5,8 +5,10 @@
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
+import { classify } from "@carbon/database/database-error";
 import { validationError, validator } from "@carbon/form";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data, useLoaderData } from "react-router";
 import { CustomerRentalRateForm } from "~/modules/items/ui/Item";
@@ -18,9 +20,10 @@ import {
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "sales.rentalAgreements": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Sales.RentalAgreements.View
+  );
 
   const { itemId, rateId } = params;
   if (!itemId) throw notFound("itemId not found");
@@ -44,9 +47,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await authorize(request, {
-    "sales.rentalAgreements": "Edit"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    Permissions.Sales.RentalAgreements.Edit
+  );
 
   const { itemId, rateId } = params;
   if (!itemId) throw notFound("itemId not found");
@@ -86,7 +90,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
         request,
         error(
           update.error,
-          update.error.code === "23505"
+          classify(update.error)?.kind === "duplicate"
             ? "This customer already has rental rates for this item"
             : "Failed to update customer rental rates"
         )

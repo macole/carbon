@@ -27,6 +27,7 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useRef, useState } from "react";
 import { LuPlus, LuTriangleAlert } from "react-icons/lu";
@@ -41,17 +42,19 @@ import {
   Submit
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
-import { path } from "~/utils/path";
-import type { SupersessionMode } from "../../items.models";
+import type { SupersessionMode } from "~/modules/items/items.models";
 import {
   itemSupersessionValidator,
   predecessorSupersessionValidator,
   supersessionModeMeta,
   supersessionModes
-} from "../../items.models";
+} from "~/modules/items/items.models";
+import { path } from "~/utils/path";
 
-// Derived lifecycle status shown on the item header (PRD: Active has no badge).
-// Labelled with the mode name so it matches the mode picker exactly.
+/**
+ * Derived lifecycle status shown on the item header (PRD: Active has no badge).
+ * Labelled with the mode name so it matches the mode picker exactly.
+ */
 export function getItemLifecycleStatus(
   mode: SupersessionMode | null | undefined
 ): { label: string; color: "green" | "blue" | "orange" | "red" } | null {
@@ -141,6 +144,7 @@ const ItemSupersessionForm = ({
         method="post"
         validator={itemSupersessionValidator}
         defaultValues={initialValues}
+        data-testid={getTestId("form", "part.supersession")}
       >
         <HStack className="justify-between">
           <CardHeader>

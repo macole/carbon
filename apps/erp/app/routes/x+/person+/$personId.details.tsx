@@ -6,14 +6,15 @@ import { ProfileForm } from "@carbon/account/ui";
 import { error } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { redirect } from "@carbon/utils";
+import { Permissions } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import { useUser } from "~/hooks";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, { "people.employees": "View" });
+  const { api } = await authorize(request, Permissions.People.Employees.View);
 
   const { personId } = params;
   if (!personId) throw new Error("Could not find personId");

@@ -13,8 +13,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type {
   SupplierPartPricing,
   SupplierPriceMap
-} from "../shared/shared.models";
-import { lookupBuyPriceFromMap } from "../shared/shared.utils";
+} from "~/modules/shared/shared.models";
+import { lookupBuyPriceFromMap } from "~/modules/shared/shared.utils";
 
 const logger = getLogger("erp", "items");
 
@@ -28,7 +28,9 @@ export function selectableUnitsOfMeasure<
   return units.filter((unit) => unit.active || unit.value === selected);
 }
 
-// getNextRevision — numeric → +1, A → …→ Z → AA, AA → AB, etc.
+/**
+ * The revision after `maxRevision`: numeric → +1, A → … → Z → AA, AA → AB, and so on.
+ */
 export function getNextRevision(maxRevision: string): string {
   if (/^\d+$/.test(maxRevision)) {
     return (parseInt(maxRevision) + 1).toString();

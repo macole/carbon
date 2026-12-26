@@ -3,9 +3,9 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { Status } from "@carbon/react";
-import { PROJECT_BORROW_STATUS_COLOR_MAP } from "@carbon/utils";
+import { PROJECT_BORROW_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
 import { useLingui } from "@lingui/react/macro";
-import type { ProjectBorrowStatus as Status_ } from "../../projects.models";
+import type { ProjectBorrowStatus as Status_ } from "~/modules/projects/projects.models";
 
 type ProjectBorrowStatusProps = {
   status?: Status_ | null;

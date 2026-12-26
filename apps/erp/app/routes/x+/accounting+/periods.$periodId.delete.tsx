@@ -5,6 +5,7 @@
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
 import {
   Alert,
   AlertDescription,
@@ -18,7 +19,8 @@ import {
   ModalHeader,
   ModalTitle
 } from "@carbon/react";
-import { formatPeriodLabel, redirect } from "@carbon/utils";
+import { formatPeriodLabel } from "@carbon/utils/accounting";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
 import { LuTrash, LuTriangleAlert } from "react-icons/lu";
@@ -34,9 +36,10 @@ export const handle: Handle = {
 };
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { api } = await authorize(request, {
-    "accounting.accountingPeriods": "View"
-  });
+  const { api } = await authorize(
+    request,
+    Permissions.Accounting.AccountingPeriods.View
+  );
 
   const { periodId } = params;
   if (!periodId) throw notFound("periodId not found");
@@ -56,9 +59,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await authorize(request, {
-    "accounting.accountingPeriods": "Full"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    Permissions.Accounting.AccountingPeriods.Full
+  );
 
   const { periodId } = params;
   if (!periodId) throw notFound("periodId not found");

@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { Permissions } from "@carbon/database/access";
 import type { AuditLogEntry } from "@carbon/database/audit.types";
 import { ValidatedForm } from "@carbon/form";
 import {
@@ -42,7 +43,7 @@ import {
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -72,14 +73,10 @@ import {
   TextArea
 } from "~/components/Form";
 import Grid from "~/components/Grid";
-import {
-  useCurrencyDecimals,
-  useCurrencyFormatter,
-  usePermissions,
-  useUser
-} from "~/hooks";
-import { priceOverrideValidator } from "../../sales.models";
-import type { PriceOverrideBreak } from "../../types";
+import Money from "~/components/Money";
+import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
+import { priceOverrideValidator } from "~/modules/sales/sales.models";
+import type { PriceOverrideBreak } from "~/modules/sales/types";
 
 type ScopeType = "customer" | "customerType" | "all";
 
@@ -126,11 +123,11 @@ const PriceOverrideForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.has({ "sales.priceLists": "Edit" })
-    : !permissions.has({ "sales.priceLists": "Create" });
+    ? !permissions.has(Permissions.Sales.PriceLists.Edit)
+    : !permissions.has(Permissions.Sales.PriceLists.Create);
 
   // Early-termination controls — only sales:delete can edit once live.
-  const canTerminate = permissions.has({ "sales.priceLists": "Full" });
+  const canTerminate = permissions.has(Permissions.Sales.PriceLists.Full);
   const lifecycleLocked = isEditing && !canTerminate;
 
   return (
@@ -299,7 +296,6 @@ function PriceBreaks({
 }) {
   const { t } = useLingui();
   // overridePrice is a per-unit RATE (customerItemPriceOverrideBreak), not a settlement amount
-  const formatter = useCurrencyFormatter({ rate: true });
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
 
   const [historyBreakId, setHistoryBreakId] = useState<string | null>(null);
@@ -445,7 +441,13 @@ function PriceBreaks({
       {
         accessorKey: "overridePrice",
         header: t`Override Price`,
-        cell: ({ row }) => formatter.format(row.original.overridePrice)
+        cell: ({ row }) => (
+          <Money
+            value={row.original.overridePrice}
+            currency={baseCurrency}
+            rate
+          />
+        )
       },
       {
         accessorKey: "active",
@@ -480,7 +482,7 @@ function PriceBreaks({
         }
       }
     ],
-    [isDisabled, formatter, t, toggleActive, activeCount, canShowHistory]
+    [isDisabled, t, toggleActive, activeCount, canShowHistory, baseCurrency]
   );
 
   return (

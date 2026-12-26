@@ -11,14 +11,14 @@ import {
   Select,
   ValidatedForm
 } from "@carbon/form";
-import { toSafeHref } from "@carbon/utils";
+import { toSafeHref } from "@carbon/utils/url";
 import { useLingui } from "@lingui/react/macro";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
+import { Enumerable } from "~/components/Enumerable";
+import LinkValue from "~/components/LinkValue";
 import { useCustomFieldsSchema } from "~/hooks/useCustomFieldsSchema";
 import { DataType } from "~/modules/shared/types";
-import { Enumerable } from "../Enumerable";
-import LinkValue from "../LinkValue";
 import Customer from "./Customer";
 import Employee from "./Employee";
 import Supplier from "./Supplier";

@@ -11,7 +11,7 @@ import { sql } from "kysely";
 import { listBucketFilesRecursive } from "../../../backups/storage";
 import { getJobDatabaseClient, type JobDatabase } from "../../../db";
 import { inngest } from "../../client";
-import type { Manifest } from "./company-backup";
+import type { ColumnInfo, Manifest } from "./company-backup";
 import {
   BACKUP_INTEGRATION,
   BACKUP_KIND,
@@ -49,6 +49,13 @@ const TABLE_CONCURRENCY = 6;
 
 type ServiceRole = ReturnType<typeof getCarbonServiceRole>;
 
+/** A timestamp as text: a JS Date keeps no microseconds, and shifts a timestamp
+ *  that has no time zone by the process's own. */
+const backupColumn = (column: ColumnInfo) =>
+  column.udtName === "timestamp" || column.udtName === "timestamptz"
+    ? sql`${sql.id(column.name)}::text AS ${sql.id(column.name)}`
+    : sql.id(column.name);
+
 /**
  * Build a company backup as a folder of small objects under `exports/<name>/`:
  * one `tables/<table>.ndjson.gz` per non-empty table (dumped in parallel), a
@@ -70,7 +77,7 @@ export async function buildCompanyBackup(
      * Exclude (and record in `manifest.excludedRows`) rows whose NOT-NULL FK
      * escapes company scope, plus rows depending on them. Default false =
      * refuse: the guard is a tenant-leak detector, and skipping is a
-     * user-confirmed recovery after a visible failure (spec 2026-09-01).
+     * user-confirmed recovery after a visible failure.
      */
     skipCorrupted?: boolean;
     /** Live progress of the table-dump phase (`tables`). Throttled by the caller. */
@@ -192,7 +199,7 @@ export async function buildCompanyBackup(
     // transitively-scoped child tables (contacts, line prices, …) filter through
     // their parent FK — see buildScopeFilter.
     const result = await sql<Record<string, unknown>>`
-      SELECT ${sql.join(columns.map((c) => sql.id(c.name)))}
+      SELECT ${sql.join(columns.map(backupColumn))}
       FROM ${sql.id(table.name)}
       WHERE ${buildScopeFilter(table, byName, companyId, companyGroupId)}${ledgerFilter}${exclusionFilter}
     `.execute(db);
@@ -353,9 +360,9 @@ export const companyExportFunction = inngest.createFunction(
   {
     id: "company-export",
     retries: 1,
-    concurrency: { key: "event.data.companyId", limit: 1 }
+    concurrency: { key: "event.data.companyId", limit: 1 },
+    triggers: { event: "carbon/company-export" }
   },
-  { event: "carbon/company-export" },
   async ({ event, step, logger }) => {
     const { companyId, userId, label, includeStorage, skipCorrupted } =
       event.data;

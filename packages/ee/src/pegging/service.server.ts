@@ -4,7 +4,7 @@
 
 import type { Database } from "@carbon/database";
 import type { Kysely, KyselyDatabase } from "@carbon/database/client";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
 import { sql } from "kysely";
 import { requireEntitlement } from "../entitlements.server";
@@ -48,7 +48,7 @@ export async function upsertPlanningGroup(
         updatedBy: string;
       })
 ) {
-  await requireEntitlement(client, group.companyId, "PLANNING_GROUPS");
+  await requireEntitlement(group.companyId, "PLANNING_GROUPS");
 
   // The location column has a single-column foreign key, so the database
   // would take another company's location.
@@ -124,7 +124,6 @@ export async function upsertPlanningGroup(
  * here. The next MRP run re-pegs what the Manual peg does not cover.
  */
 export async function createManualPeg(
-  client: SupabaseClient<Database>,
   db: Kysely<KyselyDatabase>,
   args: {
     companyId: string;
@@ -137,7 +136,7 @@ export async function createManualPeg(
     manualReason: string;
   }
 ): Promise<{ id: string | null; error: string | null }> {
-  await requireEntitlement(client, args.companyId, "PLANNING_GROUPS");
+  await requireEntitlement(args.companyId, "PLANNING_GROUPS");
   const { companyId } = args;
   if (!(args.quantity > 0)) {
     return { id: null, error: "Quantity must be greater than 0" };

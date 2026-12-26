@@ -3,24 +3,22 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import {
-  InvalidInputError,
-  NotFoundError,
-  raisedMessage,
-  ServerFnError
-} from "@carbon/api/errors";
+  createHash,
+  createHmac,
+  hkdfSync,
+  randomBytes,
+  timingSafeEqual
+} from "node:crypto";
 import type { PermissionRule } from "@carbon/api/permissions";
 import {
   type IssueResult,
+  inventoryAdjustmentPermission,
   issueInput,
+  issueMaterialPermission,
   postInventoryAdjustmentInput,
   postPickingInput
 } from "@carbon/api/postings";
-import {
-  type CarbonError,
-  ERROR_STATUS,
-  type ErrorCategory,
-  type ServiceContext
-} from "@carbon/api/service-fn.server";
+import type { ServiceContext } from "@carbon/api/service-fn.server";
 import {
   assertEntitiesAtLocation,
   assertEntitiesInCommonStock,
@@ -45,6 +43,7 @@ import {
   journalReference
 } from "@carbon/database";
 import type { PageGate } from "@carbon/database/access";
+import { isBeforeCutover } from "@carbon/database/accounting-cutover-dates";
 import type {
   KyselyDatabase as DB,
   Kysely,
@@ -53,12 +52,43 @@ import type {
 } from "@carbon/database/client";
 import { withTransaction } from "@carbon/database/client";
 import {
+  classify,
+  DatabaseError,
+  rawDatabaseError
+} from "@carbon/database/database-error";
+import {
   type AutomaticJournalStatus,
   assertPostingStatusUnchanged,
   journalPostingStatus,
+  readPostingContext,
   resolveDefaultAccount
 } from "@carbon/database/journal-posting-status";
 import { toJson } from "@carbon/database/json";
+import {
+  customerAssetStatus,
+  inspectionStatus,
+  inventoryCountStatus,
+  jobOperationStatus,
+  jobStatus,
+  MoveRefusedError,
+  pickingListLineStatus,
+  pickingListStatus,
+  purchaseOrderStatus,
+  purchaseReturnOrderStatus,
+  receiptStatus,
+  rentalAgreementLineStatus,
+  salesOrderStatus,
+  serviceJobStatus,
+  shipmentStatus,
+  materialRequestStatus,
+  stockTransferStatus,
+  trackedEntityStatus,
+  warehouseTransferStatus
+} from "@carbon/database/lifecycle";
+import {
+  MATERIAL_REQUEST_NOT_FOUND,
+  materialRequestDelivery
+} from "@carbon/database/material-request";
 import {
   allocateAcrossBudgets,
   type BinStock,
@@ -74,6 +104,8 @@ import {
   type SharedTakes,
   splitTakeByBin
 } from "@carbon/database/picked-consumption";
+import { EPSILON, equals, round } from "@carbon/database/precision";
+import { syncReceivedPurchaseRequisitions } from "@carbon/database/purchase-requisition";
 import {
   lockHeldUnits,
   setInspectionRelease,
@@ -108,7 +140,8 @@ import {
 import {
   getScrappableParts,
   type ScrappableEntity,
-  type ScrappableOperation
+  type ScrappableOperation,
+  shelfReplacementAllowed
 } from "@carbon/database/scrappable-parts";
 import * as sequence from "@carbon/database/sequence";
 import {
@@ -117,48 +150,58 @@ import {
   levelReplenishmentQuantity,
   type StockTransferLineDraft
 } from "@carbon/database/stock-transfer";
+import { getStrictBackflushSettings } from "@carbon/database/strict-backflush";
 import { consumableInWholeAssemblies } from "@carbon/database/supersession-pick";
 import {
   claimTravelerPrint,
   releaseTravelerPrintClaim
 } from "@carbon/database/travelers";
 import { evaluateLinesForSurface } from "@carbon/ee/rules.server";
-import { storage, storedDocumentPdfName } from "@carbon/files";
+import {
+  isStorageNotFound,
+  storage,
+  storedDocumentPdfName
+} from "@carbon/files";
+import { parseCsvLines } from "@carbon/files/csv";
 import { trigger } from "@carbon/jobs";
+import { quantityStepOrderRefusal } from "@carbon/lib/production/operation-status";
+import { raiseMoment } from "@carbon/lib/workflows";
 import { getLogger } from "@carbon/logger";
 import { defaultAutoPrint } from "@carbon/printing";
 import { getCachedPrinterConfig } from "@carbon/printing/printing.server";
-import type { TrackedEntityAttributes } from "@carbon/utils";
+import { credit, debit, postingYearRefusal } from "@carbon/utils/accounting";
+import { indexByMapped, pluckUnique } from "@carbon/utils/arrays";
+import { buildBatchMergeRecords } from "@carbon/utils/batch-merge";
+import { splitPickAcrossMembers } from "@carbon/utils/batch-pick-split";
 import {
-  assertEntityCoversPick,
-  buildBatchMergeRecords,
   buildBatchSplitRecords,
   buildMergeRecords,
-  credit,
-  datetime,
-  debit,
-  EPSILON,
-  equals,
-  getErrorMessage,
-  groupBy,
-  indexByMapped,
-  isFullDraw,
-  isJobLocked,
+  isFullDraw
+} from "@carbon/utils/batch-split";
+import { datetime } from "@carbon/utils/datetime";
+import {
+  settleQuantity,
+  statusAfterQuantityChange
+} from "@carbon/utils/entity-drain";
+import { NOT_APPLIED_CODE } from "@carbon/utils/error-reason";
+import { getErrorMessage } from "@carbon/utils/errors";
+import { isJobLocked } from "@carbon/utils/job-status";
+import { groupBy } from "@carbon/utils/object";
+import {
+  assertEntityCoversPick,
   PickGuardError,
-  pluckUnique,
-  requireAffected,
-  resolvePick,
-  resolveReturnUnitCost,
+  resolvePick
+} from "@carbon/utils/pick-guards";
+import { requireAffected } from "@carbon/utils/require-affected";
+import { resolveReturnUnitCost } from "@carbon/utils/resolve-return-cost";
+import {
   resolveTrackedEntityBin,
   resolveTrackedEntityBins,
-  round,
-  searchFilter,
-  settleQuantity,
-  splitPickAcrossMembers,
-  statusAfterQuantityChange,
-  type TrackedEntityBin,
-  type Violation
-} from "@carbon/utils";
+  type TrackedEntityBin
+} from "@carbon/utils/resolve-tracked-entity-bin";
+import type { Violation } from "@carbon/utils/rules";
+import { escapeLike, searchFilter } from "@carbon/utils/supabase";
+import type { TrackedEntityAttributes } from "@carbon/utils/types";
 import type { CalendarDate } from "@internationalized/date";
 import { parseDate } from "@internationalized/date";
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
@@ -167,12 +210,12 @@ import { type Selectable, sql } from "kysely";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import { upsertDocument } from "~/modules/documents/documents.service";
+import { getItemStorageUnitQuantities } from "~/modules/items/items.utils";
+import { rescheduleJob } from "~/modules/production/production.service";
 import {
   buildProjectCipRow,
   reverseProjectCipRows,
-  writeProjectCipRows
-} from "~/modules/projects/project-cip";
-import {
+  writeProjectCipRows,
   buildProjectLedgerRow,
   insertProjectLedgerRows,
   issueReturnUnitCost,
@@ -180,8 +223,14 @@ import {
   loadJobConsumptionRows,
   loadJobProjectCharge,
   reverseProjectLedgerRows,
-  splitReceiptChargedDrafts
-} from "~/modules/projects/project-posting";
+  splitReceiptChargedDrafts,
+  resolveProjectPostingAccount,
+  projectPostingKey,
+  ProjectChargeError,
+  loadProjectPostingContexts,
+  isUnallowableCharge,
+  assertChargeable
+} from "~/modules/projects/projects.service";
 import {
   PURCHASE_ORDER_RELEASED_STATUSES,
   purchaseOrderStatusAfterReversal,
@@ -198,8 +247,15 @@ import {
   rentalShipmentVoidBlocker,
   returnRentalUnit,
   unitLabel,
-  unitReturnValidator
+  unitReturnValidator,
+  splitBillingRowForDelivery,
+  restoreBillingRowAfterVoid
 } from "~/modules/sales/sales.service";
+import {
+  coverageLineDescription,
+  serviceCoverageAccount,
+  lockServiceJob
+} from "~/modules/service/service.service";
 import * as settingsService from "~/modules/settings/settings.service";
 import {
   type AdjustmentItemCost,
@@ -218,6 +274,7 @@ import {
   calculateCOGS,
   chunked,
   clearShipmentTags,
+  confirmInvoicePostingPeriod,
   createAdjustmentJournal,
   documentJournalLines,
   type ExpiredEntityPolicy,
@@ -246,6 +303,7 @@ import {
   lockPostable,
   lockUntrackedDraws,
   planUntrackedDraw,
+  refuseClosedPostingPeriod,
   refuseVoidBeforeCutover,
   resolveAccountingPeriod,
   resolveInventoryAccount,
@@ -254,17 +312,14 @@ import {
   type UnitCostChild,
   updatePickMethodDefaultStorageUnitIfNeeded,
   updatePickMethodDefaultStorageUnits,
-  valueMovement
-} from "~/modules/shared/shared.service";
-import {
+  valueMovement,
   assertBinCovers,
   binCoverProblem,
-  getStrictBackflushSettings,
   isStrictBackflush,
   lockStrictBins,
   resolvePullFromStorageUnits,
   strictBackflushRefusal
-} from "~/modules/shared/strict-backflush";
+} from "~/modules/shared/shared.service";
 import type { StorageItem } from "~/types";
 import type { Filter, GenericQueryFilters, Paging } from "~/utils/query";
 import {
@@ -274,21 +329,6 @@ import {
   setSearchFilter
 } from "~/utils/query";
 import { ruleError, sanitize } from "~/utils/supabase";
-import { getItemStorageUnitQuantities } from "../items/items.utils";
-import { rescheduleJob } from "../production/production.service";
-import {
-  coverageLineDescription,
-  serviceCoverageAccount
-} from "../service/service-job-plan";
-import { lockServiceJob } from "../service/service.service";
-import {
-  hardenPegsForSupply,
-  linkPegsToItemLedger,
-  softenPegsForReturn,
-  softenPegsOfItemLedger,
-  stripeCostLedgerRows,
-  stripeItemLedgerRows
-} from "./grouped-receipt";
 import type {
   batchPropertyOrderValidator,
   batchPropertyValidator,
@@ -313,7 +353,21 @@ import {
   isStockTransferLocked,
   isWarehouseTransferLocked,
   planSerialBoxWrite,
+  isReceiptSerialImportPath,
+  RECEIPT_SERIAL_IMPORT_MAX_BYTES,
+  type ReceiptSerialImportFile,
+  type ReceiptSerialImportMapping,
+  type ReceiptSerialImportPlan,
+  type ReceiptSerialImportPreview,
+  type ReceiptSerialImportRow,
+  readReceiptSerialImportFile,
+  receiptSerialImportResultKey,
+  receiptSerialImportStateKey,
+  type ReceiptSerialImportShelfLifeMode,
+  type ReceiptSerialImportState,
+  type ReceiptSerialImportWrite,
   type receiptFixedAssetLineUpdateValidator,
+  serialIdentityKey,
   reconcileReceiptLineSerials,
   shippingCarrierType
 } from "./inventory.models";
@@ -329,40 +383,17 @@ import {
   type InventoryCountCsvRow,
   inventoryCountGroupId,
   liveShipmentTags,
+  planSerialExpiryWrite,
+  receiptLinesMissingDefaultBin,
+  type SerialExpiryWrite,
+  serialExpiryArgument,
   serialLineShortfalls,
   serialShortfallMessage,
   spreadBatchCount,
+  trackedEntityItemFilter,
   writeOffRestoreQuantity
 } from "./inventory.utils";
 import { renderPackingSlip } from "./packing-slip.pdf";
-import { loadReceiptProjectRoutes } from "./receipt-project-routes";
-import {
-  createServiceJobsForReturn,
-  isServiceReturnType,
-  type ServiceReturnUnit,
-  voidServiceJobsForReturn
-} from "./receipt-service-return";
-import { upsertShippedCustomerAssets } from "./shipment-customer-assets";
-import {
-  postContractShipment,
-  voidContractShipment
-} from "./shipment-customer-contract";
-import {
-  addReturnLineQuantityShipped,
-  loadServiceReturnLineIds,
-  loadWarrantyReturnLineIds,
-  type ServiceUnit,
-  shipServiceUnits,
-  unshipServiceUnits
-} from "./shipment-service-return";
-import {
-  effectiveSuccessorId,
-  type PickSupersession,
-  pickSupersessionItemId,
-  resolvePickRule,
-  resolvePickTarget,
-  splitConsumeFirstPick
-} from "./supersession-pick";
 import type {
   Activity,
   ActivityInput,
@@ -374,6 +405,19 @@ import type {
   TrackedEntity
 } from "./types";
 
+import { Permissions } from "@carbon/database/access";
+import {
+  ConflictError,
+  InternalError,
+  isServiceError,
+  NotFoundError,
+  defineServiceError,
+  RuleError,
+  refusal,
+  type ServiceError,
+  ValidationError
+} from "@carbon/errors";
+import { textToRichTextDoc } from "@carbon/utils/tiptap";
 import {
   type ActivityStepRecord,
   batchOutputSerialsByIndex,
@@ -406,15 +450,6 @@ export async function deleteReceipt(
 ) {
   return requireAffected(
     client.from("receipt").delete().eq("id", receiptId).select("id")
-  );
-}
-
-export async function deleteReceiptLine(
-  client: SupabaseClient<Database>,
-  receiptLineId: string
-) {
-  return requireAffected(
-    client.from("receiptLine").delete().eq("id", receiptLineId).select("id")
   );
 }
 
@@ -623,7 +658,7 @@ export async function getInventoryItems(
   locationId: string,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
     // The stock stripe (Projects Phase 2a): a project id, '' for common
     // stock, or omitted for every stripe.
     projectId?: string | null;
@@ -657,7 +692,7 @@ export async function getInventoryItemsCount(
   locationId: string,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -824,7 +859,7 @@ export async function getKanbans(
   locationId: string,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -870,7 +905,7 @@ export async function getKanbanItems(
   locationId: string,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -1006,8 +1041,8 @@ export async function getStockTransfers(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
-    locationId: string | null;
+    search?: string | null;
+    locationId?: string | null;
   }
 ) {
   let query = client
@@ -1093,7 +1128,7 @@ export async function getReceipts(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -1217,7 +1252,7 @@ function selectReceiptSerialBox(
 ) {
   return db
     .selectFrom("trackedEntity")
-    .select("id")
+    .select(["id", "readableId"])
     .where("companyId", "=", args.companyId)
     .where(sql<string>`attributes->>'Receipt Line'`, "=", args.receiptLineId)
     .where(
@@ -1228,24 +1263,53 @@ function selectReceiptSerialBox(
     .execute();
 }
 
-/** One serial save of a line at a time: two saves into an empty box would each insert a record. */
-async function lockReceiptLine(
+/**
+ * Holds a receipt line for a draft write, in the order every receipt writer
+ * takes: the line's receipt `FOR SHARE`, then the line `FOR UPDATE`. The
+ * share lock keeps the receipt's status until commit, so a post
+ * (`claimReceiptForPosting`, which takes the receipt `FOR UPDATE`) waits for
+ * the write or the write sees the receipt no longer Draft. The line lock
+ * runs one serial save of a line at a time: two saves into an empty box
+ * would each insert a record. Returns the receipt's status, or null when the
+ * line is not one of `receiptId`'s (any receipt's, without it).
+ */
+async function holdReceiptLine(
   trx: Kysely<KyselyDatabase>,
-  companyId: string,
-  receiptLineId: string
-) {
-  await trx
+  args: { companyId: string; receiptLineId: string; receiptId?: string }
+): Promise<string | null> {
+  const receipt = await trx
+    .selectFrom("receipt")
+    .select("status")
+    .where("companyId", "=", args.companyId)
+    .where("id", "=", (eb) => {
+      const line = eb
+        .selectFrom("receiptLine")
+        .select("receiptId")
+        .where("id", "=", args.receiptLineId)
+        .where("companyId", "=", args.companyId);
+      return args.receiptId
+        ? line.where("receiptId", "=", args.receiptId)
+        : line;
+    })
+    .forShare()
+    .executeTakeFirst();
+  if (!receipt) return null;
+  // A line deleted by a write this one waited for reads as no row here.
+  const line = await trx
     .selectFrom("receiptLine")
     .select("id")
-    .where("id", "=", receiptLineId)
-    .where("companyId", "=", companyId)
+    .where("id", "=", args.receiptLineId)
+    .where("companyId", "=", args.companyId)
     .forUpdate()
-    .execute();
+    .executeTakeFirst();
+  return line ? receipt.status : null;
 }
 
 export type ReceiptSerialBoxResult =
   | { ok: true }
-  | { ok: false; reason: "notFound" | "locked" | "box" | "unit" };
+  | { ok: false; reason: "notFound" | "locked" | "box" | "unit" | "staleDate" }
+  /** The write failed (`error`); the box was emptied in the same transaction. */
+  | { ok: false; reason: "failed"; error: unknown };
 
 /**
  * The item's batch properties out of `values` — the keys that are one of its
@@ -1273,7 +1337,11 @@ async function itemBatchProperties(
 
 /**
  * Saves one serial box of a receipt line (`planSerialBoxWrite`) in one
- * transaction: an empty serial clears it, a refused one empties it.
+ * transaction: an empty serial clears it, a refused one empties it. A write
+ * that fails (a duplicate another line saved meanwhile) is rolled back to a
+ * savepoint and the box emptied under the same lock, so the serial it held
+ * cannot post in place of the value that did not save, and no later save to
+ * the box is undone (`failed`).
  */
 export async function saveReceiptSerialBox(
   db: Kysely<KyselyDatabase>,
@@ -1285,6 +1353,8 @@ export async function saveReceiptSerialBox(
     index: number;
     serialNumber: string;
     expiryDate?: string | null;
+    /** `unit`: `expiryDate` is this unit's own (`planSerialExpiryWrite`). */
+    expiryDateScope?: "unit";
     /** The line's batch properties; without them the box keeps its own. */
     properties?: Record<string, unknown>;
   }
@@ -1292,15 +1362,28 @@ export async function saveReceiptSerialBox(
   const { companyId, receiptId, receiptLineId, itemId, index, serialNumber } =
     args;
   return db.transaction().execute(async (trx) => {
-    await lockReceiptLine(trx, companyId, receiptLineId);
-    const receipt = await trx
-      .selectFrom("receipt")
-      .select("status")
-      .where("id", "=", receiptId)
-      .where("companyId", "=", companyId)
-      .executeTakeFirst();
-    if (!receipt) return { ok: false, reason: "notFound" };
-    if (receipt.status !== "Draft") return { ok: false, reason: "locked" };
+    const status = await holdReceiptLine(trx, {
+      companyId,
+      receiptLineId,
+      receiptId
+    });
+    if (!status) return { ok: false, reason: "notFound" };
+    if (status !== "Draft") return { ok: false, reason: "locked" };
+
+    // The serial it writes and the ones it replaces, claimed as the import
+    // claims them (`lockSerialClaims`), so a save on another receipt or an
+    // import cannot take the same serial at the same time.
+    const occupants = await selectReceiptSerialBox(trx, {
+      companyId,
+      receiptLineId,
+      index
+    });
+    await lockSerialClaims(trx, companyId, [
+      ...(serialNumber ? [{ itemId, serialNumber }] : []),
+      ...occupants.flatMap((unit) =>
+        unit.readableId ? [{ itemId, serialNumber: unit.readableId }] : []
+      )
+    ]);
 
     const box = await selectReceiptSerialBox(trx, {
       companyId,
@@ -1309,13 +1392,7 @@ export async function saveReceiptSerialBox(
     });
 
     const withSerial = serialNumber
-      ? await trx
-          .selectFrom("trackedEntity")
-          .select(["id", "attributes"])
-          .where("sourceDocumentId", "=", itemId)
-          .where("readableId", "=", serialNumber)
-          .where("companyId", "=", companyId)
-          .execute()
+      ? await unitsOfSerials(trx, companyId, [{ itemId, serialNumber }])
       : [];
 
     // A serial from a voided receipt was never received: its movements are
@@ -1358,58 +1435,88 @@ export async function saveReceiptSerialBox(
     });
 
     if (plan.kind === "write") {
-      // The function rewrites the unit's attributes, so the properties it
-      // carried (or the line's, when given) are put back after it.
-      const properties = await itemBatchProperties(
-        trx,
+      const target = plan.targetId
+        ? await trx
+            .selectFrom("trackedEntity")
+            .select("expirationDate")
+            .where("id", "=", plan.targetId)
+            .where("companyId", "=", companyId)
+            .executeTakeFirst()
+        : undefined;
+      const expiry = await receiptSerialExpiryWrite(trx, {
         companyId,
-        itemId,
-        args.properties ??
-          (await lineSerialProperties(trx, {
-            companyId,
-            receiptLineId,
-            index
-          }))
-      );
+        receiptLineId,
+        scope: args.expiryDateScope,
+        date: args.expiryDate,
+        target
+      });
+      if (expiry.kind === "stale") return { ok: false, reason: "staleDate" };
 
-      await sql`SELECT update_receipt_line_serial_tracking(
-        p_receipt_line_id => ${receiptLineId},
-        p_receipt_id => ${receiptId},
-        p_serial_number => ${serialNumber},
-        p_index => ${index}::int,
-        p_tracked_entity_id => ${plan.targetId ?? null}::text,
-        p_expiry_date => ${args.expiryDate || null}::text
-      )`.execute(trx);
+      await sql`SAVEPOINT receipt_serial_box_write`.execute(trx);
+      try {
+        // The function rewrites the unit's attributes, so the properties it
+        // carried (or the line's, when given) are put back after it.
+        const properties = await itemBatchProperties(
+          trx,
+          companyId,
+          itemId,
+          args.properties ??
+            (await lineSerialProperties(trx, {
+              companyId,
+              receiptLineId,
+              index
+            }))
+        );
 
-      // The void drained the record to 0 / Consumed, and the function's
-      // update keeps both: start it again as a new draft serial starts.
-      const reusedFromVoid = candidates.some(
-        (entity) => entity.id === plan.targetId && entity.onVoidedReceipt
-      );
-      if (reusedFromVoid && plan.targetId) {
-        await trx
-          .updateTable("trackedEntity")
-          .set({ quantity: 1, status: "On Hold" })
-          .where("id", "=", plan.targetId)
-          .where("companyId", "=", companyId)
-          .execute();
+        await sql`SELECT update_receipt_line_serial_tracking(
+          p_receipt_line_id => ${receiptLineId},
+          p_receipt_id => ${receiptId},
+          p_serial_number => ${serialNumber},
+          p_index => ${index}::int,
+          p_tracked_entity_id => ${plan.targetId ?? null}::text,
+          p_expiry_date => ${serialExpiryArgument(expiry, target)}::text
+        )`.execute(trx);
+
+        // The void drained the record to 0 / Consumed, and the function's
+        // update keeps both: start it again as a new draft serial starts.
+        const reusedFromVoid = candidates.some(
+          (entity) => entity.id === plan.targetId && entity.onVoidedReceipt
+        );
+        if (reusedFromVoid && plan.targetId) {
+          await trx
+            .updateTable("trackedEntity")
+            .set({ quantity: 1, status: "On Hold" })
+            .where("id", "=", plan.targetId)
+            .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("On Hold"))
+            .execute();
+        }
+
+        if (Object.keys(properties.values).length > 0) {
+          await trx
+            .updateTable("trackedEntity")
+            .set({
+              attributes: sql`COALESCE(attributes, '{}'::jsonb) || ${JSON.stringify(properties.values)}::jsonb`
+            })
+            .where("companyId", "=", companyId)
+            .where(sql<string>`attributes->>'Receipt Line'`, "=", receiptLineId)
+            .where(
+              sql<string>`attributes->>'Receipt Line Index'`,
+              "=",
+              String(index)
+            )
+            .execute();
+        }
+      } catch (error) {
+        await sql`ROLLBACK TO SAVEPOINT receipt_serial_box_write`.execute(trx);
+        await releaseReceiptSerialEntities(
+          trx,
+          companyId,
+          box.map((entity) => entity.id)
+        );
+        return { ok: false, reason: "failed", error };
       }
-
-      if (Object.keys(properties.values).length > 0) {
-        await trx
-          .updateTable("trackedEntity")
-          .set({
-            attributes: sql`COALESCE(attributes, '{}'::jsonb) || ${JSON.stringify(properties.values)}::jsonb`
-          })
-          .where("companyId", "=", companyId)
-          .where(sql<string>`attributes->>'Receipt Line'`, "=", receiptLineId)
-          .where(
-            sql<string>`attributes->>'Receipt Line Index'`,
-            "=",
-            String(index)
-          )
-          .execute();
-      }
+      await sql`RELEASE SAVEPOINT receipt_serial_box_write`.execute(trx);
     }
 
     await releaseReceiptSerialEntities(trx, companyId, plan.releaseIds);
@@ -1417,6 +1524,46 @@ export async function saveReceiptSerialBox(
     return plan.kind === "taken"
       ? { ok: false, reason: plan.reason }
       : { ok: true };
+  });
+}
+
+/**
+ * The date a serial save writes (`planSerialExpiryWrite`). The line's other
+ * dates are read only when the form's date could be a stale line-wide one;
+ * the caller holds the line, so they cannot change before the write.
+ */
+async function receiptSerialExpiryWrite(
+  trx: Kysely<KyselyDatabase>,
+  args: {
+    companyId: string;
+    receiptLineId: string;
+    scope?: "unit";
+    date?: string | null;
+    target?: { expirationDate: string | null };
+  }
+): Promise<SerialExpiryWrite> {
+  const needsLine =
+    !!args.date?.trim() &&
+    args.scope !== "unit" &&
+    !!args.target &&
+    (args.target.expirationDate ?? null) !== args.date.trim();
+  const line = needsLine
+    ? await trx
+        .selectFrom("trackedEntity")
+        .select("expirationDate")
+        .where("companyId", "=", args.companyId)
+        .where(
+          sql<string>`attributes->>'Receipt Line'`,
+          "=",
+          args.receiptLineId
+        )
+        .execute()
+    : [];
+  return planSerialExpiryWrite({
+    scope: args.scope,
+    date: args.date,
+    target: args.target,
+    lineDates: line.map((unit) => unit.expirationDate)
   });
 }
 
@@ -1467,21 +1614,19 @@ export async function saveReceiptSerialProperties(
 > {
   const { companyId, receiptId, receiptLineId, itemId } = args;
   return db.transaction().execute(async (trx) => {
-    await lockReceiptLine(trx, companyId, receiptLineId);
-    const receipt = await trx
-      .selectFrom("receipt")
-      .select("status")
-      .where("id", "=", receiptId)
-      .where("companyId", "=", companyId)
-      .executeTakeFirst();
+    const status = await holdReceiptLine(trx, {
+      companyId,
+      receiptLineId,
+      receiptId
+    });
     const line = await trx
       .selectFrom("receiptLine")
       .select("requiresSerialTracking")
       .where("id", "=", receiptLineId)
       .where("companyId", "=", companyId)
       .executeTakeFirst();
-    if (!receipt || !line) return { ok: false, reason: "notFound" };
-    if (receipt.status !== "Draft") return { ok: false, reason: "locked" };
+    if (!status || !line) return { ok: false, reason: "notFound" };
+    if (status !== "Draft") return { ok: false, reason: "locked" };
     if (!line.requiresSerialTracking) return { ok: false, reason: "notSerial" };
 
     const unit = await trx
@@ -1513,29 +1658,22 @@ export async function saveReceiptSerialProperties(
   });
 }
 
-/** Empties one serial box of a receipt line. */
-export async function clearReceiptSerialBox(
+/** Deletes a line of a Draft receipt, holding the receipt Draft while it does. */
+export async function deleteDraftReceiptLine(
   db: Kysely<KyselyDatabase>,
-  args: { companyId: string; receiptLineId: string; index: number }
-): Promise<void> {
-  await db.transaction().execute(async (trx) => {
-    await lockReceiptLine(trx, args.companyId, args.receiptLineId);
-    const box = await selectReceiptSerialBox(trx, args);
-    await releaseReceiptSerialEntities(
-      trx,
-      args.companyId,
-      box.map((entity) => entity.id)
-    );
+  args: { companyId: string; receiptLineId: string }
+): Promise<"deleted" | "notFound" | "locked"> {
+  return db.transaction().execute(async (trx) => {
+    const status = await holdReceiptLine(trx, args);
+    if (!status) return "notFound";
+    if (status !== "Draft") return "locked";
+    const deleted = await trx
+      .deleteFrom("receiptLine")
+      .where("id", "=", args.receiptLineId)
+      .where("companyId", "=", args.companyId)
+      .executeTakeFirst();
+    return deleted.numDeletedRows ? "deleted" : "notFound";
   });
-}
-
-export async function reconcileReceiptSerialEntities(
-  db: Kysely<KyselyDatabase>,
-  args: ReconcileReceiptSerialsArgs
-): Promise<{ linesMissingSerials: string[] }> {
-  return db
-    .transaction()
-    .execute((trx) => reconcileReceiptSerialsInTransaction(trx, args));
 }
 
 type ReconcileReceiptSerialsArgs = {
@@ -1549,12 +1687,32 @@ type ReconcileReceiptSerialsArgs = {
   }[];
 };
 
+/**
+ * Takes off the receipt's serial lines the units their quantities do not
+ * cover (a deliberate quantity edit trims them), and says which lines still
+ * miss a serial.
+ */
 export async function reconcileReceiptSerialsInTransaction(
   trx: Kysely<KyselyDatabase>,
   args: ReconcileReceiptSerialsArgs
 ): Promise<{ linesMissingSerials: string[] }> {
+  const { linesMissingSerials, surplusIds } = await planReceiptSerials(
+    trx,
+    args
+  );
+  await releaseReceiptSerialEntities(trx, args.companyId, surplusIds);
+  return { linesMissingSerials };
+}
+
+/** Which serial lines miss a unit, and which units no quantity covers. */
+async function planReceiptSerials(
+  trx: Kysely<KyselyDatabase>,
+  args: ReconcileReceiptSerialsArgs
+): Promise<{ linesMissingSerials: string[]; surplusIds: string[] }> {
   const serialLines = args.lines.filter((line) => line.requiresSerialTracking);
-  if (serialLines.length === 0) return { linesMissingSerials: [] };
+  if (serialLines.length === 0) {
+    return { linesMissingSerials: [], surplusIds: [] };
+  }
 
   const entities = await trx
     .selectFrom("trackedEntity")
@@ -1585,10 +1743,1231 @@ export async function reconcileReceiptSerialsInTransaction(
     if (missingIndexes.length > 0) linesMissingSerials.push(line.id);
     return surplusEntityIds;
   });
-
-  await releaseReceiptSerialEntities(trx, args.companyId, surplusIds);
-  return { linesMissingSerials };
+  return { linesMissingSerials, surplusIds };
 }
+
+/** A receipt line as the post's checks read it. */
+export type ReceiptPostingLine = {
+  id: string;
+  receiptId: string;
+  itemId: string | null;
+  storageUnitId: string | null;
+  receivedQuantity: number | null;
+  locationId: string | null;
+  requiresSerialTracking: boolean | null;
+  requiresInspection: boolean | null;
+  lineId: string | null;
+  conversionFactor: number | null;
+};
+
+/** What a post's checks decided on: the receipt, all its lines and, for a
+ *  purchase order receipt, the order lines' live quantities. */
+export type ReceiptPostingState = {
+  receipt: {
+    status: Database["public"]["Enums"]["receiptStatus"];
+    sourceDocument: string | null;
+    sourceDocumentId: string | null;
+    locationId: string | null;
+  };
+  lines: ReceiptPostingLine[];
+  /** The receipt's fixed asset lines: a received one moves its order line. */
+  fixedAssetLines: {
+    id: string;
+    purchaseOrderLineId: string | null;
+    received: boolean;
+  }[];
+  purchaseOrderLines: {
+    id: string;
+    purchaseQuantity: number | null;
+    quantityReceived: number | null;
+    itemReadableId: string | null;
+  }[];
+};
+
+/**
+ * Reads what a post checks, every row of it (no API row cap): the post's
+ * checks and its claim read through this one function, so a draft that has
+ * not changed always compares equal. Null when the receipt is not the
+ * company's. With `lock`, the receipt is read `FOR UPDATE`.
+ */
+export async function readReceiptPostingState(
+  db: Kysely<KyselyDatabase>,
+  args: { companyId: string; receiptId: string; lock?: boolean }
+): Promise<ReceiptPostingState | null> {
+  const { companyId, receiptId } = args;
+  const query = db
+    .selectFrom("receipt")
+    .select(["status", "sourceDocument", "sourceDocumentId", "locationId"])
+    .where("id", "=", receiptId)
+    .where("companyId", "=", companyId);
+  const receipt = await (
+    args.lock ? query.forUpdate() : query
+  ).executeTakeFirst();
+  if (!receipt) return null;
+
+  const lines = await db
+    .selectFrom("receiptLine")
+    .select([
+      "id",
+      "receiptId",
+      "itemId",
+      "storageUnitId",
+      "receivedQuantity",
+      "locationId",
+      "requiresSerialTracking",
+      "requiresInspection",
+      "lineId",
+      "conversionFactor"
+    ])
+    .where("receiptId", "=", receiptId)
+    .where("companyId", "=", companyId)
+    .orderBy("id")
+    .execute();
+  const fixedAssetLines = await db
+    .selectFrom("receiptFixedAssetLine")
+    .select(["id", "purchaseOrderLineId", "received"])
+    .where("receiptId", "=", receiptId)
+    .where("companyId", "=", companyId)
+    .orderBy("id")
+    .execute();
+  const purchaseOrderLineIds = [
+    ...new Set(
+      [
+        ...lines.map((line) => line.lineId),
+        ...fixedAssetLines.map((line) => line.purchaseOrderLineId)
+      ].flatMap((id) => (id ? [id] : []))
+    )
+  ];
+  const purchaseOrderLines =
+    receipt.sourceDocument === "Purchase Order" &&
+    purchaseOrderLineIds.length > 0
+      ? await db
+          .selectFrom("purchaseOrderLine as pol")
+          .leftJoin("item", (join) =>
+            join
+              .onRef("item.id", "=", "pol.itemId")
+              .onRef("item.companyId", "=", "pol.companyId")
+          )
+          .select([
+            "pol.id",
+            "pol.purchaseQuantity",
+            "pol.quantityReceived",
+            "item.readableIdWithRevision as itemReadableId"
+          ])
+          .where("pol.id", "in", purchaseOrderLineIds)
+          .where("pol.companyId", "=", companyId)
+          .orderBy("pol.id")
+          .execute()
+      : [];
+  return { receipt, lines, fixedAssetLines, purchaseOrderLines };
+}
+
+function postingStateKey(state: ReceiptPostingState) {
+  return JSON.stringify([
+    state.receipt.sourceDocument ?? null,
+    state.receipt.sourceDocumentId ?? null,
+    state.receipt.locationId ?? null,
+    state.lines.map((line) => [
+      line.id,
+      line.itemId ?? null,
+      line.storageUnitId ?? null,
+      Number(line.receivedQuantity ?? 0),
+      line.locationId ?? null,
+      !!line.requiresSerialTracking,
+      !!line.requiresInspection,
+      line.lineId ?? null,
+      Number(line.conversionFactor ?? 1)
+    ]),
+    state.fixedAssetLines.map((line) => [
+      line.id,
+      line.purchaseOrderLineId ?? null,
+      !!line.received
+    ]),
+    state.purchaseOrderLines.map((line) => [
+      line.id,
+      Number(line.purchaseQuantity ?? 0),
+      Number(line.quantityReceived ?? 0)
+    ])
+  ]);
+}
+
+/**
+ * What a person acknowledges when they accept a post's warnings: the draft
+ * state the checks read and the warnings they produced. A confirmation
+ * carrying a different value was given for something else.
+ */
+export function receiptPostingAcknowledgement(
+  state: ReceiptPostingState,
+  violations: { ruleId: string; message: string; severity: string }[]
+): string {
+  const warnings = violations
+    .map((violation) =>
+      JSON.stringify([violation.ruleId, violation.severity, violation.message])
+    )
+    .sort();
+  return createHash("sha256")
+    .update(JSON.stringify([postingStateKey(state), warnings]))
+    .digest("base64url");
+}
+
+export type ReceiptPostingClaim =
+  /** `surplusIds`: serial units past their line's quantity. The posting
+   *  leaves them out and releases them when it commits. `claim`: this
+   *  claim's mark on the receipt, which the posting and a failed post's
+   *  return to Draft act on only while it is still the receipt's. */
+  | { claimed: true; surplusIds: string[]; claim: string }
+  | {
+      claimed: false;
+      reason: "notFound" | "changed" | "missingSerials";
+    }
+  | {
+      claimed: false;
+      reason: "status";
+      status: Database["public"]["Enums"]["receiptStatus"];
+    };
+
+/**
+ * Moves a receipt from Draft (or a Pending a failed post left) to Pending,
+ * for the state the post's checks decided on and nothing else. Under the
+ * receipt's `FOR UPDATE` lock, which waits for the draft writes in flight
+ * that hold the receipt (`holdReceiptLine`, `updateReceiptLines`, the split)
+ * and holds off the next, it reads the state again
+ * (`readReceiptPostingState`): any change since `checked` refuses
+ * (`changed`) and writes nothing, so a quantity or serial saved meanwhile is
+ * neither posted unchecked nor released as surplus. A line still missing a
+ * serial refuses too (`missingSerials`) and returns a Pending receipt to
+ * Draft. It releases nothing: the units the claimed quantities do not cover
+ * go back as `surplusIds`, for the posting to release in the transaction
+ * that commits it, so a post that fails later keeps them on the draft.
+ *
+ * Each claim marks the receipt with a new `updatedAt`, later than any it
+ * held, and returns it as `claim`. A later claim (a second post, or one
+ * taking over a receipt a stopped post left Pending) replaces the mark, so
+ * the earlier post's posting refuses (`refuseLostReceiptClaim`) and its
+ * failure leaves the receipt as the later post has it
+ * (`releaseReceiptClaim`).
+ */
+export async function claimReceiptForPosting(
+  db: Kysely<KyselyDatabase>,
+  args: {
+    companyId: string;
+    receiptId: string;
+    userId: string;
+    checked: ReceiptPostingState;
+  }
+): Promise<ReceiptPostingClaim> {
+  const { companyId, receiptId } = args;
+  return db.transaction().execute(async (trx) => {
+    const current = await readReceiptPostingState(trx, {
+      companyId,
+      receiptId,
+      lock: true
+    });
+    if (!current) return { claimed: false, reason: "notFound" };
+    const { receipt, lines } = current;
+    if (
+      !receiptStatus
+        .from("Pending", ["Draft", "Pending"])
+        .includes(receipt.status)
+    ) {
+      return { claimed: false, reason: "status", status: receipt.status };
+    }
+    if (postingStateKey(current) !== postingStateKey(args.checked)) {
+      return { claimed: false, reason: "changed" };
+    }
+
+    const { linesMissingSerials, surplusIds } = await planReceiptSerials(trx, {
+      receiptId,
+      companyId,
+      isSalesReturn: receipt.sourceDocument === "Sales Return Order",
+      lines
+    });
+    if (linesMissingSerials.length > 0) {
+      if (receipt.status !== "Draft") {
+        await trx
+          .updateTable("receipt")
+          .set({
+            status: "Draft",
+            updatedBy: args.userId,
+            updatedAt: datetime.timestamp()
+          })
+          .where("id", "=", receiptId)
+          .where("status", "in", receiptStatus.from("Draft", ["Pending"]))
+          .where("companyId", "=", companyId)
+          .execute();
+      }
+      return { claimed: false, reason: "missingSerials" };
+    }
+    const claimed = await trx
+      .updateTable("receipt")
+      .set({
+        status: "Pending",
+        updatedBy: args.userId,
+        updatedAt: sql<string>`greatest(clock_timestamp(), "updatedAt" + interval '1 microsecond')`
+      })
+      .where("id", "=", receiptId)
+      .where("status", "in", receiptStatus.from("Pending"))
+      .where("companyId", "=", companyId)
+      .returning(sql<string>`"updatedAt"::text`.as("claim"))
+      .executeTakeFirst();
+    if (!claimed) {
+      return { claimed: false, reason: "status", status: receipt.status };
+    }
+    return { claimed: true, surplusIds, claim: claimed.claim };
+  });
+}
+
+const RECEIPT_CLAIM_LOST =
+  "The receipt changed while it was being posted. Check it and post again.";
+
+/**
+ * Under the receipt's lock, in the posting's transaction: refuses unless the
+ * receipt is still Pending under `claim`. Another post claimed it since, or a
+ * failed post returned it to Draft and it may have been edited: what this
+ * posting read is not what it would post. No `claim` (a caller that posts
+ * without one) checks nothing.
+ */
+async function refuseLostReceiptClaim(
+  trx: Transaction<KyselyDatabase>,
+  companyId: string,
+  receiptId: string,
+  claim: string | undefined
+): Promise<void> {
+  if (claim === undefined) return;
+  const held = await trx
+    .selectFrom("receipt")
+    .select("id")
+    .where("id", "=", receiptId)
+    .where("companyId", "=", companyId)
+    .where("status", "=", "Pending")
+    .where(sql<boolean>`"updatedAt" = ${claim}::timestamptz`)
+    .executeTakeFirst();
+  if (!held) throw new ValidationError({ message: RECEIPT_CLAIM_LOST });
+}
+
+/**
+ * Returns a receipt whose post failed to Draft, only while it is Pending
+ * under that post's `claim`: a receipt another post has claimed since stays
+ * with that post, and one a post completed stays Posted.
+ */
+export async function releaseReceiptClaim(
+  db: Kysely<KyselyDatabase>,
+  args: { companyId: string; receiptId: string; userId: string; claim: string }
+): Promise<void> {
+  await db
+    .updateTable("receipt")
+    .set({
+      status: "Draft",
+      updatedBy: args.userId,
+      updatedAt: datetime.timestamp()
+    })
+    .where("id", "=", args.receiptId)
+    .where("companyId", "=", args.companyId)
+    .where("status", "in", receiptStatus.from("Draft", ["Pending"]))
+    .where(sql<boolean>`"updatedAt" = ${args.claim}::timestamptz`)
+    .execute();
+}
+
+// ---------------------------------------------------------------------------
+// Receipt serial import (`previewReceiptSerialImport`,
+// `applyReceiptSerialImport`). The writer's lock order, the same as every
+// receipt writer's: the receipt (`FOR UPDATE` here, `FOR SHARE` for a single
+// draft edit, `FOR UPDATE` for the posting claim), then its lines in id
+// order, then the import alone takes its fixed asset lines and its purchase
+// order, then the purchase order lines in id order, then the serial claim
+// keys in key order (`lockSerialClaims`).
+// ---------------------------------------------------------------------------
+
+/** How many keys, ids or rows one statement takes. */
+const IMPORT_BATCH = 500;
+
+function inBatches<T>(values: T[]): T[][] {
+  const batches: T[][] = [];
+  for (let at = 0; at < values.length; at += IMPORT_BATCH) {
+    batches.push(values.slice(at, at + IMPORT_BATCH));
+  }
+  return batches;
+}
+
+/** One serial identity: an item and its serial number as written. */
+export type SerialIdentity = { itemId: string; serialNumber: string };
+
+const serialClaimKey = (companyId: string, identity: SerialIdentity) =>
+  `receipt-serial:${companyId}:${identity.itemId}:${identity.serialNumber}`;
+
+/**
+ * Takes the claim lock of each serial identity, absent ones included, for the
+ * rest of the transaction. Every receipt writer that puts a serial on a
+ * receipt (the serial box save, the import) takes the identities it reads
+ * and writes, sorted by key, so two receipts cannot both claim one serial:
+ * the second reads the first's unit after the first commits. No index makes
+ * serials unique; this lock is what serializes the writers that take it.
+ */
+export async function lockSerialClaims(
+  trx: Kysely<KyselyDatabase>,
+  companyId: string,
+  identities: SerialIdentity[]
+): Promise<void> {
+  const keys = [
+    ...new Set(
+      identities.map((identity) => serialClaimKey(companyId, identity))
+    )
+  ].sort();
+  for (const batch of inBatches(keys)) {
+    await sql`
+      SELECT pg_advisory_xact_lock(hashtextextended(t.key, 0))
+      FROM unnest(${batch}::text[]) WITH ORDINALITY AS t(key, n)
+      ORDER BY t.n
+    `.execute(trx);
+  }
+}
+
+/**
+ * The units of each serial identity, by company, exact serial and item. A
+ * unit with no item id counts only when its source is the item itself (a
+ * legacy row).
+ */
+export async function unitsOfSerials(
+  db: Kysely<KyselyDatabase>,
+  companyId: string,
+  identities: SerialIdentity[]
+) {
+  const itemIds = [...new Set(identities.map((identity) => identity.itemId))];
+  const serials = [
+    ...new Set(identities.map((identity) => identity.serialNumber))
+  ];
+  if (itemIds.length === 0) return [];
+  const wanted = new Set(
+    identities.map((identity) => serialIdentityKeyOf(identity))
+  );
+  const rows = (
+    await Promise.all(
+      inBatches(serials).map((batch) =>
+        db
+          .selectFrom("trackedEntity")
+          .select([
+            "id",
+            "readableId",
+            sql<string>`COALESCE("itemId", "sourceDocumentId")`.as("itemId"),
+            "attributes"
+          ])
+          .where("companyId", "=", companyId)
+          .where("readableId", "in", batch)
+          .where((eb) =>
+            eb.or([
+              eb("itemId", "in", itemIds),
+              eb.and([
+                eb("itemId", "is", null),
+                eb("sourceDocument", "=", "Item"),
+                eb("sourceDocumentId", "in", itemIds)
+              ])
+            ])
+          )
+          .execute()
+      )
+    )
+  ).flat();
+  return rows.filter((row) =>
+    wanted.has(
+      serialIdentityKeyOf({
+        itemId: row.itemId,
+        serialNumber: row.readableId ?? ""
+      })
+    )
+  );
+}
+
+const serialIdentityKeyOf = (identity: SerialIdentity) =>
+  serialIdentityKey(identity.itemId, identity.serialNumber);
+
+/** A receipt as the import first checks it, without a lock. */
+export async function receiptForImport(
+  db: Kysely<KyselyDatabase>,
+  args: { companyId: string; receiptId: string }
+) {
+  return db
+    .selectFrom("receipt")
+    .select(["id", "status", "sourceDocument"])
+    .where("id", "=", args.receiptId)
+    .where("companyId", "=", args.companyId)
+    .executeTakeFirst();
+}
+
+/** Each identity a file row could name: every receipt item its part could be. */
+function importIdentities(
+  rows: ReceiptSerialImportRow[],
+  items: {
+    id: string;
+    readableId: string;
+    readableIdWithRevision: string | null;
+  }[]
+): SerialIdentity[] {
+  return rows.flatMap((row) =>
+    items
+      .filter(
+        (item) =>
+          item.readableId === row.partNumber ||
+          item.readableIdWithRevision === row.partNumber
+      )
+      .map((item) => ({ itemId: item.id, serialNumber: row.serialNumber }))
+  );
+}
+
+/**
+ * Everything the import planner decides on for a receipt and the rows of a
+ * file, or null when the receipt is not the company's. Reads by sets, in
+ * batches; its reads are as current as the transaction it runs in.
+ */
+export async function readReceiptSerialImportState(
+  db: Kysely<KyselyDatabase>,
+  args: { companyId: string; receiptId: string; rows: ReceiptSerialImportRow[] }
+): Promise<ReceiptSerialImportState | null> {
+  const { companyId, receiptId } = args;
+  const receipt = await db
+    .selectFrom("receipt")
+    .select([
+      "id",
+      "status",
+      "sourceDocument",
+      "sourceDocumentId",
+      "locationId",
+      "supplierId",
+      sql<string | null>`"postingDate"::text`.as("postingDate")
+    ])
+    .where("id", "=", receiptId)
+    .where("companyId", "=", companyId)
+    .executeTakeFirst();
+  if (!receipt) return null;
+
+  const [purchaseOrder, lines, fixedAssetLines, units] = await Promise.all([
+    receipt.sourceDocument === "Purchase Order" && receipt.sourceDocumentId
+      ? db
+          .selectFrom("purchaseOrder")
+          .select(["id", "status", "purchaseOrderType"])
+          .where("id", "=", receipt.sourceDocumentId)
+          .where("companyId", "=", companyId)
+          .executeTakeFirst()
+      : undefined,
+    db
+      .selectFrom("receiptLine as rl")
+      .leftJoin("storageUnit as su", (join) =>
+        join
+          .onRef("su.id", "=", "rl.storageUnitId")
+          .onRef("su.companyId", "=", "rl.companyId")
+      )
+      .select([
+        "rl.id",
+        "rl.itemId",
+        "rl.lineId",
+        "rl.receivedQuantity",
+        "rl.outstandingQuantity",
+        "rl.orderQuantity",
+        "rl.conversionFactor",
+        "rl.unitPrice",
+        "rl.storageUnitId",
+        "su.name as storageUnitName",
+        "rl.locationId",
+        "rl.requiresSerialTracking",
+        "rl.requiresBatchTracking",
+        "rl.requiresInspection",
+        sql<string>`rl."createdAt"::text`.as("createdAt")
+      ])
+      .where("rl.receiptId", "=", receiptId)
+      .where("rl.companyId", "=", companyId)
+      .execute(),
+    db
+      .selectFrom("receiptFixedAssetLine")
+      .select(["id", "received", "serialNumber"])
+      .where("receiptId", "=", receiptId)
+      .where("companyId", "=", companyId)
+      .execute(),
+    db
+      .selectFrom("trackedEntity")
+      .select([
+        "id",
+        "readableId",
+        sql<
+          string | null
+        >`COALESCE("itemId", CASE WHEN "sourceDocument" = 'Item' THEN "sourceDocumentId" END)`.as(
+          "itemId"
+        ),
+        sql<string | null>`attributes->>'Receipt Line'`.as("receiptLineId"),
+        sql<unknown>`attributes->'Receipt Line Index'`.as("index"),
+        sql<string | null>`"expirationDate"::text`.as("expirationDate"),
+        "attributes"
+      ])
+      .where("companyId", "=", companyId)
+      .where(sql<string>`attributes->>'Receipt'`, "=", receiptId)
+      .execute()
+  ]);
+
+  const orderLineIds = [
+    ...new Set(lines.flatMap((line) => (line.lineId ? [line.lineId] : [])))
+  ];
+  const itemIds = [...new Set(lines.map((line) => line.itemId))];
+  const [purchaseOrderLines, items, properties] = await Promise.all([
+    orderLineIds.length > 0
+      ? db
+          .selectFrom("purchaseOrderLine")
+          .select([
+            "id",
+            "purchaseOrderId",
+            "itemId",
+            "purchaseOrderLineType",
+            "purchaseQuantity",
+            "quantityReceived",
+            "conversionFactor",
+            "receivedComplete",
+            "sortOrder",
+            sql<string>`"createdAt"::text`.as("createdAt")
+          ])
+          .where("id", "in", orderLineIds)
+          .where("companyId", "=", companyId)
+          .execute()
+      : [],
+    itemIds.length > 0
+      ? db
+          .selectFrom("item")
+          .leftJoin("itemShelfLife", (join) =>
+            join
+              .onRef("itemShelfLife.itemId", "=", "item.id")
+              .onRef("itemShelfLife.companyId", "=", "item.companyId")
+          )
+          .select([
+            "item.id",
+            "item.readableId",
+            "item.readableIdWithRevision",
+            "item.itemTrackingType",
+            "itemShelfLife.mode as shelfLifeMode",
+            sql<
+              string | null
+            >`resolve_shelf_life_start_for_receipt(item.id, ${receiptId})::text`.as(
+              "resolvedExpirationDate"
+            )
+          ])
+          .where("item.id", "in", itemIds)
+          .where("item.companyId", "=", companyId)
+          .execute()
+      : [],
+    itemIds.length > 0
+      ? db
+          .selectFrom("batchProperty")
+          .select(["id", "itemId"])
+          .where("itemId", "in", itemIds)
+          .where("companyId", "=", companyId)
+          .execute()
+      : []
+  ]);
+
+  const propertyIds = new Map<string, string[]>();
+  for (const property of properties) {
+    propertyIds.set(property.itemId, [
+      ...(propertyIds.get(property.itemId) ?? []),
+      property.id
+    ]);
+  }
+
+  // Units of the file's identities elsewhere, and what they have been through.
+  const elsewhere = (
+    await unitsOfSerials(db, companyId, importIdentities(args.rows, items))
+  ).filter(
+    (unit) =>
+      (unit.attributes as Record<string, unknown> | null)?.Receipt !== receiptId
+  );
+  const receiptOf = (attributes: unknown) => {
+    const value = (attributes as Record<string, unknown> | null)?.Receipt;
+    return typeof value === "string" ? value : null;
+  };
+  const history = new Set<string>();
+  const voided = new Set<string>();
+  for (const batch of inBatches(elsewhere)) {
+    const [withHistory, voidedReceipts] = await Promise.all([
+      idsWithLiveStockHistory(
+        db,
+        companyId,
+        batch.map((unit) => unit.id)
+      ),
+      voidedReceiptIds(
+        db,
+        companyId,
+        batch.flatMap((unit) => receiptOf(unit.attributes) ?? [])
+      )
+    ]);
+    for (const id of withHistory) history.add(id);
+    for (const id of voidedReceipts) voided.add(id);
+  }
+  const draftHistory = new Set<string>();
+  for (const batch of inBatches(units)) {
+    for (const id of await idsWithLiveStockHistory(
+      db,
+      companyId,
+      batch.map((unit) => unit.id)
+    )) {
+      draftHistory.add(id);
+    }
+  }
+  const claims = new Map<string, ReceiptSerialImportState["claims"][number]>();
+  for (const unit of elsewhere) {
+    const key = serialIdentityKeyOf({
+      itemId: unit.itemId,
+      serialNumber: unit.readableId ?? ""
+    });
+    const claim = claims.get(key) ?? {
+      itemId: unit.itemId,
+      serialNumber: unit.readableId ?? "",
+      candidates: []
+    };
+    const receiptIdOfUnit = receiptOf(unit.attributes);
+    claim.candidates.push({
+      id: unit.id,
+      receiptId: receiptIdOfUnit,
+      onVoidedReceipt: !!receiptIdOfUnit && voided.has(receiptIdOfUnit),
+      hasLiveHistory: history.has(unit.id)
+    });
+    claims.set(key, claim);
+  }
+
+  return {
+    receipt,
+    purchaseOrder: purchaseOrder ?? null,
+    lines,
+    purchaseOrderLines,
+    items: items.map((item) => ({
+      id: item.id,
+      readableId: item.readableId,
+      readableIdWithRevision: item.readableIdWithRevision,
+      itemTrackingType: item.itemTrackingType,
+      shelfLifeMode:
+        (item.shelfLifeMode as ReceiptSerialImportShelfLifeMode | null) ?? null,
+      resolvedExpirationDate: item.resolvedExpirationDate,
+      batchPropertyIds: propertyIds.get(item.id) ?? []
+    })),
+    units: units.map((unit) => {
+      const attributes = (unit.attributes ?? {}) as Record<string, unknown>;
+      const ids = unit.itemId ? (propertyIds.get(unit.itemId) ?? []) : [];
+      return {
+        id: unit.id,
+        serialNumber: unit.readableId,
+        itemId: unit.itemId,
+        receiptLineId: unit.receiptLineId,
+        index: unit.index,
+        expirationDate: unit.expirationDate,
+        properties: Object.fromEntries(
+          ids.filter((id) => id in attributes).map((id) => [id, attributes[id]])
+        ),
+        hasLiveHistory: draftHistory.has(unit.id)
+      };
+    }),
+    claims: [...claims.values()],
+    fixedAssetLines
+  };
+}
+
+export type ReceiptSerialImportStage =
+  | { outcome: "notFound" }
+  | { outcome: "locked"; status: Database["public"]["Enums"]["receiptStatus"] }
+  | { outcome: "notPurchaseOrder" }
+  | {
+      outcome: "planned";
+      state: ReceiptSerialImportState;
+      plan: ReceiptSerialImportPlan;
+      wrote: boolean;
+    };
+
+/**
+ * Plans an import under the writer's locks and, when `decide` says so,
+ * writes the plan in the same transaction: every new unit, every unit taken
+ * over from a voided receipt and every changed quantity commit together or
+ * not at all. `decide` sees the state read under the locks and the plan made
+ * from it; it writes nothing itself.
+ */
+export async function stageReceiptSerialImport(
+  db: Kysely<KyselyDatabase>,
+  args: {
+    companyId: string;
+    receiptId: string;
+    userId: string;
+    rows: ReceiptSerialImportRow[];
+    lockTimeout: string;
+    plan: (state: ReceiptSerialImportState) => ReceiptSerialImportPlan;
+    /** The id each new unit is written under. */
+    newUnitId: (unit: ReceiptSerialImportWrite) => string;
+    decide: (
+      state: ReceiptSerialImportState,
+      plan: ReceiptSerialImportPlan
+    ) => boolean;
+  }
+): Promise<ReceiptSerialImportStage> {
+  const { companyId, receiptId } = args;
+  return db.transaction().execute(async (trx) => {
+    await sql`SELECT set_config('lock_timeout', ${args.lockTimeout}, true)`.execute(
+      trx
+    );
+    const receipt = await trx
+      .selectFrom("receipt")
+      .select(["status", "sourceDocument", "sourceDocumentId"])
+      .where("id", "=", receiptId)
+      .where("companyId", "=", companyId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!receipt) return { outcome: "notFound" };
+    if (receipt.status !== "Draft") {
+      return { outcome: "locked", status: receipt.status };
+    }
+    if (receipt.sourceDocument !== "Purchase Order") {
+      return { outcome: "notPurchaseOrder" };
+    }
+
+    const lines = await trx
+      .selectFrom("receiptLine")
+      .select(["id", "lineId", "itemId"])
+      .where("receiptId", "=", receiptId)
+      .where("companyId", "=", companyId)
+      .orderBy("id")
+      .forUpdate()
+      .execute();
+    // Everything the summary shows is held still until the write commits.
+    await trx
+      .selectFrom("receiptFixedAssetLine")
+      .select("id")
+      .where("receiptId", "=", receiptId)
+      .where("companyId", "=", companyId)
+      .orderBy("id")
+      .forShare()
+      .execute();
+    if (receipt.sourceDocumentId) {
+      await trx
+        .selectFrom("purchaseOrder")
+        .select("id")
+        .where("id", "=", receipt.sourceDocumentId)
+        .where("companyId", "=", companyId)
+        .forShare()
+        .execute();
+    }
+    const orderLineIds = [
+      ...new Set(lines.flatMap((line) => (line.lineId ? [line.lineId] : [])))
+    ].sort();
+    if (orderLineIds.length > 0) {
+      await trx
+        .selectFrom("purchaseOrderLine")
+        .select("id")
+        .where("id", "in", orderLineIds)
+        .where("companyId", "=", companyId)
+        .orderBy("id")
+        .forShare()
+        .execute();
+    }
+    const itemIds = [...new Set(lines.map((line) => line.itemId))];
+    const items =
+      itemIds.length > 0
+        ? await trx
+            .selectFrom("item")
+            .select(["id", "readableId", "readableIdWithRevision"])
+            .where("id", "in", itemIds)
+            .where("companyId", "=", companyId)
+            .execute()
+        : [];
+    await lockSerialClaims(trx, companyId, importIdentities(args.rows, items));
+
+    const state = await readReceiptSerialImportState(trx, {
+      companyId,
+      receiptId,
+      rows: args.rows
+    });
+    if (!state) return { outcome: "notFound" };
+    const plan = args.plan(state);
+    if (plan.issues.length > 0 || !args.decide(state, plan)) {
+      return { outcome: "planned", state, plan, wrote: false };
+    }
+    await writeReceiptSerialImport(trx, {
+      companyId,
+      receiptId,
+      userId: args.userId,
+      state,
+      plan,
+      newUnitId: args.newUnitId
+    });
+    return { outcome: "planned", state, plan, wrote: true };
+  });
+}
+
+/** Writes a plan: new units in batches, taken-over units in batches, then the
+ *  changed quantities, all in the caller's transaction. */
+async function writeReceiptSerialImport(
+  trx: Kysely<KyselyDatabase>,
+  args: {
+    companyId: string;
+    receiptId: string;
+    userId: string;
+    state: ReceiptSerialImportState;
+    plan: ReceiptSerialImportPlan;
+    newUnitId: (unit: ReceiptSerialImportWrite) => string;
+  }
+) {
+  const { companyId, receiptId, userId, state, plan } = args;
+  const items = new Map(state.items.map((item) => [item.id, item]));
+  const attributesOf = (unit: ReceiptSerialImportPlan["units"][number]) => ({
+    "Receipt Line": unit.receiptLineId,
+    Receipt: receiptId,
+    "Receipt Line Index": unit.index,
+    ...(state.receipt.supplierId ? { Supplier: state.receipt.supplierId } : {}),
+    ...unit.properties
+  });
+  const readableOf = (itemId: string) => {
+    const item = items.get(itemId);
+    return item?.readableIdWithRevision ?? item?.readableId ?? null;
+  };
+
+  for (const batch of inBatches(plan.units.filter((unit) => !unit.entityId))) {
+    await trx
+      .insertInto("trackedEntity")
+      .values(
+        batch.map((unit) => ({
+          id: args.newUnitId(unit),
+          quantity: 1,
+          status: "On Hold" as const,
+          sourceDocument: "Item",
+          sourceDocumentId: unit.itemId,
+          sourceDocumentReadableId: readableOf(unit.itemId),
+          readableId: unit.serialNumber,
+          attributes: JSON.stringify(attributesOf(unit)),
+          companyId,
+          createdBy: userId,
+          itemId: unit.itemId,
+          expirationDate: unit.expirationDate
+        }))
+      )
+      .execute();
+  }
+
+  // A unit from a voided receipt was drained to 0 / Consumed: it starts again
+  // as a new draft serial starts, under the same id.
+  for (const batch of inBatches(plan.units.filter((unit) => unit.entityId))) {
+    const values = JSON.stringify(
+      batch.map((unit) => ({
+        id: unit.entityId,
+        serial: unit.serialNumber,
+        attributes: attributesOf(unit),
+        readable: readableOf(unit.itemId),
+        item: unit.itemId,
+        expiry: unit.expirationDate
+      }))
+    );
+    const updated = await sql`
+      UPDATE "trackedEntity" AS t SET
+        "readableId" = v.serial,
+        "attributes" = v.attributes,
+        "sourceDocumentReadableId" = v.readable,
+        "itemId" = v.item,
+        "expirationDate" = v.expiry::date,
+        "quantity" = 1,
+        "status" = 'On Hold',
+        "updatedBy" = ${userId}
+      FROM jsonb_to_recordset(${values}::jsonb)
+        AS v(id text, serial text, attributes jsonb, readable text, item text, expiry text)
+      WHERE t."id" = v.id
+        AND t."companyId" = ${companyId}
+        AND t."status" = ANY(${trackedEntityStatus.from("On Hold")}::"trackedEntityStatus"[])
+    `.execute(trx);
+    if (Number(updated.numAffectedRows ?? 0) !== batch.length) {
+      throw new Error("A serial from a voided receipt could not be taken over");
+    }
+  }
+
+  if (plan.quantities.length > 0) {
+    const values = JSON.stringify(
+      plan.quantities.map((line) => ({
+        id: line.receiptLineId,
+        quantity: line.receivedQuantity
+      }))
+    );
+    const updated = await sql`
+      UPDATE "receiptLine" AS l SET
+        "receivedQuantity" = v.quantity,
+        "updatedBy" = ${userId},
+        "updatedAt" = ${datetime.timestamp()}
+      FROM jsonb_to_recordset(${values}::jsonb) AS v(id text, quantity numeric)
+      WHERE l."id" = v.id
+        AND l."receiptId" = ${receiptId}
+        AND l."companyId" = ${companyId}
+    `.execute(trx);
+    if (Number(updated.numAffectedRows ?? 0) !== plan.quantities.length) {
+      throw new Error("A receipt line of the import could not be updated");
+    }
+  }
+}
+
+/** What a receipt serial import confirmation binds. Digests are SHA-256 hex. */
+export type ReceiptSerialImportConfirmation = {
+  v: 1;
+  companyId: string;
+  receiptId: string;
+  userId: string;
+  /** The upload's path: another upload of the same bytes is another file. */
+  path: string;
+  /** Names the units this preview adds (`receiptSerialImportUnitId`). */
+  nonce: string;
+  /** The uploaded bytes. */
+  file: string;
+  mapping: [string, string | null, string | null, string | null];
+  /** `receiptSerialImportStateKey` of the state previewed. */
+  before: string;
+  /** `receiptSerialImportResultKey` of the draft it promises. */
+  result: string;
+  changesQuantity: boolean;
+};
+
+const ID_ALPHABET =
+  "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/**
+ * The id a new unit of a confirmed import is written under: the same for the
+ * confirmation's every retry, and unlike any other preview's, so the result a
+ * confirmation promises can name the records it creates.
+ */
+export function receiptSerialImportUnitId(
+  nonce: string,
+  unit: Pick<ReceiptSerialImportWrite, "itemId" | "serialNumber">
+): string {
+  const digest = createHmac("sha256", nonce)
+    .update(JSON.stringify([unit.itemId, unit.serialNumber]))
+    .digest();
+  return Array.from(
+    digest.subarray(0, 21),
+    (byte) => ID_ALPHABET[byte % ID_ALPHABET.length]
+  ).join("");
+}
+
+export const sha256Hex = (value: string | Uint8Array) =>
+  createHash("sha256").update(value).digest("hex");
+
+function confirmationKey(secret: string): Buffer {
+  // An empty secret would give every deployment the same key.
+  if (!secret) throw new Error("Receipt serial imports need SESSION_SECRET");
+  return Buffer.from(
+    hkdfSync("sha256", secret, "carbon", "receipt-serial-import/1", 32)
+  );
+}
+
+/** A confirmation the server issued and can check: payload and its HMAC. */
+export function signReceiptSerialImport(
+  secret: string,
+  confirmation: ReceiptSerialImportConfirmation
+): string {
+  const body = Buffer.from(JSON.stringify(confirmation)).toString("base64url");
+  const mac = createHmac("sha256", confirmationKey(secret))
+    .update(body)
+    .digest("base64url");
+  return `${body}.${mac}`;
+}
+
+/** The confirmation `token` carries, or null when this server did not sign
+ *  it as it reads now. */
+export function readReceiptSerialImportConfirmation(
+  secret: string,
+  token: string
+): ReceiptSerialImportConfirmation | null {
+  const [body, mac, ...rest] = token.split(".");
+  if (!body || !mac || rest.length > 0) return null;
+  const expected = createHmac("sha256", confirmationKey(secret))
+    .update(body)
+    .digest();
+  const given = Buffer.from(mac, "base64url");
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    return parsed?.v === 1 ? (parsed as ReceiptSerialImportConfirmation) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Downloads an import upload through the caller's client and the company
+ *  bucket, so a path outside the caller's company files reads nothing. */
+export async function downloadReceiptSerialImport(
+  client: SupabaseClient<Database>,
+  args: { companyId: string; filePath: string }
+): Promise<
+  | { ok: true; bytes: Uint8Array }
+  | { ok: false; reason: "notFound" | "failed"; error: unknown }
+> {
+  const file = await storage(client)
+    .company(args.companyId)
+    .download(args.filePath);
+  if (file.error || !file.data) {
+    const missing = await isStorageNotFound(file.error);
+    return {
+      ok: false,
+      reason: missing ? "notFound" : "failed",
+      error: file.error
+    };
+  }
+  return { ok: true, bytes: new Uint8Array(await file.data.arrayBuffer()) };
+}
+
+export const RECEIPT_IMPORT_NOT_PURCHASE_ORDER =
+  "Serial numbers can be imported only on a purchase order receipt";
+
+export const receiptSerialImportMappingKey = (
+  mapping: ReceiptSerialImportMapping
+): ReceiptSerialImportConfirmation["mapping"] => [
+  "v1",
+  mapping.partNumber,
+  mapping.serialNumber,
+  mapping.expirationDate ?? null
+];
+
+/** The receipt as the import may use it: the caller's company, Draft, from a
+ *  purchase order. */
+export async function receiptOpenForImport(
+  ctx: ServiceContext,
+  receiptId: string
+) {
+  const receipt = await receiptForImport(ctx.asSystem.pg, {
+    companyId: ctx.company.id,
+    receiptId
+  });
+  if (!receipt)
+    return new NotFoundError({ message: "The receipt could not be found" });
+  if (receipt.status !== "Draft") {
+    return new RuleError({
+      message: "A posted receipt can no longer be changed"
+    });
+  }
+  if (receipt.sourceDocument !== "Purchase Order") {
+    return new RuleError({ message: RECEIPT_IMPORT_NOT_PURCHASE_ORDER });
+  }
+  return receipt;
+}
+
+/** Downloads and reads the upload, before any lock is taken. */
+export async function loadReceiptSerialImport(
+  ctx: ServiceContext,
+  input: { filePath: string; mapping: ReceiptSerialImportMapping }
+): Promise<{ digest: string; file: ReceiptSerialImportFile } | ServiceError> {
+  if (!isReceiptSerialImportPath(ctx.company.id, input.filePath)) {
+    return new ValidationError({
+      message: "Upload the file to import again"
+    });
+  }
+  const download = await downloadReceiptSerialImport(ctx.asCaller.supabase, {
+    companyId: ctx.company.id,
+    filePath: input.filePath
+  });
+  if (!download.ok) {
+    return download.reason === "notFound"
+      ? new NotFoundError({ message: "The uploaded file could not be found" })
+      : new InternalError({
+          message: "The uploaded file could not be read",
+          cause: download.error
+        });
+  }
+  if (download.bytes.length > RECEIPT_SERIAL_IMPORT_MAX_BYTES) {
+    return new ValidationError({ message: "The file is larger than 5 MB" });
+  }
+  const digest = sha256Hex(download.bytes);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(download.bytes);
+  } catch {
+    return {
+      digest,
+      file: {
+        headers: [],
+        rowCount: 0,
+        rows: [],
+        issues: [
+          {
+            line: null,
+            partNumber: null,
+            serialNumber: null,
+            message: "The file is not UTF-8 text; save it as CSV UTF-8"
+          }
+        ]
+      }
+    };
+  }
+  return {
+    digest,
+    file: readReceiptSerialImportFile(parseCsvLines(text), input.mapping)
+  };
+}
+
+/** The preview of a plan, with a confirmation for exactly that state. */
+export function receiptSerialImportPreview(
+  ctx: ServiceContext,
+  args: {
+    secret: string;
+    receiptId: string;
+    filePath: string;
+    mapping: ReceiptSerialImportMapping;
+    digest: string;
+    file: ReceiptSerialImportFile;
+    state: ReceiptSerialImportState;
+    plan: ReceiptSerialImportPlan;
+  }
+): ReceiptSerialImportPreview {
+  const { file, plan } = args;
+  const nonce = randomBytes(16).toString("base64url");
+  if (plan.issues.length > 0) {
+    return {
+      status: "invalid",
+      headers: file.headers,
+      rowCount: file.rowCount,
+      issues: plan.issues
+    };
+  }
+  return {
+    status: "ready",
+    headers: file.headers,
+    rowCount: file.rowCount,
+    lines: plan.lines,
+    alsoPosting: plan.alsoPosting,
+    changesQuantity: plan.changesQuantity,
+    confirmation: signReceiptSerialImport(args.secret, {
+      v: 1,
+      companyId: ctx.company.id,
+      receiptId: args.receiptId,
+      userId: ctx.auditUserId,
+      path: args.filePath,
+      nonce,
+      file: args.digest,
+      mapping: receiptSerialImportMappingKey(args.mapping),
+      before: sha256Hex(receiptSerialImportStateKey(args.state)),
+      result: sha256Hex(
+        receiptSerialImportResultKey(args.state, plan, (unit) =>
+          receiptSerialImportUnitId(nonce, unit)
+        )
+      ),
+      changesQuantity: plan.changesQuantity
+    })
+  };
+}
+
+/**
+ * A database error an import reports, without its message, detail or hint:
+ * those can quote a row of the supplier's file. The code and the names of
+ * the constraint, table and column say what failed.
+ */
+export function importFailureCause(error: unknown) {
+  // A Kysely query throws a DatabaseError: the driver's fields are its cause.
+  const raw = rawDatabaseError(error);
+  if (raw === null || typeof raw !== "object") return { code: null };
+  const { code, constraint, table, column } = raw as Record<string, unknown>;
+  const named = (value: unknown) => (typeof value === "string" ? value : null);
+  return {
+    code: named(code),
+    constraint: named(constraint),
+    table: named(table),
+    column: named(column)
+  };
+}
+
+/** A lock timeout or a deadlock: another write holds what this one needs. */
+export const isLockTimeout = (error: unknown) =>
+  classify(error)?.kind === "contention";
 
 export async function getReceiptFiles(
   client: SupabaseClient<Database>,
@@ -1775,9 +3154,11 @@ export async function getStorageUnitsListForLocation(
   );
 }
 
-// Tree shape from storageUnits_recursive view: each row has its 1-based depth
-// and the full ancestorPath (root → node ids). Sort by ancestorPath so the
-// caller can render a flat list that visually nests by depth.
+/**
+ * Tree shape from storageUnits_recursive view: each row has its 1-based depth
+ * and the full ancestorPath (root → node ids). Sort by ancestorPath so the
+ * caller can render a flat list that visually nests by depth.
+ */
 export async function getStorageUnitsTreeForLocation(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -1806,7 +3187,7 @@ export async function getStorageUnits(
   locationId: string,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   // Query the recursive view so the table gets depth + ancestorPath + parentId
@@ -1850,8 +3231,10 @@ export async function getEffectiveWorkCenterId(
   });
 }
 
-// Roots only (depth = 1). Honors search/filter/pagination so the table can
-// paginate top-level storage units while children load lazily on demand.
+/**
+ * Roots only (depth = 1). Honors search/filter/pagination so the table can
+ * paginate top-level storage units while children load lazily on demand.
+ */
 export const STORAGE_UNIT_ROOTS_PAGING: Paging = {
   defaultSorts: [{ column: "name", ascending: true }]
 };
@@ -1860,7 +3243,7 @@ export async function getStorageUnitRoots(
   client: SupabaseClient<Database>,
   companyId: string,
   locationId: string,
-  args: GenericQueryFilters & { search: string | null }
+  args: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("storageUnits_recursive")
@@ -1878,8 +3261,10 @@ export async function getStorageUnitRoots(
   return query;
 }
 
-// Immediate children of a single parent (one level deep). Used by the lazy
-// expand handler in the StorageUnits table.
+/**
+ * Immediate children of a single parent (one level deep). Used by the lazy
+ * expand handler in the StorageUnits table.
+ */
 export async function getStorageUnitChildren(
   client: SupabaseClient<Database>,
   parentId: string
@@ -1891,12 +3276,14 @@ export async function getStorageUnitChildren(
     .order("name");
 }
 
-// Descendants of the given root ids, from just below the roots (depth > 1) down
-// to `maxDepth` inclusive. A node is a descendant of a root when that root
-// appears in its ancestorPath, so a single `overlaps` query returns the
-// subtrees in one round trip. Used to render the tree expanded by default;
-// the depth cap keeps very deep trees from loading their entire subtree
-// eagerly — anything below `maxDepth` still lazy-loads on demand.
+/**
+ * Descendants of the given root ids, from just below the roots (depth > 1) down
+ * to `maxDepth` inclusive. A node is a descendant of a root when that root
+ * appears in its ancestorPath, so a single `overlaps` query returns the
+ * subtrees in one round trip. Used to render the tree expanded by default;
+ * the depth cap keeps very deep trees from loading their entire subtree
+ * eagerly — anything below `maxDepth` still lazy-loads on demand.
+ */
 export async function getStorageUnitSubtrees(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -1932,8 +3319,10 @@ export async function getStorageUnitSubtrees(
   };
 }
 
-// Set of storageUnit ids that have at least one child in the given location.
-// Drives whether the table renders an expand chevron on a row.
+/**
+ * Set of storageUnit ids that have at least one child in the given location.
+ * Drives whether the table renders an expand chevron on a row.
+ */
 export async function getStorageUnitParentIdsWithChildren(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -1955,10 +3344,12 @@ export async function getStorageUnitParentIdsWithChildren(
   return { data: Array.from(ids), error: null };
 }
 
-// Search-mode payload: every storage unit whose name matches `search` PLUS
-// every ancestor of each match, so the tree path renders intact. Returns the
-// flat ordered row set + the parentIds that should be pre-expanded so that
-// matches are visible to the user.
+/**
+ * Search-mode payload: every storage unit whose name matches `search` PLUS
+ * every ancestor of each match, so the tree path renders intact. Returns the
+ * flat ordered row set + the parentIds that should be pre-expanded so that
+ * matches are visible to the user.
+ */
 export async function searchStorageUnitsWithAncestors(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -2020,7 +3411,7 @@ export async function getStockMovements(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -2057,7 +3448,7 @@ export async function getShipments(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -2249,7 +3640,7 @@ export async function getShippingMethods(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -2303,10 +3694,12 @@ export async function getShippingTermsList(
     .order("name", { ascending: true });
 }
 
-// Merge >=2 same-item Available lots into ONE new entity (fresh id, summed
-// quantity, earliest expiry) with genealogy back to every parent. The `issue`
-// posting (`issueMaterial`) owns the writes; see `buildBatchMergeRecords`
-// (@carbon/utils).
+/**
+ * Merge >=2 same-item Available lots into ONE new entity (fresh id, summed
+ * quantity, earliest expiry) with genealogy back to every parent. The `issue`
+ * posting (`issueMaterial`) owns the writes; see `buildBatchMergeRecords`
+ * (@carbon/utils).
+ */
 export async function mergeTrackedEntities(
   client: SupabaseClient<Database>,
   db: Kysely<KyselyDatabase>,
@@ -2337,24 +3730,42 @@ export async function getTrackedEntities(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
+  // `itemMatch` is an empty embed: no field on a row, null unless the item
+  // matches. A unit started on a job holds the job number, not the item's, in
+  // `sourceDocumentReadableId`.
   let query = client
     .from("trackedEntity")
-    .select("*", {
+    .select((args.search ? "*, itemMatch:itemId()" : "*") as "*", {
       count: listCount(args)
     })
     .eq("companyId", companyId)
     .neq("status", "Reserved");
 
   if (args.search) {
-    query = query.or(
-      searchFilter(
-        ["id", "sourceDocumentReadableId", "readableId"],
-        args.search
-      )
-    );
+    query = query
+      .ilike("itemMatch.readableIdWithRevision", `%${escapeLike(args.search)}%`)
+      .or(
+        `${searchFilter(
+          ["id", "sourceDocumentReadableId", "readableId"],
+          args.search
+        )},itemMatch.not.is.null`
+      );
+  }
+
+  const itemFilters = new Map(
+    (args.filters ?? []).flatMap((filter) => {
+      const itemFilter =
+        filter.column === "itemId" && filter.value
+          ? trackedEntityItemFilter(filter.operator, filter.value)
+          : null;
+      return itemFilter ? [[filter, itemFilter] as const] : [];
+    })
+  );
+  for (const itemFilter of itemFilters.values()) {
+    query = query.or(itemFilter);
   }
 
   // A batch property column (`property.<label>`) is no column of the table:
@@ -2389,7 +3800,9 @@ export async function getTrackedEntities(
     {
       ...args,
       filters: args.filters?.filter(
-        (filter) => !filter.column.startsWith(BATCH_PROPERTY_COLUMN_PREFIX)
+        (filter) =>
+          !filter.column.startsWith(BATCH_PROPERTY_COLUMN_PREFIX) &&
+          !itemFilters.has(filter)
       )
     },
     TRACKED_ENTITIES_PAGING
@@ -2564,7 +3977,7 @@ export async function updateTrackedEntityExpiry(
       .from("trackedEntity")
       .update({
         expirationDate: args.expirationDate,
-        attributes: nextAttrs as unknown as Json
+        attributes: nextAttrs as unknown as NonNullable<Json>
       })
       .eq("id", args.trackedEntityId)
       .select("id")
@@ -2604,7 +4017,7 @@ export async function getWarehouseTransfers(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
+    search?: string | null;
   }
 ) {
   let query = client
@@ -2744,7 +4157,7 @@ export async function insertManualInventoryAdjustment(
       ...adjustment
     },
     postInventoryAdjustment,
-    { as: postInventoryAdjustmentPermission }
+    { as: inventoryAdjustmentPermission }
   );
 
   if (result.error) {
@@ -2762,12 +4175,14 @@ export async function insertManualInventoryAdjustment(
   return { data: result.data?.itemLedger ?? null, error: null };
 }
 
-// Authoritative effective quantity for a movement's correction group: resolve
-// the ultimate root by walking correctionOfItemLedgerId, then sum the root and
-// every correction in the group (BFS — historical count corrections chained
-// fix→fix). Mirrors the walk inside the correct-stock-movement server function;
-// the modal pre-fills from this so the user never submits a value derived from
-// an incomplete page of movements.
+/**
+ * Authoritative effective quantity for a movement's correction group: resolve
+ * the ultimate root by walking correctionOfItemLedgerId, then sum the root and
+ * every correction in the group (BFS — historical count corrections chained
+ * fix→fix). Mirrors the walk inside the correct-stock-movement server function;
+ * the modal pre-fills from this so the user never submits a value derived from
+ * an incomplete page of movements.
+ */
 export async function getStockMovementEffectiveQuantity(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -2829,7 +4244,7 @@ export const INVENTORY_COUNTS_PAGING: Paging = {
 export async function getInventoryCounts(
   client: SupabaseClient<Database>,
   companyId: string,
-  args: GenericQueryFilters & { search: string | null }
+  args: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("inventoryCount")
@@ -2857,8 +4272,10 @@ export async function getInventoryCount(
     .single();
 }
 
-// Item, then storage unit, then serial or batch number: the lines of one
-// item in one bin sit together, which the count sheet groups under a header.
+/**
+ * Item, then storage unit, then serial or batch number: the lines of one
+ * item in one bin sit together, which the count sheet groups under a header.
+ */
 export const INVENTORY_COUNT_LINES_PAGING: Paging = {
   defaultSorts: [
     { column: "itemReadableIdWithRevision", ascending: true },
@@ -2872,7 +4289,7 @@ export async function getInventoryCountLines(
   client: SupabaseClient<Database>,
   inventoryCountId: string,
   companyId: string,
-  args: GenericQueryFilters & { search: string | null }
+  args: GenericQueryFilters & { search?: string | null }
 ) {
   // Read from the `inventoryCountLines` view: it flattens item + material +
   // storage-unit attributes as top-level columns so the count detail table can
@@ -2906,14 +4323,16 @@ export const INVENTORY_COUNT_GROUPS_PAGING: Paging = {
   ]
 };
 
-// One row per (item, storage unit) of a count: the rows of the count sheet.
-// `unitNumbers` holds every serial and batch number of the group, so a search
-// for a unit's number finds the group that holds it.
+/**
+ * One row per (item, storage unit) of a count: the rows of the count sheet.
+ * `unitNumbers` holds every serial and batch number of the group, so a search
+ * for a unit's number finds the group that holds it.
+ */
 export async function getInventoryCountGroups(
   client: SupabaseClient<Database>,
   inventoryCountId: string,
   companyId: string,
-  args: GenericQueryFilters & { search: string | null }
+  args: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("inventoryCountGroups")
@@ -2934,10 +4353,12 @@ export async function getInventoryCountGroups(
   return query;
 }
 
-// For each tracked line, the bin a unit moved to or from: a unit the system
-// expects in one bin and found in another has a snapshot line and a line
-// added while counting. Only that pair is a move. A batch the system expects
-// in 2 bins is not, and its lines are absent.
+/**
+ * For each tracked line, the bin a unit moved to or from: a unit the system
+ * expects in one bin and found in another has a snapshot line and a line
+ * added while counting. Only that pair is a move. A batch the system expects
+ * in 2 bins is not, and its lines are absent.
+ */
 export async function getInventoryCountOtherBins(
   client: SupabaseClient<Database>,
   args: {
@@ -2994,8 +4415,10 @@ export async function getInventoryCountOtherBins(
   return result;
 }
 
-// The groups (item and storage unit) of the lines on a page, for their
-// headers on the count sheet.
+/**
+ * The groups (item and storage unit) of the lines on a page, for their
+ * headers on the count sheet.
+ */
 export async function getInventoryCountGroupSummaries(
   client: SupabaseClient<Database>,
   args: { inventoryCountId: string; companyId: string; groupIds: string[] }
@@ -3012,8 +4435,10 @@ export async function getInventoryCountGroupSummaries(
   return groups.data ?? [];
 }
 
-// Aggregate counts for the confirm dialog. Computed server-side so the warnings
-// stay accurate regardless of which page of lines is currently loaded.
+/**
+ * Aggregate counts for the confirm dialog. Computed server-side so the warnings
+ * stay accurate regardless of which page of lines is currently loaded.
+ */
 export async function getInventoryCountLineSummary(
   client: SupabaseClient<Database>,
   inventoryCountId: string,
@@ -3037,10 +4462,12 @@ export async function getInventoryCountLineSummary(
   };
 }
 
-// Every item-ledger adjustment a count posted (including stock-movement
-// corrections, which copy the count's documentType/documentId), found via the
-// movement's `documentType`/`documentId` back-reference. Used to show a posted
-// count what it actually did to inventory. Chronological.
+/**
+ * Every item-ledger adjustment a count posted (including stock-movement
+ * corrections, which copy the count's documentType/documentId), found via the
+ * movement's `documentType`/`documentId` back-reference. Used to show a posted
+ * count what it actually did to inventory. Chronological.
+ */
 export async function getInventoryCountMovements(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -3069,7 +4496,7 @@ export async function insertInventoryCount(
     scope?: Json;
     companyId: string;
     createdBy: string;
-    customFields?: Json;
+    customFields?: NonNullable<Json>;
   }
 ) {
   return client
@@ -3094,12 +4521,14 @@ export async function deleteInventoryCount(
   );
 }
 
-// Snapshot the current on-hand into count lines: one line per
-// (item, storage unit, tracked entity) bucket that has any ledger history in
-// scope — positive, negative, or net-zero — so the counter can verify expected-
-// empty bins and correct discrepancies. On-hand is summed from `itemLedger`
-// (status-aware: excludes Rejected, matching `get_inventory_quantities`).
-// Idempotent: safe to re-run to re-snapshot while the count is Draft.
+/**
+ * Snapshot the current on-hand into count lines: one line per
+ * (item, storage unit, tracked entity) bucket that has any ledger history in
+ * scope — positive, negative, or net-zero — so the counter can verify expected-
+ * empty bins and correct discrepancies. On-hand is summed from `itemLedger`
+ * (status-aware: excludes Rejected, matching `get_inventory_quantities`).
+ * Idempotent: safe to re-run to re-snapshot while the count is Draft.
+ */
 export async function generateInventoryCountLines(
   db: Kysely<KyselyDatabase>,
   args: {
@@ -3242,15 +4671,11 @@ export async function generateInventoryCountLines(
   });
 }
 
-// Persist a single line's counted quantity. Uses Kysely so the Draft-only guard
-// is part of the same statement: the EXISTS subquery checks the parent count is
-// still Draft *atomically* with the write, closing the TOCTOU window a separate
-// read-then-update would leave open (a concurrent Confirm can't slip in between).
-// Returns the updated row id, or undefined when the line doesn't exist or the
-// count is no longer Draft. Kysely bypasses RLS — authorize at the route first.
-// What a scanned or typed code names on a count. A serial or batch number
-// names its tracked entities (a batch split keeps the number on every part),
-// an item readable id names an item, and anything else is a new number.
+/**
+ * What a scanned or typed code names on a count. A serial or batch number
+ * names its tracked entities (a batch split keeps the number on every part),
+ * an item readable id names an item, and anything else is a new number.
+ */
 export type InventoryCountCode =
   | {
       kind: "entity";
@@ -3339,11 +4764,13 @@ export type InventoryCountUnitOutcome =
   | { outcome: "notInventory"; itemId: string }
   | { outcome: "wrongStorageUnit" };
 
-// Records one scanned or typed unit on a Draft count, in one storage unit.
-// A unit already on the count in this bin is counted; a unit on the count in
-// another bin, or on no line, gets a new line marked `foundDuringCount`. Its
-// state is Unexpected, and the post decides whether it moved or is new.
-// Returns null when the count is not Draft.
+/**
+ * Records one scanned or typed unit on a Draft count, in one storage unit.
+ * A unit already on the count in this bin is counted; a unit on the count in
+ * another bin, or on no line, gets a new line marked `foundDuringCount`. Its
+ * state is Unexpected, and the post decides whether it moved or is new.
+ * Returns null when the count is not Draft.
+ */
 export async function recordInventoryCountUnit(
   db: Kysely<KyselyDatabase>,
   args: {
@@ -3647,10 +5074,12 @@ export async function recordInventoryCountUnit(
   });
 }
 
-// Units with no serial number cannot be told apart, so a group counts them
-// as one quantity. The oldest units count first: `quantity` of them are Found,
-// the rest Missing. More than expected is refused: each extra unit needs a
-// serial number. Returns null when the count is not Draft.
+/**
+ * Units with no serial number cannot be told apart, so a group counts them
+ * as one quantity. The oldest units count first: `quantity` of them are Found,
+ * the rest Missing. More than expected is refused: each extra unit needs a
+ * serial number. Returns null when the count is not Draft.
+ */
 export async function setInventoryCountUnnumberedQuantity(
   db: Kysely<KyselyDatabase>,
   args: {
@@ -3728,9 +5157,11 @@ export type AssignSerialRefusal =
   | "notFoundUnnumbered"
   | "numberTaken";
 
-// Gives a Found unit that has no serial number one. The post writes it to the
-// unit. Refuses a number another unit of the item holds, on the shelf or on
-// this count.
+/**
+ * Gives a Found unit that has no serial number one. The post writes it to the
+ * unit. Refuses a number another unit of the item holds, on the shelf or on
+ * this count.
+ */
 export async function assignInventoryCountSerial(
   db: Kysely<KyselyDatabase>,
   args: {
@@ -3857,12 +5288,14 @@ export type CountImportPlan =
       deletes: string[];
     };
 
-// Plans a count results file against the count, with no database access. A
-// file is a full count of each (item, storage unit) group it counts a row of:
-// units of the group it does not list become Missing, and units added while
-// counting that it does not list are removed. A row with no quantity is not
-// counted yet and leaves its unit as it is. Every error is collected; a file
-// with any error plans no write.
+/**
+ * Plans a count results file against the count, with no database access. A
+ * file is a full count of each (item, storage unit) group it counts a row of:
+ * units of the group it does not list become Missing, and units added while
+ * counting that it does not list are removed. A row with no quantity is not
+ * counted yet and leaves its unit as it is. Every error is collected; a file
+ * with any error plans no write.
+ */
 export function planInventoryCountImport(input: {
   rows: InventoryCountCsvRow[];
   items: CountImportItem[];
@@ -4150,10 +5583,12 @@ export function planInventoryCountImport(input: {
   };
 }
 
-// Imports a count results file onto a Draft count, all or nothing. Reads the
-// count, the items, the storage units and the units the file names, plans the
-// file with `planInventoryCountImport`, and writes it in 3 statements. Returns
-// null when the count is not Draft.
+/**
+ * Imports a count results file onto a Draft count, all or nothing. Reads the
+ * count, the items, the storage units and the units the file names, plans the
+ * file with `planInventoryCountImport`, and writes it in 3 statements. Returns
+ * null when the count is not Draft.
+ */
 export async function importInventoryCountRows(
   db: Kysely<KyselyDatabase>,
   args: {
@@ -4349,9 +5784,11 @@ export async function importInventoryCountRows(
   });
 }
 
-// Removes a line the counter added (an Unexpected unit) from a Draft count.
-// Snapshot lines stay: count them 0 instead. Returns null when nothing was
-// removed.
+/**
+ * Removes a line the counter added (an Unexpected unit) from a Draft count.
+ * Snapshot lines stay: count them 0 instead. Returns null when nothing was
+ * removed.
+ */
 export async function removeInventoryCountUnit(
   db: Kysely<KyselyDatabase>,
   args: { lineId: string; companyId: string }
@@ -4379,6 +5816,14 @@ export async function removeInventoryCountUnit(
     .executeTakeFirst();
 }
 
+/**
+ * Persist a single line's counted quantity. Uses Kysely so the Draft-only guard
+ * is part of the same statement: the EXISTS subquery checks the parent count is
+ * still Draft *atomically* with the write, closing the TOCTOU window a separate
+ * read-then-update would leave open (a concurrent Confirm can't slip in between).
+ * Returns the updated row id, or undefined when the line doesn't exist or the
+ * count is no longer Draft. Kysely bypasses RLS — authorize at the route first.
+ */
 export async function updateInventoryCountLine(
   db: Kysely<KyselyDatabase>,
   args: z.infer<typeof inventoryCountLineValidator> & {
@@ -4429,39 +5874,37 @@ export async function updateInventoryCountStatus(
     companyId: string;
     status: Database["public"]["Enums"]["inventoryCountStatus"];
     updatedBy: string;
-    // When set, the transition only applies if the row is still in this status.
-    // The `.eq("status", expectedStatus)` makes the read-then-write atomic, so a
-    // concurrent transition can't be clobbered (0 rows matched → `.single()`
-    // errors and the caller surfaces a failure).
+    // When set, the transition only applies if the row is still in this status,
+    // so a concurrent transition can't be clobbered (0 rows matched →
+    // `.single()` errors and the caller surfaces a failure).
     expectedStatus?: Database["public"]["Enums"]["inventoryCountStatus"];
   }
 ) {
   const { id, companyId, status, updatedBy, expectedStatus } = args;
-  let query = client
+  return client
     .from("inventoryCount")
     .update({ status, updatedBy, updatedAt: new Date().toISOString() })
     .eq("id", id)
-    .eq("companyId", companyId);
-  if (expectedStatus) query = query.eq("status", expectedStatus);
-  return query.select("id").single();
+    .eq("companyId", companyId)
+    .in(
+      "status",
+      inventoryCountStatus.from(
+        status,
+        expectedStatus ? [expectedStatus] : undefined
+      )
+    )
+    .select("id")
+    .single();
 }
 
 export async function updateBatchPropertyOrder(
   client: SupabaseClient<Database>,
-  data: Omit<
-    z.infer<typeof batchPropertyOrderValidator>,
-    "batchPropertyGroupId"
-  > & {
-    batchPropertyGroupId?: string | null;
-    updatedBy: string;
-  }
+  data: z.infer<typeof batchPropertyOrderValidator> & { updatedBy: string }
 ) {
-  // batchProperty has no group column; the group is not stored.
-  const { batchPropertyGroupId: _group, ...order } = data;
   return requireAffected(
     client
       .from("batchProperty")
-      .update(sanitize(order))
+      .update(sanitize(data))
       .eq("id", data.id)
       .select("id")
   );
@@ -4493,6 +5936,7 @@ export async function updateStockTransferStatus(
         updatedBy
       })
       .eq("id", id)
+      .in("status", stockTransferStatus.from(status))
       .select("id")
   );
 }
@@ -4517,9 +5961,11 @@ export async function completeStockTransfer(
       .forUpdate()
       .executeTakeFirst();
     if (!transfer) return "notFound";
-    if (transfer.status !== "Released" && transfer.status !== "In Progress") {
-      return "status";
-    }
+    const completable = stockTransferStatus.from("Completed", [
+      "Released",
+      "In Progress"
+    ]);
+    if (!completable.includes(transfer.status)) return "status";
     const picked = await trx
       .selectFrom("stockTransferLine")
       .select("id")
@@ -4540,6 +5986,7 @@ export async function completeStockTransfer(
       })
       .where("id", "=", id)
       .where("companyId", "=", companyId)
+      .where("status", "in", completable)
       .execute();
     return null;
   });
@@ -4590,7 +6037,7 @@ export async function refuseLinesideKitRack(
     workCenterId?: string | null;
     parentId?: string | null;
   }
-): Promise<CarbonError | null> {
+): Promise<ServiceError | null> {
   if (!unit.kitRack) return null;
   let lineside = Boolean(unit.workCenterId);
   if (!lineside && unit.parentId) {
@@ -4599,16 +6046,17 @@ export async function refuseLinesideKitRack(
       unit.parentId
     );
     if (inherited.error) {
-      return ctx.error(
-        "internal",
-        "Failed to save storage unit",
-        inherited.error
-      );
+      return new InternalError({
+        message: "Failed to save storage unit",
+        cause: inherited.error
+      });
     }
     lineside = Boolean(inherited.data);
   }
   return lineside
-    ? ctx.error("rule", "A kit rack cannot be assigned to a work center")
+    ? new RuleError({
+        message: "A kit rack cannot be assigned to a work center"
+      })
     : null;
 }
 
@@ -4620,7 +6068,7 @@ export async function refuseLinesideKitRack(
 export async function refuseNonNettableKanbanUnits(
   ctx: ServiceContext,
   storageUnitIds: (string | null | undefined)[]
-): Promise<CarbonError | null> {
+): Promise<ServiceError | null> {
   const ids = storageUnitIds.filter((id): id is string => !!id);
   if (ids.length === 0) return null;
   const { data, error } = await ctx.asCaller.supabase
@@ -4630,29 +6078,40 @@ export async function refuseNonNettableKanbanUnits(
     .eq("companyId", ctx.company.id)
     .eq("effectiveNettable", false);
   if (error) {
-    return ctx.error("internal", "Failed to check the storage units", error);
+    return new InternalError({
+      message: "Failed to check the storage units",
+      cause: error
+    });
   }
   const unit = data?.[0];
   if (!unit) return null;
-  return ctx.error(
-    "rule",
-    `${unit.name} is non-nettable. A kanban cannot replenish into or from a non-nettable storage unit.`
-  );
+  return new RuleError({
+    message: `${unit.name} is non-nettable. A kanban cannot replenish into or from a non-nettable storage unit.`
+  });
 }
+
+type KanbanWrite = Omit<
+  z.infer<typeof kanbanValidator>,
+  "id" | "autoRelease" | "autoStartJob" | "conversionFactor"
+> & {
+  autoRelease?: boolean;
+  autoStartJob?: boolean;
+  conversionFactor?: number;
+};
 
 export async function upsertKanban(
   client: SupabaseClient<Database>,
   kanban:
-    | (Omit<z.infer<typeof kanbanValidator>, "id"> & {
+    | (KanbanWrite & {
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
-    | (Omit<z.infer<typeof kanbanValidator>, "id"> & {
+    | (KanbanWrite & {
         id: string;
         companyId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   // kanban has no customFields column. Its kanbanId is numbered by the
@@ -4708,13 +6167,13 @@ export async function upsertReceipt(
         receiptId: string;
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof receiptValidator>, "id" | "receiptId"> & {
         id: string;
         receiptId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in receipt) {
@@ -4753,23 +6212,25 @@ export async function upsertStorageUnit(
   storageUnit:
     | (Omit<
         z.infer<typeof storageUnitValidator>,
-        "id" | "nonNettable" | "kitRack"
+        "id" | "storageTypeIds" | "nonNettable" | "kitRack"
       > & {
+        storageTypeIds?: string[];
         nonNettable?: boolean;
         kitRack?: boolean;
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<
         z.infer<typeof storageUnitValidator>,
-        "id" | "nonNettable" | "kitRack"
+        "id" | "storageTypeIds" | "nonNettable" | "kitRack"
       > & {
+        storageTypeIds?: string[];
         nonNettable?: boolean;
         kitRack?: boolean;
         id: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in storageUnit) {
@@ -4799,12 +6260,12 @@ export async function upsertShippingMethod(
     | (Omit<z.infer<typeof shippingMethodValidator>, "id"> & {
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof shippingMethodValidator>, "id"> & {
         id: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in shippingMethod) {
@@ -4833,13 +6294,13 @@ export async function upsertShipment(
         shipmentId: string;
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof shipmentValidator>, "id" | "shipmentId"> & {
         id: string;
         shipmentId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in shipment) {
@@ -4864,7 +6325,7 @@ export async function upsertStockTransfer(
         stockTransferId: string;
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       }
     | {
         id: string;
@@ -4872,7 +6333,7 @@ export async function upsertStockTransfer(
         stockTransferId: string;
         companyId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       }
 ) {
   if ("createdBy" in stockTransfer) {
@@ -4947,13 +6408,13 @@ export async function upsertWarehouseTransfer(
         transferId: string;
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof warehouseTransferValidator>, "id" | "transferId"> & {
         id: string;
         transferId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in transfer) {
@@ -4993,6 +6454,7 @@ export async function updateWarehouseTransferStatus(
         updatedAt: new Date().toISOString()
       })
       .eq("id", transferId)
+      .in("status", warehouseTransferStatus.from(status))
       .select("id")
   );
 }
@@ -5097,6 +6559,19 @@ export async function getStorageTypeUsage(
     .limit(5);
 }
 
+/** Counts the items whose storage type this is; deleting the type clears theirs. */
+export async function getStorageTypeItemCount(
+  client: SupabaseClient<Database>,
+  id: string,
+  companyId: string
+) {
+  return client
+    .from("itemStorage")
+    .select("itemId", { count: "exact", head: true })
+    .eq("companyId", companyId)
+    .eq("storageTypeId", id);
+}
+
 /** Deletes a storage type and takes it off every storage unit that has it, in one transaction. */
 export async function deleteStorageTypeWithCascade(
   db: Kysely<KyselyDatabase>,
@@ -5127,7 +6602,7 @@ export const STORAGE_TYPES_PAGING: Paging = {
 export async function getStorageTypes(
   client: SupabaseClient<Database>,
   companyId: string,
-  args?: GenericQueryFilters & { search: string | null }
+  args?: GenericQueryFilters & { search?: string | null }
 ) {
   let query = client
     .from("storageType")
@@ -5168,13 +6643,13 @@ export async function upsertStorageType(
         nonNettable?: boolean;
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof storageTypeValidator>, "id" | "nonNettable"> & {
         nonNettable?: boolean;
         id: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in storageType) {
@@ -5241,10 +6716,10 @@ export async function getPickingLists(
   client: SupabaseClient<Database>,
   companyId: string,
   args: GenericQueryFilters & {
-    search: string | null;
-    status: string | null;
-    assignee: string | null;
-    locationId: string | null;
+    search?: string | null;
+    status?: string | null;
+    assignee?: string | null;
+    locationId?: string | null;
   }
 ) {
   let query = client
@@ -5288,6 +6763,29 @@ export async function getPickingList(
     )
     .eq("id", pickingListId)
     .single();
+}
+
+/**
+ * The job's picking lists that are not cancelled, newest first. One read: the inner
+ * join keeps a list once however many of the job's lines it holds, and the
+ * `pickingListLine_jobId_idx` index serves the filter.
+ */
+export async function getPickingListsForJob(
+  client: SupabaseClient<Database>,
+  jobId: string,
+  companyId: string
+) {
+  return (
+    client
+      .from("pickingList")
+      .select("id, pickingListId, pickingListLine!inner(jobId)")
+      .eq("companyId", companyId)
+      .eq("pickingListLine.jobId", jobId)
+      .neq("status", "Cancelled")
+      .order("createdAt", { ascending: false })
+      // Lists made in one transaction share a createdAt; keep their order fixed.
+      .order("pickingListId", { ascending: false })
+  );
 }
 
 export async function getPicksByJobMaterial(
@@ -5671,13 +7169,13 @@ export async function upsertPickingList(
         pickingListId: string;
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof pickingListValidator>, "id" | "pickingListId"> & {
         id: string;
         pickingListId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in pickingList) {
@@ -5703,10 +7201,12 @@ export type UnresolvedPickingListLine = {
   outstanding: number;
 };
 
-// Lines still owing material when Finish is pressed. "Unresolved" = a line the
-// operator neither fully picked, cancelled, nor explicitly marked Short — i.e.
-// silently left behind. `hasShort` reports whether any acknowledged shortfall
-// exists, which forces the final header status to Partial rather than Completed.
+/**
+ * Lines still owing material when Finish is pressed. "Unresolved" = a line the
+ * operator neither fully picked, cancelled, nor explicitly marked Short — i.e.
+ * silently left behind. `hasShort` reports whether any acknowledged shortfall
+ * exists, which forces the final header status to Partial rather than Completed.
+ */
 export async function getUnresolvedPickingListLines(
   client: SupabaseClient<Database>,
   pickingListId: string,
@@ -5779,6 +7279,7 @@ export async function cancelOpenPickingListsForJob(
           lines.map((line) => line.id)
         )
         .where("companyId", "=", args.companyId)
+        .where("status", "in", pickingListLineStatus.from("Cancelled"))
         .execute();
 
       const pickingListIds = Array.from(
@@ -5800,6 +7301,7 @@ export async function cancelOpenPickingListsForJob(
         .set({ status: "Cancelled", updatedBy: args.userId, updatedAt: now })
         .where("id", "in", emptied)
         .where("companyId", "=", args.companyId)
+        .where("status", "in", pickingListStatus.from("Cancelled"))
         .execute();
     });
     return { error: null };
@@ -5824,6 +7326,7 @@ export async function updatePickingListStatus(
         updatedAt: new Date().toISOString()
       })
       .eq("id", pickingListId)
+      .in("status", pickingListStatus.from(status))
       .select("id")
   );
 }
@@ -7003,10 +8506,17 @@ export async function pickPickingListLine(
         })
         .eq("id", line.id)
         .eq("companyId", args.companyId)
+        .in("status", pickingListLineStatus.from("Short"))
         .select("id")
     );
     if (update.error) {
-      return { data: null, error: update.error };
+      return {
+        data: null,
+        error:
+          update.error.code === NOT_APPLIED_CODE
+            ? pickingListLineStatus.refusal(line.status, "Short")
+            : update.error
+      };
     }
   }
 
@@ -7030,7 +8540,7 @@ export async function insertStockTransfer(
     companyId: string;
     createdBy: string;
     stockTransferId?: string;
-    customFields?: Json;
+    customFields?: NonNullable<Json>;
   }
 ): Promise<{
   data: { id: string; stockTransferId: string } | null;
@@ -7119,7 +8629,7 @@ export async function insertWarehouseTransfer(
     expectedReceiptDate?: string;
     notes?: string;
     reference?: string;
-    customFields?: Json;
+    customFields?: NonNullable<Json>;
   }
 ): Promise<{
   data: { id: string; transferId: string } | null;
@@ -7190,7 +8700,7 @@ export async function updateStockTransfer(
     locationId?: string;
     stockTransferId?: string;
     updatedBy: string;
-    customFields?: Json;
+    customFields?: NonNullable<Json>;
   }
 ): Promise<{
   data: { id: string } | null;
@@ -7225,7 +8735,7 @@ export async function updateWarehouseTransfer(
     notes?: string;
     reference?: string;
     updatedBy: string;
-    customFields?: Json;
+    customFields?: NonNullable<Json>;
   }
 ): Promise<{
   data: { id: string } | null;
@@ -7263,6 +8773,10 @@ export type Blocked = {
   violations: Violation[];
   ruleNames: Record<string, string>;
 };
+
+/** A receipt post's blocked answer. `acknowledgement` is sent back with
+ *  `acknowledged` to accept exactly these warnings. */
+export type ReceiptPostBlocked = Blocked & { acknowledgement?: string };
 
 /**
  * Every storage rule the lines break, on each surface in turn. Read as the
@@ -7335,6 +8849,79 @@ export async function refuseUnheldInspectedReceiptLines(
     plannedItemIds: new Set(held.map((line) => line.itemId)),
     lines: held
   });
+}
+
+/**
+ * Refuses receipt lines with no storage unit whose item has an active default storage
+ * unit at the line's location. Skips Non-Inventory items and lines that
+ * receive nothing. Returns the refusal message, one sentence per item, or null.
+ */
+export async function refuseReceiptLinesWithoutDefaultBin(
+  db: Kysely<KyselyDatabase>,
+  companyId: string,
+  lines: Array<{
+    itemId: string | null;
+    locationId: string | null;
+    storageUnitId: string | null;
+    receivedQuantity: number | string | null;
+  }>
+): Promise<string | null> {
+  const candidates = lines.filter(
+    (line): line is typeof line & { itemId: string; locationId: string } =>
+      !!line.itemId &&
+      !!line.locationId &&
+      !line.storageUnitId &&
+      Number(line.receivedQuantity ?? 0) > 0
+  );
+  if (candidates.length === 0) return null;
+  const itemIds = [...new Set(candidates.map((line) => line.itemId))];
+  const [defaults, items] = await Promise.all([
+    db
+      .selectFrom("pickMethod")
+      .innerJoin("storageUnit", (join) =>
+        join
+          .onRef("storageUnit.id", "=", "pickMethod.defaultStorageUnitId")
+          .onRef("storageUnit.companyId", "=", "pickMethod.companyId")
+          .onRef("storageUnit.locationId", "=", "pickMethod.locationId")
+      )
+      .select(["pickMethod.itemId", "pickMethod.locationId"])
+      .where("pickMethod.companyId", "=", companyId)
+      .where("pickMethod.itemId", "in", itemIds)
+      .where("storageUnit.active", "=", true)
+      .execute(),
+    db
+      .selectFrom("item")
+      .select([
+        "id",
+        "readableId",
+        "readableIdWithRevision",
+        "itemTrackingType"
+      ])
+      .where("companyId", "=", companyId)
+      .where("id", "in", itemIds)
+      .execute()
+  ]);
+  const missing = receiptLinesMissingDefaultBin(candidates, {
+    defaults: new Set(defaults.map((row) => `${row.itemId}:${row.locationId}`)),
+    nonInventory: new Set(
+      items
+        .filter((item) => item.itemTrackingType === "Non-Inventory")
+        .map((item) => item.id)
+    ),
+    readableIds: new Map(
+      items.map((item) => [
+        item.id,
+        item.readableIdWithRevision ?? item.readableId
+      ])
+    )
+  });
+  if (missing.length === 0) return null;
+  return missing
+    .map(
+      (readableId) =>
+        `${readableId} has a default storage unit at this location. Choose a storage unit.`
+    )
+    .join(" ");
 }
 
 /**
@@ -7495,11 +9082,11 @@ export async function refuseShippingOpenLotStock(
       : Promise.resolve(undefined)
   ]);
   const part = item?.readableIdWithRevision ?? itemId;
-  throw new InvalidInputError(
-    unit
+  throw new ValidationError({
+    message: unit
       ? `Decide the inspection lot first: ${part} in ${unit.name} is held for inspection.`
       : `Decide the inspection lot first: ${part} is held for inspection.`
-  );
+  });
 }
 
 export async function inspectionHoldAdjustmentRefusal(
@@ -7611,9 +9198,9 @@ async function lockOutsideProcessingJobs(
     .execute();
   const closed = jobs.find((job) => job.status === "Closed");
   if (closed) {
-    throw new InvalidInputError(
-      `Job ${closed.jobId} is closed, so its outside processing can no longer be received or voided.`
-    );
+    throw new ValidationError({
+      message: `Job ${closed.jobId} is closed, so its outside processing can no longer be received or voided.`
+    });
   }
 }
 
@@ -7669,19 +9256,20 @@ async function restateOutsideOperations(
     trx,
     "jobOperation",
     companyId,
-    rows
-      .filter(
-        (row) =>
-          row.status !== "Canceled" &&
-          !(keepLockedJobs && isJobLocked(row.jobStatus))
-      )
-      .map((row) => ({
-        id: row.id,
-        data: {
-          status: row.lines > 0 && row.complete ? "Done" : "In Progress",
-          quantityComplete: round(row.received)
-        }
-      }))
+    rows.flatMap((row) => {
+      const status: Database["public"]["Enums"]["jobOperationStatus"] =
+        row.lines > 0 && row.complete ? "Done" : "In Progress";
+      if (
+        !jobOperationStatus.can(row.status, status) ||
+        (keepLockedJobs && isJobLocked(row.jobStatus))
+      ) {
+        return [];
+      }
+      return [
+        { id: row.id, data: { status, quantityComplete: round(row.received) } }
+      ];
+    }),
+    jobOperationStatus
   );
 }
 
@@ -8184,7 +9772,7 @@ async function assertPutAwayUnit(
     trackedEntityId: args.trackedEntityId,
     readableId: args.readableId
   });
-  if (refusal) throw new InvalidInputError(refusal);
+  if (refusal) throw new ValidationError({ message: refusal });
 }
 
 /**
@@ -8617,57 +10205,6 @@ export async function shipmentStockWarnings(
   };
 }
 
-const CATEGORY_BY_STATUS = Object.fromEntries(
-  Object.entries(ERROR_STATUS).map(([category, status]) => [status, category])
-) as Record<number, ErrorCategory>;
-
-/**
- * A server function's failure as this operation's error, its category from
- * the function's own status. A call that returned no data and no error is
- * `internal`.
- */
-export function serverFnFailure(
-  ctx: ServiceContext,
-  error: ServerFnError | null,
-  message: string
-): CarbonError {
-  return ctx.error(
-    (error && CATEGORY_BY_STATUS[error.status]) || "internal",
-    message,
-    error
-  );
-}
-
-/**
- * A posting's refusal below 500 is written for the person and keeps its
- * message; anything else is ours, behind `message`.
- */
-export function postingFailure(
-  ctx: ServiceContext,
-  error: ServerFnError,
-  message: string
-): CarbonError {
-  return error.status < 500
-    ? serverFnFailure(ctx, error, error.message)
-    : ctx.error("internal", message, error);
-}
-
-/**
- * A count that cannot post names the lines to fix, so the page can mark them;
- * the count stays Pending. Any other failure is an error.
- */
-export function inventoryCountPostingFailure(
-  ctx: ServiceContext,
-  error: ServerFnError
-): { invalidLineIds: string[]; message: string } | CarbonError {
-  const message = getErrorMessage(error, "Failed to post inventory count");
-  const invalidLineIds = error.body.invalidLineIds;
-  if (Array.isArray(invalidLineIds)) {
-    return { invalidLineIds: invalidLineIds as string[], message };
-  }
-  return serverFnFailure(ctx, error, message);
-}
-
 /**
  * The storage-rule surfaces an adjustment is checked on. `quantity` is a
  * positive magnitude, so the type alone says which way stock moves: a
@@ -8953,17 +10490,16 @@ export async function receiptLineOf(
     .eq("companyId", ctx.company.id)
     .maybeSingle();
   if (line.error) {
-    return ctx.error(
-      "internal",
-      "Failed to verify the receipt line",
-      line.error
-    );
+    return new InternalError({
+      message: "Failed to verify the receipt line",
+      cause: line.error
+    });
   }
   if (!line.data) {
-    return ctx.error(
-      "notFound",
-      "The receipt line could not be found. It may have been deleted, or it belongs to another company."
-    );
+    return new NotFoundError({
+      message:
+        "The receipt line could not be found. It may have been deleted, or it belongs to another company."
+    });
   }
   return line.data;
 }
@@ -8992,13 +10528,12 @@ export async function returnReceiptLineOf(
       .maybeSingle()
   ]);
   if (!receipt.data || receipt.data.sourceDocument !== "Sales Return Order") {
-    return ctx.error(
-      "validation",
-      "Return tracking requires a sales-return receipt"
-    );
+    return new ValidationError({
+      message: "Return tracking requires a sales-return receipt"
+    });
   }
   if (!line.data?.lineId) {
-    return ctx.error("validation", "Receipt line not found");
+    return new ValidationError({ message: "Receipt line not found" });
   }
   return {
     returnOrderId: receipt.data.sourceDocumentId,
@@ -9020,10 +10555,7 @@ export function withoutReceiptTracking(attributes: Record<string, unknown>) {
  * Save a sales order shipment's packing slip on the order's opportunity.
  * Best effort: a failure is logged and never stops the post.
  */
-export async function savePackingSlip(
-  ctx: ServiceContext,
-  { shipmentId, locale }: { shipmentId: string; locale: string }
-) {
+export async function savePackingSlip(ctx: ServiceContext, shipmentId: string) {
   const companyId = ctx.company.id;
   const serviceRole = ctx.asSystem.supabase;
   try {
@@ -9050,10 +10582,10 @@ export async function savePackingSlip(
 
     const pdf = await renderPackingSlip({
       client: ctx.asCaller.supabase,
+      role: ctx.actor.type === "user" ? ctx.actor.role : null,
       serviceRole,
       companyId,
-      shipmentId,
-      locale
+      shipmentId
     });
     if (pdf.headers.get("content-type") !== "application/pdf") return;
 
@@ -9103,24 +10635,25 @@ export async function stockTransferLineOf(
     .eq("companyId", ctx.company.id)
     .maybeSingle();
   if (line.error) {
-    return ctx.error(
-      "internal",
-      "Failed to load stock transfer line",
-      line.error
-    );
+    return new InternalError({
+      message: "Failed to load stock transfer line",
+      cause: line.error
+    });
   }
   if (!line.data) {
-    return ctx.error("notFound", "Stock transfer line not found");
+    return new NotFoundError({ message: "Stock transfer line not found" });
   }
   // An unpick is how a wrong pick is undone, also after the last pick
   // completed the transfer: the posting reopens it.
   if (forPick && line.data.stockTransfer?.status === "Completed") {
-    return ctx.error("rule", "Cannot pick from a completed stock transfer.");
+    return new RuleError({
+      message: "Cannot pick from a completed stock transfer."
+    });
   }
   // Release runs the storage rules, so a Draft is not picked. Unpicking stays
   // open: a transfer reopened to Draft can still put its stock back.
   if (forPick && line.data.stockTransfer?.status === "Draft") {
-    return ctx.error("rule", STOCK_TRANSFER_NOT_RELEASED);
+    return new RuleError({ message: STOCK_TRANSFER_NOT_RELEASED });
   }
   return line.data;
 }
@@ -9142,7 +10675,7 @@ export async function postStockTransferLine(
     locationId: string;
     trackedEntityId?: string;
   },
-  failure: (error: ServerFnError) => string
+  failure: (error: ServiceError) => string
 ) {
   const moved = await invokePosting(
     ctx,
@@ -9151,8 +10684,12 @@ export async function postStockTransferLine(
     input as z.input<typeof postStockTransferInput>,
     postStockTransfer
   );
-  if (moved.error)
-    return serverFnFailure(ctx, moved.error, failure(moved.error));
+  if (moved.error) {
+    return refusal(moved.error.category, {
+      message: failure(moved.error),
+      cause: moved.error
+    });
+  }
 
   // The split child that arrives at the destination gets a fresh label; the
   // shelf parent whose quantity changed is reprinted.
@@ -9291,7 +10828,7 @@ function assertPutAwayHasToUnit(line: {
   toStorageUnitId: string | null;
 }) {
   if (isPutAwayMissingToUnit(line)) {
-    throw new InvalidInputError(PUT_AWAY_NEEDS_TO_UNIT);
+    throw new ValidationError({ message: PUT_AWAY_NEEDS_TO_UNIT });
   }
 }
 
@@ -9473,7 +11010,8 @@ export async function pickUntrackedStockTransferLines(
       .where("companyId", "=", companyId)
       .forUpdate()
       .executeTakeFirst();
-    if (!transfer) throw new NotFoundError("Stock transfer not found");
+    if (!transfer)
+      throw new NotFoundError({ message: "Stock transfer not found" });
     if (transfer.status === "Completed") {
       throw new StockTransferPickRefusal(
         "Cannot pick from a completed stock transfer."
@@ -9725,7 +11263,7 @@ export async function assignBatchToUnnumberedStock(
       .where("companyId", "=", companyId)
       .forUpdate()
       .executeTakeFirst();
-    if (!item) throw new NotFoundError("Item not found");
+    if (!item) throw new NotFoundError({ message: "Item not found" });
     if (item.itemTrackingType !== "Batch") {
       throw new AssignBatchRefusal("Only a batch-tracked item takes a batch.");
     }
@@ -9735,7 +11273,7 @@ export async function assignBatchToUnnumberedStock(
       .where("id", "=", locationId)
       .where("companyId", "=", companyId)
       .executeTakeFirst();
-    if (!location) throw new NotFoundError("Location not found");
+    if (!location) throw new NotFoundError({ message: "Location not found" });
     if (storageUnitId) {
       const unit = await trx
         .selectFrom("storageUnit")
@@ -9744,7 +11282,7 @@ export async function assignBatchToUnnumberedStock(
         .where("locationId", "=", locationId)
         .where("companyId", "=", companyId)
         .executeTakeFirst();
-      if (!unit) throw new NotFoundError("Storage unit not found");
+      if (!unit) throw new NotFoundError({ message: "Storage unit not found" });
     }
 
     const onHand = await trx
@@ -9867,7 +11405,7 @@ export async function assignBatchToUnnumberedStock(
               at: datetime.timestamp(),
               reason
             }
-          } as unknown as Json,
+          } as unknown as NonNullable<Json>,
           companyId,
           createdBy: userId
         })
@@ -9922,17 +11460,16 @@ export async function unlockedWarehouseTransfer(
     .eq("companyId", ctx.company.id)
     .maybeSingle();
   if (transfer.error) {
-    return ctx.error(
-      "internal",
-      "Failed to load warehouse transfer",
-      transfer.error
-    );
+    return new InternalError({
+      message: "Failed to load warehouse transfer",
+      cause: transfer.error
+    });
   }
   if (!transfer.data) {
-    return ctx.error("notFound", WAREHOUSE_TRANSFER_NOT_FOUND);
+    return new NotFoundError({ message: WAREHOUSE_TRANSFER_NOT_FOUND });
   }
   if (isWarehouseTransferLocked(transfer.data.status)) {
-    return ctx.error("rule", WAREHOUSE_TRANSFER_LOCKED);
+    return new RuleError({ message: WAREHOUSE_TRANSFER_LOCKED });
   }
   return transfer.data;
 }
@@ -10005,14 +11542,17 @@ export async function refuseTrackedAdjustment(
     .eq("companyId", ctx.company.id)
     .maybeSingle();
   if (item.error) {
-    return ctx.error("internal", "Failed to load item", item.error);
+    return new InternalError({
+      message: "Failed to load item",
+      cause: item.error
+    });
   }
-  if (!item.data) return ctx.error("notFound", "Item not found");
+  if (!item.data) return new NotFoundError({ message: "Item not found" });
   const refusal = trackedAdjustmentRefusal(
     item.data.itemTrackingType,
     adjustment
   );
-  return refusal ? ctx.error("validation", refusal) : null;
+  return refusal ? new ValidationError({ message: refusal }) : null;
 }
 
 export const STOCK_TRANSFER_NOT_RELEASED =
@@ -10033,17 +11573,18 @@ export async function unlockedStockTransfer(
     .eq("companyId", ctx.company.id)
     .maybeSingle();
   if (transfer.error) {
-    return ctx.error(
-      "internal",
-      "Failed to load stock transfer",
-      transfer.error
-    );
+    return new InternalError({
+      message: "Failed to load stock transfer",
+      cause: transfer.error
+    });
   }
   if (!transfer.data) {
-    return ctx.error("notFound", "The stock transfer could not be found");
+    return new NotFoundError({
+      message: "The stock transfer could not be found"
+    });
   }
   if (isStockTransferLocked(transfer.data.status)) {
-    return ctx.error("rule", STOCK_TRANSFER_LOCKED);
+    return new RuleError({ message: STOCK_TRANSFER_LOCKED });
   }
   return transfer.data;
 }
@@ -10061,17 +11602,15 @@ export async function warehouseTransferLineOf(
     .eq("companyId", ctx.company.id)
     .maybeSingle();
   if (line.error) {
-    return ctx.error(
-      "internal",
-      "Failed to load warehouse transfer line",
-      line.error
-    );
+    return new InternalError({
+      message: "Failed to load warehouse transfer line",
+      cause: line.error
+    });
   }
   if (!line.data) {
-    return ctx.error(
-      "notFound",
-      "The warehouse transfer line could not be found"
-    );
+    return new NotFoundError({
+      message: "The warehouse transfer line could not be found"
+    });
   }
   return line.data;
 }
@@ -10083,15 +11622,9 @@ export async function warehouseTransferLineOf(
  * whose message is not theirs to read, logged as the cause.
  */
 export function pickRefusal(ctx: ServiceContext, error: unknown) {
-  if (typeof error === "string") return ctx.error("rule", error);
-  if (error instanceof ServerFnError && error.status < 500) {
-    return ctx.error(
-      CATEGORY_BY_STATUS[error.status] ?? "rule",
-      error.message,
-      error
-    );
-  }
-  return ctx.error("internal", "Failed to pick line", error);
+  if (typeof error === "string") return new RuleError({ message: error });
+  if (isServiceError(error) && error.category !== "internal") return error;
+  return new InternalError({ message: "Failed to pick line", cause: error });
 }
 export type LineageDirection = "up" | "down" | "both";
 
@@ -10423,20 +11956,56 @@ export async function fetchJobStepRecords(
   companyId: string,
   operationId?: string
 ): Promise<StepRecord[]> {
-  const records = await fetchAllRecords<StepRecord>(() => {
-    const query = client
-      .rpc("get_job_operation_step_records", {
-        p_job_id: jobId,
-        p_company_id: companyId
-      })
-      .select(
-        "id, jobOperationStepId, index, type, name, value, numericValue, booleanValue, userValue, unitOfMeasureCode, minValue, maxValue, operationId, operationDescription, itemId, itemReadableId, createdAt, createdBy"
-      );
-    if (operationId) query.eq("operationId", operationId);
-    return query.order("jobOperationStepId").order("index").order("id");
-  });
+  // The records and their photos, read side by side. The photos are found
+  // through their record's step and operation, so the read does not wait for
+  // the record ids.
+  type StepFileRow = NonNullable<StepRecord["files"]>[number] & {
+    stepRecordId: string;
+  };
+  const [records, files] = await Promise.all([
+    fetchAllRecords<StepRecord>(() => {
+      const query = client
+        .rpc("get_job_operation_step_records", {
+          p_job_id: jobId,
+          p_company_id: companyId
+        })
+        .select(
+          "id, jobOperationStepId, index, type, name, value, numericValue, booleanValue, userValue, unitOfMeasureCode, minValue, maxValue, operationId, operationDescription, itemId, itemReadableId, createdAt, createdBy"
+        );
+      if (operationId) query.eq("operationId", operationId);
+      return query.order("jobOperationStepId").order("index").order("id");
+    }),
+    fetchAllRecords<StepFileRow>(() => {
+      const query = client
+        .from("jobOperationStepRecordFile")
+        .select(
+          "id, stepRecordId, path, label, sortOrder, jobOperationStepRecord!inner(jobOperationStep!inner(operationId, jobOperation!inner(jobId)))"
+        )
+        .eq("companyId", companyId)
+        .eq(
+          "jobOperationStepRecord.jobOperationStep.jobOperation.jobId",
+          jobId
+        );
+      if (operationId) {
+        query.eq(
+          "jobOperationStepRecord.jobOperationStep.operationId",
+          operationId
+        );
+      }
+      return query.order("id");
+    })
+  ]);
   if (records.error) throw new Error(records.error.message);
-  return records.data ?? [];
+  if (files.error) throw new Error(files.error.message);
+  const rows = records.data ?? [];
+  const filesByRecord = Map.groupBy(
+    files.data ?? [],
+    (file) => file.stepRecordId
+  );
+  return rows.map((record) => ({
+    ...record,
+    files: filesByRecord.get(record.id) ?? []
+  }));
 }
 
 export async function fetchActivityStepRecords(
@@ -10791,7 +12360,7 @@ export async function enrichEntityPropertyLabels(
         const label = labelById.get(key);
         renamed[label && !(label in attrs) ? label : key] = value;
       }
-      return { ...entity, attributes: renamed as Json };
+      return { ...entity, attributes: renamed as NonNullable<Json> };
     })
   };
 }
@@ -10808,10 +12377,6 @@ export type SerialUnitCosts = {
   costingMethod: Database["public"]["Enums"]["itemCostingMethod"] | null;
 };
 
-export const previewSerialUnitCostsPermission = {
-  "accounting.reporting": "View"
-} satisfies PermissionRule<z.output<typeof previewSerialUnitCostsInput>>;
-
 export async function previewSerialUnitCosts(
   ctx: ServiceContext,
   raw: z.input<typeof previewSerialUnitCostsInput>
@@ -10825,7 +12390,7 @@ export async function previewSerialUnitCosts(
     .where("id", "=", itemId)
     .where("companyId", "=", companyId)
     .executeTakeFirst();
-  if (!item) throw new NotFoundError("Item not found");
+  if (!item) throw new NotFoundError({ message: "Item not found" });
   if (item.itemTrackingType !== "Serial") {
     return { costs: {}, costingMethod: null };
   }
@@ -10851,7 +12416,7 @@ export async function previewSerialUnitCosts(
         .where("companyId", "=", companyId)
         .executeTakeFirst()
   ]);
-  if (!itemCost) throw new NotFoundError("Item cost not found");
+  if (!itemCost) throw new NotFoundError({ message: "Item cost not found" });
   const units = onHand.flatMap((row) =>
     row.trackedEntityId ? [row.trackedEntityId] : []
   );
@@ -10963,10 +12528,6 @@ export type RecostResult = {
   journalId: string | null;
 };
 
-export const recostSerialUnitPermission = {
-  "accounting.reporting": "Edit"
-} satisfies PermissionRule<z.output<typeof recostSerialUnitInput>>;
-
 export async function recostSerialUnit(
   ctx: ServiceContext,
   raw: z.input<typeof recostSerialUnitInput>
@@ -10989,7 +12550,8 @@ export async function recostSerialUnit(
       .where("companyId", "=", companyId)
       .forUpdate()
       .executeTakeFirst();
-    if (!entity?.itemId) throw new NotFoundError("Tracked entity not found");
+    if (!entity?.itemId)
+      throw new NotFoundError({ message: "Tracked entity not found" });
     const itemId = entity.itemId;
     const serial = entity.readableId ?? entity.id;
 
@@ -11009,17 +12571,20 @@ export async function recostSerialUnit(
           .where("companyId", "=", companyId)
           .executeTakeFirst()
     ]);
-    if (!item || !itemCost) throw new NotFoundError("Item not found");
+    if (!item || !itemCost)
+      throw new NotFoundError({ message: "Item not found" });
     if (item.itemTrackingType !== "Serial") {
-      throw new InvalidInputError("Only a serialized unit can be recosted");
+      throw new ValidationError({
+        message: "Only a serialized unit can be recosted"
+      });
     }
     if (
       itemCost.costingMethod !== "FIFO" &&
       itemCost.costingMethod !== "LIFO"
     ) {
-      throw new InvalidInputError(
-        `${item.readableId} uses ${itemCost.costingMethod} costing, so every unit carries the item's cost; one unit cannot have its own`
-      );
+      throw new ValidationError({
+        message: `${item.readableId} uses ${itemCost.costingMethod} costing, so every unit carries the item's cost; one unit cannot have its own`
+      });
     }
 
     // Where the unit is: exactly one on hand, at one location.
@@ -11037,9 +12602,9 @@ export async function recostSerialUnit(
       .execute();
     const onHand = stock.reduce((sum, row) => sum + Number(row.onHand), 0);
     if (round(onHand) !== 1 || stock.length !== 1) {
-      throw new InvalidInputError(
-        `${serial} must have exactly one unit on hand to be recosted`
-      );
+      throw new ValidationError({
+        message: `${serial} must have exactly one unit on hand to be recosted`
+      });
     }
     const locationId = stock[0]?.locationId ?? null;
 
@@ -11062,7 +12627,9 @@ export async function recostSerialUnit(
     const previousCost = round(relieved.totalCost);
     const delta = round(unitCost - previousCost);
     if (delta === 0) {
-      throw new InvalidInputError(`${serial} is already carried at that cost`);
+      throw new ValidationError({
+        message: `${serial} is already carried at that cost`
+      });
     }
 
     const ledger = {
@@ -11160,32 +12727,18 @@ async function loadAccounting(
   input: z.output<typeof recostSerialUnitInput>,
   postingStatus: AutomaticJournalStatus
 ) {
-  const [defaults, offsetAccount, company] = await inOrder([
-    () => getDefaultPostingGroup(db, companyId),
-    () => getOffsetAccount(db, companyId, input.offsetAccountId),
-    () =>
-      db
-        .selectFrom("company")
-        .select("companyGroupId")
-        .where("id", "=", companyId)
-        .executeTakeFirst()
+  const context = await readPostingContext(db, companyId, [
+    "Item",
+    "ItemPostingGroup",
+    "Location"
   ]);
-  if (defaults.error || !defaults.data) {
-    throw new Error("Error getting account defaults");
-  }
-  if (!company) throw new Error("Failed to fetch company");
-  // Fail closed: journal lines must not silently lose dimension tags.
-  const dimensionRows = await db
-    .selectFrom("dimension")
-    .select(["id", "entityType"])
-    .where("companyGroupId", "=", company.companyGroupId)
-    .where("active", "=", true)
-    .where("entityType", "in", ["Item", "ItemPostingGroup", "Location"])
-    .execute();
+  const offsetAccount = await getOffsetAccount(
+    db,
+    companyId,
+    input.offsetAccountId
+  );
   const dimensions: Record<string, string> = {};
-  for (const row of dimensionRows) {
-    if (row.entityType) dimensions[row.entityType] = row.id;
-  }
+  for (const row of context.dimensions) dimensions[row.entityType] = row.id;
   // A Provisional journal has no accounting period.
   const accountingPeriodId =
     postingStatus === "Posted"
@@ -11194,22 +12747,24 @@ async function loadAccounting(
   return {
     accountingPeriodId,
     accountDefaults: {
-      rawMaterialsAccount: defaults.data.rawMaterialsAccount,
-      finishedGoodsAccount: defaults.data.finishedGoodsAccount
+      rawMaterialsAccount: context.accountDefaults.rawMaterialsAccount,
+      finishedGoodsAccount: context.accountDefaults.finishedGoodsAccount
     },
     offsetAccount,
     dimensions
   };
 }
-// Pure decision for how a counted tracked entity's quantity and status settle.
-// A count books its ledger delta from the SNAPSHOT taken when the count was
-// generated; the entity's live quantity may have moved since. Applying the same
-// delta to the live quantity keeps entity and ledger in step. Below zero, the
-// entity's own quantity is below what the ledger holds (it drifted), so it
-// takes `ledgerTotal`, the ledger's total after this count. A Consumed unit
-// always takes `ledgerTotal`: counted on the shelf it comes back Available,
-// counted 0 it stays Consumed. Only a negative ledger total means stock moved
-// since the count: null, recount the line.
+/**
+ * Pure decision for how a counted tracked entity's quantity and status settle.
+ * A count books its ledger delta from the SNAPSHOT taken when the count was
+ * generated; the entity's live quantity may have moved since. Applying the same
+ * delta to the live quantity keeps entity and ledger in step. Below zero, the
+ * entity's own quantity is below what the ledger holds (it drifted), so it
+ * takes `ledgerTotal`, the ledger's total after this count. A Consumed unit
+ * always takes `ledgerTotal`: counted on the shelf it comes back Available,
+ * counted 0 it stays Consumed. Only a negative ledger total means stock moved
+ * since the count: null, recount the line.
+ */
 export function resolveCountedEntity<S extends string>(input: {
   currentQuantity: number;
   delta: number;
@@ -11312,46 +12867,42 @@ export function planInventoryCountPost<L extends PlannableLine>(
 
   return { planned, moves };
 }
-// Base for post-blocking validation errors. Carries the offending line ids so
-// the response can hand them to the UI to highlight the rows.
-// A 400 whose `body.invalidLineIds` the caller reads to highlight the rows.
-class InvalidLinesError extends InvalidInputError {
-  constructor(message: string, lineIds: string[]) {
-    super(message, { invalidLineIds: lineIds });
-    this.name = "InvalidLinesError";
-  }
-}
+/**
+ * A count that cannot post. It names the lines to fix, so the page can mark
+ * them; the count stays Pending.
+ */
+export class InvalidCountLines extends defineServiceError(
+  "InvalidCountLines",
+  "validation"
+)<{ invalidLineIds: string[] }> {}
 
-// Thrown when a serial-tracked line is counted as anything other than 0 or 1
-// (a serial entity is a single unique unit).
-class SerialQuantityError extends InvalidLinesError {
-  constructor(lineIds: string[]) {
-    super(
-      `${lineIds.length} serial line(s) must be counted as 0 or 1 — a serial number is a single unit.`,
-      lineIds
-    );
-    this.name = "SerialQuantityError";
-  }
-}
+const invalidLines = (message: string, invalidLineIds: string[]) =>
+  new InvalidCountLines({ message, invalidLineIds });
 
-// Inventory Count posting uses snapshot-delta reconciliation: for each counted
-// line we post a single Positive/Negative adjustment for the variance the counter
-// reviewed — `counted - systemQuantity` (the FROZEN snapshot on the line), NOT
-// `counted - live on-hand`. This preserves any stock movements that posted between
-// the snapshot and the post (a receipt/shipment isn't clobbered; the correction is
-// applied on top of it). Each variance books through the shared posting core:
-// item ledger + cost layers + a GL journal (Provisional before the accounting
-// cutover, Posted after it) against the inventory adjustment variance account.
-// A count posts exactly once (Posted is terminal). Fixing a posted movement
-// happens per-movement via the correct-stock-movement server function, which
-// links the fix through itemLedger.correctionOfItemLedgerId.
+// A serial-tracked line counted as anything other than 0 or 1 (a serial
+// entity is a single unique unit).
+const serialQuantityRefused = (lineIds: string[]) =>
+  invalidLines(
+    `${lineIds.length} serial line(s) must be counted as 0 or 1 — a serial number is a single unit.`,
+    lineIds
+  );
+
+/**
+ * Inventory Count posting uses snapshot-delta reconciliation: for each counted
+ * line we post a single Positive/Negative adjustment for the variance the counter
+ * reviewed — `counted - systemQuantity` (the FROZEN snapshot on the line), NOT
+ * `counted - live on-hand`. This preserves any stock movements that posted between
+ * the snapshot and the post (a receipt/shipment isn't clobbered; the correction is
+ * applied on top of it). Each variance books through the shared posting core:
+ * item ledger + cost layers + a GL journal (Provisional before the accounting
+ * cutover, Posted after it) against the inventory adjustment variance account.
+ * A count posts exactly once (Posted is terminal). Fixing a posted movement
+ * happens per-movement via the correct-stock-movement server function, which
+ * links the fix through itemLedger.correctionOfItemLedgerId.
+ */
 export const postInventoryCountInput = z.object({
   inventoryCountId: z.string()
 });
-
-export const postInventoryCountPermission = {
-  "inventory.inventoryCount": "Edit"
-} satisfies PermissionRule<z.output<typeof postInventoryCountInput>>;
 
 /** Posts a Pending inventory count: one adjustment per counted variance, atomically. */
 export async function postInventoryCount(
@@ -11374,7 +12925,7 @@ export async function postInventoryCount(
   });
 
   if (inventoryCount.error)
-    throw new NotFoundError("Inventory count not found");
+    throw new NotFoundError({ message: "Inventory count not found" });
 
   const lines = await many(db, "inventoryCountLine", {
     inventoryCountId,
@@ -11466,7 +13017,7 @@ export async function postInventoryCount(
     })
     .map((line) => line.id);
   if (serialInvalidLineIds.length > 0) {
-    throw new SerialQuantityError(serialInvalidLineIds);
+    throw serialQuantityRefused(serialInvalidLineIds);
   }
 
   // Units found while counting. A Rejected or Scrapped unit belongs to
@@ -11499,7 +13050,7 @@ export async function postInventoryCount(
     )
     .map((line) => line.id);
   if (qualityHeldLineIds.length > 0) {
-    throw new InvalidLinesError(
+    throw invalidLines(
       `${qualityHeldLineIds.length} unit(s) found while counting are Rejected or Scrapped. Quality releases these units; remove them from the count.`,
       qualityHeldLineIds
     );
@@ -11518,7 +13069,7 @@ export async function postInventoryCount(
     .flat()
     .map((line) => line.id);
   if (serialInTwoBinsLineIds.length > 0) {
-    throw new InvalidLinesError(
+    throw invalidLines(
       "A serial number is counted in 2 storage units. Count it in one.",
       serialInTwoBinsLineIds
     );
@@ -11580,7 +13131,7 @@ export async function postInventoryCount(
       }
     }
     if (atAnotherLocation.length > 0) {
-      throw new InvalidLinesError(
+      throw invalidLines(
         `${atAnotherLocation.length} serial number(s) found while counting are in stock at another location. Make a warehouse transfer first.`,
         atAnotherLocation
       );
@@ -11596,51 +13147,30 @@ export async function postInventoryCount(
   // before the company's accounting cutover, Posted after it. Resolve the
   // status + period BEFORE the transaction (REST hops mid-transaction park
   // the size-1 pool in idle-in-transaction); the status is read again inside.
-  const postingStatus = await journalPostingStatus(db, companyId);
-  const accountDefaults = await getDefaultPostingGroup(db, companyId);
-  if (accountDefaults.error || !accountDefaults.data) {
-    throw new Error("Error getting account defaults");
-  }
+  // Journal lines get the group's Item / ItemPostingGroup / Location tags
+  // (post-shipment precedent).
+  const { postingStatus, accountDefaults, dimensions } =
+    await readPostingContext(db, companyId, [
+      "Item",
+      "ItemPostingGroup",
+      "Location"
+    ]);
   // A Provisional journal has no accounting period.
   const accountingPeriodId =
     postingStatus === "Posted"
       ? await getCurrentAccountingPeriod(companyId, db, today)
       : null;
-
-  // Active dimensions for the company group (post-shipment precedent) —
-  // journal lines get Item / ItemPostingGroup / Location tags.
   const dimensionMap: Record<string, string> = {};
-  const companyRecord = await single(
-    db,
-    "company",
-    { id: companyId },
-    { columns: ["companyGroupId"] }
-  );
-  if (companyRecord.error) throw new Error("Failed to fetch company");
-  const dimensions = await many(
-    db,
-    "dimension",
-    {
-      companyGroupId: companyRecord.data.companyGroupId!,
-      active: true,
-      entityType: ["Item", "ItemPostingGroup", "Location"]
-    },
-    { columns: ["id", "entityType"] }
-  );
-  // Fail closed: journal lines must not silently lose dimension tags.
-  if (dimensions.error) throw new Error("Failed to fetch dimensions");
-  for (const dim of dimensions.data ?? []) {
-    if (dim.entityType) dimensionMap[dim.entityType] = dim.id;
-  }
+  for (const dim of dimensions) dimensionMap[dim.entityType] = dim.id;
 
   const accounting = {
     postingStatus,
     accountingPeriodId,
     accountDefaults: {
-      rawMaterialsAccount: accountDefaults.data.rawMaterialsAccount,
-      finishedGoodsAccount: accountDefaults.data.finishedGoodsAccount,
+      rawMaterialsAccount: accountDefaults.rawMaterialsAccount,
+      finishedGoodsAccount: accountDefaults.finishedGoodsAccount,
       inventoryAdjustmentVarianceAccount:
-        accountDefaults.data.inventoryAdjustmentVarianceAccount
+        accountDefaults.inventoryAdjustmentVarianceAccount
     },
     description: comment,
     userId,
@@ -11666,7 +13196,8 @@ export async function postInventoryCount(
       .forUpdate()
       .executeTakeFirst();
 
-    if (!locked) throw new NotFoundError("Inventory count not found");
+    if (!locked)
+      throw new NotFoundError({ message: "Inventory count not found" });
     if (locked.status !== "Pending") {
       throw new Error("Inventory count is no longer pending");
     }
@@ -11784,7 +13315,7 @@ export async function postInventoryCount(
         takenKeys.has(`${line.itemId}:${line.readableId}`)
       );
       if (takenLines.length > 0) {
-        throw new InvalidLinesError(
+        throw invalidLines(
           `${takenLines[0].readableId} already exists. Scan it again to count the existing unit.`,
           takenLines.map((line) => line.id)
         );
@@ -11820,7 +13351,7 @@ export async function postInventoryCount(
                 userId,
                 at: nowIso
               }
-            } as unknown as Json,
+            } as unknown as NonNullable<Json>,
             companyId,
             createdBy: userId
           }))
@@ -11952,8 +13483,15 @@ export async function postInventoryCount(
               : undefined
         });
         if (!settled) {
-          throw new InvalidLinesError(
+          throw invalidLines(
             "Stock moved since the count was taken; recount this line before posting",
+            [line.id]
+          );
+        }
+        const currentStatus = entity?.status ?? "Available";
+        if (!trackedEntityStatus.can(currentStatus, settled.status)) {
+          throw invalidLines(
+            trackedEntityStatus.refusal(currentStatus, settled.status),
             [line.id]
           );
         }
@@ -11977,7 +13515,8 @@ export async function postInventoryCount(
       [...entityState].map(([id, entity]) => ({
         id,
         data: { quantity: entity.quantity, status: entity.status }
-      }))
+      })),
+      trackedEntityStatus
     );
     await updateRowsById(
       trx,
@@ -12023,7 +13562,7 @@ export async function postInventoryCount(
         )
         .map((line) => line.id);
       if (takenLineIds.length > 0) {
-        throw new InvalidLinesError(
+        throw invalidLines(
           `${takenLineIds.length} serial number(s) given while counting are already on another unit. Give another number.`,
           takenLineIds
         );
@@ -12057,12 +13596,12 @@ export async function postInventoryCount(
       })
       .where("id", "=", inventoryCountId)
       .where("companyId", "=", companyId)
-      .where("status", "=", "Pending")
+      .where("status", "in", inventoryCountStatus.from("Posted", ["Pending"]))
       .returning(["id"])
       .executeTakeFirst();
 
     if (!posted) {
-      throw new Error("Inventory count is no longer pending");
+      throw new MoveRefusedError(inventoryCountStatus.refusal(null, "Posted"));
     }
   });
 
@@ -12163,10 +13702,6 @@ export const postStockTransferInput = z.discriminatedUnion("type", [
   })
 ]);
 
-export const postStockTransferPermission = {} satisfies PermissionRule<
-  z.output<typeof postStockTransferInput>
->;
-
 /**
  * Lock the transfer before its line, the order Pick All takes, and refuse a
  * Completed transfer, or a Draft one for a pick (its storage rules have not
@@ -12190,16 +13725,19 @@ async function lockStockTransferForPick(
     .where("companyId", "=", input.companyId)
     .forUpdate()
     .executeTakeFirst();
-  if (!transfer) throw new NotFoundError("Stock transfer not found");
+  if (!transfer)
+    throw new NotFoundError({ message: "Stock transfer not found" });
   // Both ledger rows are booked at the caller's location.
   if (transfer.locationId !== input.locationId) {
-    throw new InvalidInputError("The stock transfer is at another location");
+    throw new ValidationError({
+      message: "The stock transfer is at another location"
+    });
   }
   if (transfer.status === "Completed") {
     if (input.picking) {
-      throw new InvalidInputError(
-        "Cannot pick from a completed stock transfer."
-      );
+      throw new ValidationError({
+        message: "Cannot pick from a completed stock transfer."
+      });
     }
     // A transfer completes by itself when its last line is picked (a one-line
     // kanban refill completes on its only pick), so a wrong pick must still be
@@ -12213,10 +13751,16 @@ async function lockStockTransferForPick(
       .where("pickedQuantity", ">", 0)
       .limit(1)
       .executeTakeFirst();
+    const reopenTo = otherPicked ? "In Progress" : "Released";
+    if (!stockTransferStatus.can(transfer.status, reopenTo)) {
+      throw new ValidationError({
+        message: stockTransferStatus.refusal(transfer.status, reopenTo)
+      });
+    }
     await trx
       .updateTable("stockTransfer")
       .set({
-        status: otherPicked ? "In Progress" : "Released",
+        status: reopenTo,
         completedAt: null
       })
       .where("id", "=", input.stockTransferId)
@@ -12224,7 +13768,7 @@ async function lockStockTransferForPick(
       .execute();
   }
   if (input.picking && transfer.status === "Draft") {
-    throw new InvalidInputError(STOCK_TRANSFER_NOT_RELEASED);
+    throw new ValidationError({ message: STOCK_TRANSFER_NOT_RELEASED });
   }
 }
 
@@ -12234,7 +13778,9 @@ function assertUnitOfLineItem(
   lineItemId: string
 ) {
   if ((unit.itemId ?? unit.sourceDocumentId) !== lineItemId) {
-    throw new InvalidInputError("That unit is not of this line's item");
+    throw new ValidationError({
+      message: "That unit is not of this line's item"
+    });
   }
 }
 
@@ -12267,7 +13813,8 @@ export async function postStockTransfer(
       .where("stockTransferId", "=", stockTransferId)
       .where("companyId", "=", companyId)
       .executeTakeFirst();
-    if (!line) throw new NotFoundError("Stock transfer line not found");
+    if (!line)
+      throw new NotFoundError({ message: "Stock transfer line not found" });
     await assertCompanyRecords(
       db,
       "location",
@@ -12319,29 +13866,29 @@ export async function postStockTransfer(
             Number(stockTransferLine.pickedQuantity ?? 0)
         );
         if (round(quantity) <= 0) {
-          throw new InvalidInputError("Enter a quantity to pick");
+          throw new ValidationError({ message: "Enter a quantity to pick" });
         }
         if (round(quantity) > outstanding) {
-          throw new InvalidInputError(
-            outstanding > 0
-              ? `Only ${outstanding} left to pick on this line`
-              : "This line is already fully picked"
-          );
+          throw new ValidationError({
+            message:
+              outstanding > 0
+                ? `Only ${outstanding} left to pick on this line`
+                : "This line is already fully picked"
+          });
         }
         assertPutAwayHasToUnit(stockTransferLine);
         const shortfall = await putAwayPickShortfall(trx, companyId, [
           { ...stockTransferLine, quantity: round(quantity) }
         ]);
-        if (shortfall) throw new InvalidInputError(shortfall);
+        if (shortfall) throw new ValidationError({ message: shortfall });
         const binShortfall = await untrackedPickShortfall(trx, {
           companyId,
           locationId,
           picks: [{ ...stockTransferLine, quantity: round(quantity) }]
         });
-        if (binShortfall) throw new InvalidInputError(binShortfall);
+        if (binShortfall) throw new ValidationError({ message: binShortfall });
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
 
         // Create item ledger entries for inventory transfer
         itemLedgerInserts.push({
@@ -12425,8 +13972,7 @@ export async function postStockTransfer(
         const currentPickedQuantity = stockTransferLine.pickedQuantity ?? 0;
 
         if (currentPickedQuantity > 0) {
-          const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-            [];
+          const itemLedgerInserts: ItemLedgerInsert[] = [];
 
           // Create reverse item ledger entries to undo the transfer
           itemLedgerInserts.push({
@@ -12574,8 +14120,7 @@ export async function postStockTransfer(
           );
         }
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
 
         // Create transfer activity
         const transferActivityId = nanoid();
@@ -12766,8 +14311,7 @@ export async function postStockTransfer(
         // an unrounded quantity against a lot the gate treated as whole.
         const entityQuantity = round(Number(trackedEntity.quantity));
         const transferQuantity = round(quantity);
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
 
         // Split the batch when transferring less than the whole entity: the
         // source entity keeps its id and is decremented; a NEW child entity
@@ -13007,8 +14551,7 @@ export async function postStockTransfer(
           trackedEntityId
         );
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
 
         // Create reverse item ledger entries to undo the transfer
         // First, remove the entity from the destination shelf (toStorageUnitId)
@@ -13173,8 +14716,7 @@ export async function postStockTransfer(
             `Lot ${trackedEntity.readableId ?? trackedEntityId} has no quantity left to unpick`
           );
         }
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
 
         const entityAttributes = (trackedEntity.attributes ?? {}) as Record<
           string,
@@ -13221,6 +14763,7 @@ export async function postStockTransfer(
             })
             .where("id", "=", trackedEntityId)
             .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("Consumed"))
             .execute();
 
           itemLedgerInserts.push(
@@ -13318,6 +14861,7 @@ export async function postStockTransfer(
             })
             .where("id", "=", legacyRemainderId)
             .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("Consumed"))
             .execute();
 
           // Mark the split entity as consumed (don't delete it)
@@ -13487,17 +15031,19 @@ export async function postStockTransfer(
     splitEntityId
   };
 }
-// Corrects a posted stock movement by inserting ONE opposite (delta) movement
-// linked to the original via itemLedger.correctionOfItemLedgerId. The caller
-// supplies the SIGNED quantity the movement should have been; the delta is
-// derived against the movement's current effective quantity (original + all
-// prior corrections in its group), so repeated corrections converge.
-//
-// The correction carries the ORIGINAL movement's postingDate and posts its GL
-// journal into the accounting period containing that date (fails when that
-// period is Locked/Closed). entryNumber is a SERIAL and cannot be
-// retro-inserted — "next to the original" is delivered by the postingDate and
-// by the stock-movements UI, which nests corrections under their original.
+/**
+ * Corrects a posted stock movement by inserting ONE opposite (delta) movement
+ * linked to the original via itemLedger.correctionOfItemLedgerId. The caller
+ * supplies the SIGNED quantity the movement should have been; the delta is
+ * derived against the movement's current effective quantity (original + all
+ * prior corrections in its group), so repeated corrections converge.
+ *
+ * The correction carries the ORIGINAL movement's postingDate and posts its GL
+ * journal into the accounting period containing that date (fails when that
+ * period is Locked/Closed). entryNumber is a SERIAL and cannot be
+ * retro-inserted — "next to the original" is delivered by the postingDate and
+ * by the stock-movements UI, which nests corrections under their original.
+ */
 export const correctStockMovementInput = z.object({
   itemLedgerId: z.string(),
   // SIGNED corrected quantity, matching the ledger's sign convention
@@ -13507,10 +15053,6 @@ export const correctStockMovementInput = z.object({
 });
 
 const MAX_CORRECTION_CHAIN_DEPTH = 100;
-
-export const postStockMovementCorrectionPermission = {
-  "inventory.movements": "Edit"
-} satisfies PermissionRule<z.output<typeof correctStockMovementInput>>;
 
 export async function postStockMovementCorrection(
   ctx: ServiceContext,
@@ -13545,7 +15087,7 @@ export async function postStockMovementCorrection(
   );
   if (originalResult.error) throw new Error("Failed to fetch stock movement");
   if (!originalResult.data) {
-    throw new NotFoundError("Stock movement not found");
+    throw new NotFoundError({ message: "Stock movement not found" });
   }
 
   // Walk up to the topmost ancestor: corrections always link to the ROOT so
@@ -13598,9 +15140,10 @@ export async function postStockMovementCorrection(
   // effective -4.99999999999999 sum) through as a 1e-14 correction row.
   const delta = round(correctedQuantity - effectiveQuantity);
   if (equals(delta, 0)) {
-    throw new InvalidInputError(
-      "Corrected quantity matches the current effective quantity — nothing to correct"
-    );
+    throw new ValidationError({
+      message:
+        "Corrected quantity matches the current effective quantity — nothing to correct"
+    });
   }
 
   // A correction row shows only its delta (+4), which doesn't tell the reader
@@ -13657,14 +15200,16 @@ export async function postStockMovementCorrection(
   const isSerial = item.itemTrackingType === "Serial";
   if (isSerial) {
     if (!Number.isInteger(delta)) {
-      throw new InvalidInputError(
-        "Corrections on serial-tracked items must be whole numbers"
-      );
+      throw new ValidationError({
+        message: "Corrections on serial-tracked items must be whole numbers"
+      });
     }
     // A serial number is a single unique unit — the corrected movement can
     // never carry more than one of it (matches inventoryAdjustmentValidator).
     if (Math.abs(correctedQuantity) > 1) {
-      throw new InvalidInputError("Serial items can only have a quantity of 1");
+      throw new ValidationError({
+        message: "Serial items can only have a quantity of 1"
+      });
     }
   }
 
@@ -13695,13 +15240,13 @@ export async function postStockMovementCorrection(
             q.projectId == root.projectId
         );
     if ((stockTarget?.quantity ?? 0) < Math.abs(delta)) {
-      throw new InvalidInputError(
-        "Insufficient quantity for negative adjustment"
-      );
+      throw new ValidationError({
+        message: "Insufficient quantity for negative adjustment"
+      });
     }
   }
 
-  let trackedEntityStatus: string | null = null;
+  let entityStatus: string | null = null;
   if (root.trackedEntityId) {
     const entity = await maybeSingle(
       db,
@@ -13712,58 +15257,37 @@ export async function postStockMovementCorrection(
     if (entity.error || !entity.data) {
       throw new Error("Failed to fetch tracked entity");
     }
-    trackedEntityStatus = entity.data.status;
-    if (trackedEntityStatus === "Consumed") {
-      throw new InvalidInputError(
-        "Cannot correct a movement of a consumed tracked entity"
-      );
+    entityStatus = entity.data.status;
+    if (entityStatus === "Consumed") {
+      throw new ValidationError({
+        message: "Cannot correct a movement of a consumed tracked entity"
+      });
     }
     // Round before comparing: a correction that lands the lot exactly on
     // zero can read as −1e-17 raw and refuse a legitimate full correction.
     if (round(Number(entity.data.quantity) + delta) < 0) {
-      throw new InvalidInputError(
-        "Correction would make the tracked entity quantity negative"
-      );
+      throw new ValidationError({
+        message: "Correction would make the tracked entity quantity negative"
+      });
     }
     if (isSerial && Number(entity.data.quantity) + delta > 1) {
-      throw new InvalidInputError("Serial items can only have a quantity of 1");
+      throw new ValidationError({
+        message: "Serial items can only have a quantity of 1"
+      });
     }
   }
 
   // A correction that carries value posts a journal: Provisional before the
   // company's accounting cutover, Posted after it. Read here to decide
   // whether to resolve a period, and again inside the transaction.
-  const postingStatus = await journalPostingStatus(db, companyId);
-  const accountDefaults = await getDefaultPostingGroup(db, companyId);
-  if (accountDefaults.error || !accountDefaults.data) {
-    throw new Error("Error getting account defaults");
-  }
-
+  const { postingStatus, accountDefaults, dimensions } =
+    await readPostingContext(db, companyId, [
+      "Item",
+      "ItemPostingGroup",
+      "Location"
+    ]);
   const dimensionMap: Record<string, string> = {};
-  const companyRecord = await single(
-    db,
-    "company",
-    { id: companyId },
-    { columns: ["companyGroupId"] }
-  );
-  if (companyRecord.error) throw new Error("Failed to fetch company");
-  const companyGroupId = companyRecord.data.companyGroupId;
-  if (companyGroupId) {
-    const dimensions = await many(
-      db,
-      "dimension",
-      {
-        companyGroupId,
-        active: true,
-        entityType: ["Item", "ItemPostingGroup", "Location"]
-      },
-      { columns: ["id", "entityType"] }
-    );
-    if (dimensions.error) throw new Error("Failed to fetch dimensions");
-    for (const dim of dimensions.data ?? []) {
-      if (dim.entityType) dimensionMap[dim.entityType] = dim.id;
-    }
-  }
+  for (const dim of dimensions) dimensionMap[dim.entityType] = dim.id;
 
   // Resolve the accounting period BEFORE opening the Kysely transaction —
   // the REST client mid-transaction parks the (size 1) pool. The period is
@@ -13787,10 +15311,10 @@ export async function postStockMovementCorrection(
     postingStatus,
     accountingPeriodId,
     accountDefaults: {
-      rawMaterialsAccount: accountDefaults.data.rawMaterialsAccount,
-      finishedGoodsAccount: accountDefaults.data.finishedGoodsAccount,
+      rawMaterialsAccount: accountDefaults.rawMaterialsAccount,
+      finishedGoodsAccount: accountDefaults.finishedGoodsAccount,
       inventoryAdjustmentVarianceAccount:
-        accountDefaults.data.inventoryAdjustmentVarianceAccount
+        accountDefaults.inventoryAdjustmentVarianceAccount
     },
     description: `Stock Movement Correction — ${resolvedComment}`,
     userId,
@@ -13817,9 +15341,9 @@ export async function postStockMovementCorrection(
         .returning(["id", "quantity", "status"])
         .executeTakeFirst();
       if (!updated) {
-        throw new InvalidInputError(
-          "Tracked entity changed while correcting — try again"
-        );
+        throw new ValidationError({
+          message: "Tracked entity changed while correcting — try again"
+        });
       }
       // If the correction drove the lot to zero, Consume it (a Scrapped lot
       // stays Scrapped). `updated.status` is the unchanged pre-flip status.
@@ -13833,6 +15357,7 @@ export async function postStockMovementCorrection(
           .set({ status: settledStatus })
           .where("id", "=", root.trackedEntityId!)
           .where("companyId", "=", companyId)
+          .where("status", "in", trackedEntityStatus.from(settledStatus))
           .execute();
       }
     }
@@ -13873,7 +15398,7 @@ export const kanbanReplenishInput = z.discriminatedUnion("mode", [
   })
 ]);
 
-// The first three are the scan route's own error strings, kept exact.
+/** The first three are the scan route's own error strings, kept exact. */
 export const KANBAN_REPLENISH_REASONS = {
   missingStorageUnit: "Kanban is missing a from or to storage unit",
   foreignStorageUnit: "Storage unit does not belong to the kanban location",
@@ -13901,7 +15426,7 @@ export type KanbanReplenishResult = { results: KanbanReplenishOutcome[] };
 
 export const replenishKanbanPermission = {
   by: "mode",
-  rules: { scan: { "inventory.kanbans": "Create" }, level: "system" }
+  rules: { scan: Permissions.Inventory.Kanbans.Create, level: "system" }
 } satisfies PermissionRule<z.output<typeof kanbanReplenishInput>>;
 
 /**
@@ -13951,7 +15476,7 @@ export async function replenishKanban(
     const kanbans = await kanbanQuery.orderBy("id").forUpdate().execute();
 
     if (input.mode === "scan" && kanbans.length === 0) {
-      throw new NotFoundError("Kanban not found");
+      throw new NotFoundError({ message: "Kanban not found" });
     }
 
     const outcomes = new Map<string, KanbanReplenishOutcome>();
@@ -14205,15 +15730,28 @@ export async function replenishKanban(
     };
   });
 
-  for (const outcome of created) {
-    if (outcome.outcome !== "created") continue;
-    logger.info("Kanban replenishment created", {
-      companyId,
-      kanbanId: outcome.kanbanId,
-      stockTransferId: outcome.stockTransferId,
-      mode: input.mode
-    });
-  }
+  // Each raise is independent and swallows its own error, so send them together.
+  await Promise.all(
+    created.flatMap((outcome) => {
+      if (outcome.outcome !== "created") return [];
+      logger.info("Kanban replenishment created", {
+        companyId,
+        kanbanId: outcome.kanbanId,
+        stockTransferId: outcome.stockTransferId,
+        mode: input.mode
+      });
+      // Keyed by the transfer, so a repeated send of one transfer dedupes.
+      return raiseMoment("inventory.kanbanReplenished", {
+        outputs: {
+          stockTransfer: { id: outcome.id },
+          kanban: { id: outcome.kanbanId }
+        },
+        companyId,
+        actorId: input.mode === "scan" ? userId : null,
+        momentId: `kanban-replenished:${outcome.id}`
+      });
+    })
+  );
 
   return { results };
 }
@@ -14628,6 +16166,10 @@ export async function postRentalReceipt(
     userId: string;
     today: string;
     postingDate?: string;
+    /** As `postReceipt`'s: refused when no longer the receipt's. */
+    claim?: string;
+    /** Serial units past a quantity, released as the return posts. */
+    surplusEntityIds?: string[];
   }
 ): Promise<void> {
   const { receiptId, companyId, userId, today } = args;
@@ -14635,16 +16177,27 @@ export async function postRentalReceipt(
   await db.transaction().execute(async (trx) => {
     const returnedAt = args.postingDate ?? today;
     const future = futureReturnError(returnedAt, today);
-    if (future) throw new InvalidInputError(future);
+    if (future) throw new ValidationError({ message: future });
 
     const receipt = await trx
       .selectFrom("receipt")
-      .select(["id", "receiptId", "sourceDocumentId", "locationId"])
+      .select(["id", "receiptId", "sourceDocumentId", "locationId", "status"])
       .where("id", "=", receiptId)
       .where("companyId", "=", companyId)
       .forUpdate()
       .executeTakeFirst();
-    if (!receipt) throw new NotFoundError("Receipt not found");
+    if (!receipt) throw new NotFoundError({ message: "Receipt not found" });
+    if (!receiptStatus.can(receipt.status, "Posted")) {
+      throw new ValidationError({
+        message: receiptStatus.refusal(receipt.status, "Posted")
+      });
+    }
+    await refuseLostReceiptClaim(trx, companyId, receiptId, args.claim);
+    await releaseReceiptSerialEntities(
+      trx,
+      companyId,
+      args.surplusEntityIds ?? []
+    );
 
     const assetLines = await trx
       .selectFrom("receiptFixedAssetLine")
@@ -14665,11 +16218,13 @@ export async function postRentalReceipt(
       .orderBy("id")
       .execute();
     if (assetLines.length === 0) {
-      throw new InvalidInputError("Select at least one unit to return");
+      throw new ValidationError({
+        message: "Select at least one unit to return"
+      });
     }
 
     if (!receipt.sourceDocumentId) {
-      throw new NotFoundError("Rental agreement not found");
+      throw new NotFoundError({ message: "Rental agreement not found" });
     }
     const agreement = await lockAgreement(
       trx,
@@ -14677,9 +16232,9 @@ export async function postRentalReceipt(
       receipt.sourceDocumentId
     );
     if (agreement.status !== "Active") {
-      throw new InvalidInputError(
-        `Rental agreement ${agreement.rentalAgreementId} is ${agreement.status}; units are returned from an Active agreement`
-      );
+      throw new ValidationError({
+        message: `Rental agreement ${agreement.rentalAgreementId} is ${agreement.status}; units are returned from an Active agreement`
+      });
     }
 
     const lineIds = assetLines.map((line) => line.rentalAgreementLineId!);
@@ -14719,10 +16274,12 @@ export async function postRentalReceipt(
         : undefined;
       const label = unitLabel(asset, lineId);
       if (!line || line.rentalAgreementId !== agreement.id) {
-        throw new NotFoundError("Rental agreement line not found");
+        throw new NotFoundError({
+          message: "Rental agreement line not found"
+        });
       }
       const statusProblem = receiptReturnError(label, line.status);
-      if (statusProblem) throw new InvalidInputError(statusProblem);
+      if (statusProblem) throw new ValidationError({ message: statusProblem });
 
       const parsed = unitReturnValidator.safeParse({
         rentalAgreementLineId: lineId,
@@ -14734,9 +16291,9 @@ export async function postRentalReceipt(
         residualDestination: assetLine.residualDestination
       });
       if (!parsed.success) {
-        throw new InvalidInputError(
-          `${label}: ${parsed.error.issues[0]?.message ?? "invalid return"}`
-        );
+        throw new ValidationError({
+          message: `${label}: ${parsed.error.issues[0]?.message ?? "invalid return"}`
+        });
       }
       const unit: RentalUnitReturn = parsed.data;
       return { line, unit };
@@ -14820,12 +16377,14 @@ export type ReceiptVoidCostLedgerPlan = {
   restoringLayers: RestoringLayer[];
 };
 
-// A positive row is a layer the receipt created: the void closes it, unless
-// part of it was already issued or shipped — that stock has moved on, so the
-// void is refused (as the sales return void is) and the remainder is an
-// inventory adjustment. A negative row is what a negative line relieved from
-// older layers: the void puts that stock back as a new layer at the cost that
-// was relieved, the cost the reversing journal credits back to inventory.
+/**
+ * A positive row is a layer the receipt created: the void closes it, unless
+ * part of it was already issued or shipped — that stock has moved on, so the
+ * void is refused (as the sales return void is) and the remainder is an
+ * inventory adjustment. A negative row is what a negative line relieved from
+ * older layers: the void puts that stock back as a new layer at the cost that
+ * was relieved, the cost the reversing journal credits back to inventory.
+ */
 export function planReceiptVoidCostLedger(
   rows: ReceiptCostLedgerRow[]
 ): ReceiptVoidCostLedgerPlan {
@@ -14958,7 +16517,7 @@ export async function assertReceivedStockOnHand(
   }
 
   if (findVoidShortfalls(reversingRows, onHand).length > 0) {
-    throw new InvalidInputError(RECEIPT_VOID_STOCK_MOVED_ERROR);
+    throw new ValidationError({ message: RECEIPT_VOID_STOCK_MOVED_ERROR });
   }
 }
 
@@ -14980,7 +16539,7 @@ export async function lockPostedReceipt(
     .forUpdate()
     .executeTakeFirst();
   if (receipt?.status !== "Posted") {
-    throw new InvalidInputError("Can only void posted receipts");
+    throw new ValidationError({ message: "Can only void posted receipts" });
   }
 }
 
@@ -15002,7 +16561,7 @@ export async function lockPostedShipment(
     .forUpdate()
     .executeTakeFirst();
   if (shipment?.status !== "Posted") {
-    throw new InvalidInputError("Can only void posted shipments");
+    throw new ValidationError({ message: "Can only void posted shipments" });
   }
 }
 
@@ -15010,8 +16569,10 @@ async function refusingHeldStock<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    const raised = raisedMessage(error);
-    if (raised) throw new InvalidInputError(`Cannot void: ${raised}`);
+    // A RAISE in our SQL: its message is the trigger's own words.
+    if (DatabaseError.is(error) && error.kind === "raised") {
+      throw new ValidationError({ message: `Cannot void: ${error.message}` });
+    }
     throw error;
   }
 }
@@ -15042,14 +16603,14 @@ export async function assertNoRejectedUntrackedLot(
     .orderBy("inspection.inspectionId")
     .executeTakeFirst();
   if (rejected?.status === "Partial") {
-    throw new InvalidInputError(
-      `Cannot void: inspection ${rejected.inspectionId} accepted part of this stock and holds the rest under its NCR. Correct the stock with an inventory adjustment instead.`
-    );
+    throw new ValidationError({
+      message: `Cannot void: inspection ${rejected.inspectionId} accepted part of this stock and holds the rest under its NCR. Correct the stock with an inventory adjustment instead.`
+    });
   }
   if (rejected) {
-    throw new InvalidInputError(
-      `Cannot void: inspection ${rejected.inspectionId} rejected this stock and wrote it off. Correct the remainder with an inventory adjustment instead.`
-    );
+    throw new ValidationError({
+      message: `Cannot void: inspection ${rejected.inspectionId} rejected this stock and wrote it off. Correct the remainder with an inventory adjustment instead.`
+    });
   }
 }
 
@@ -15084,9 +16645,9 @@ export async function removeUnpickedPutAways(
     const picked = open.find(
       (transfer) => transfer.id === pickedLine.stockTransferId
     );
-    throw new InvalidInputError(
-      `Cannot void: Put Away ${picked?.stockTransferId} has picked stock. Unpick it first.`
-    );
+    throw new ValidationError({
+      message: `Cannot void: Put Away ${picked?.stockTransferId} has picked stock. Unpick it first.`
+    });
   }
   await trx
     .deleteFrom("stockTransferLine")
@@ -15104,7 +16665,7 @@ export async function removeUnpickedPutAways(
 async function rejectedMoveReversals(
   trx: VoidGuardDb,
   args: { companyId: string; receiptId: string; userId: string; today: string }
-): Promise<Database["public"]["Tables"]["itemLedger"]["Insert"][]> {
+): Promise<ItemLedgerInsert[]> {
   const moves = await trx
     .selectFrom("itemLedger")
     .innerJoin("inspection", (join) =>
@@ -15163,19 +16724,124 @@ export const postReceiptInput = z.object({
   postingDate: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/)
-    .optional()
+    .optional(),
+  /**
+   * The purchase order lines' quantities the post's over-receipt check read.
+   * A purchase order receipt refuses when a line it receives no longer has
+   * them, so another receipt posted meanwhile cannot take the order over
+   * its quantity unwarned.
+   */
+  checkedPurchaseOrderLines: z
+    .array(
+      z.object({
+        id: z.string(),
+        purchaseQuantity: z.number().nullable(),
+        quantityReceived: z.number().nullable()
+      })
+    )
+    .optional(),
+  /**
+   * Serial units of this receipt past their line's quantity (the claim's
+   * `surplusIds`). The post moves none of them and releases them in the
+   * transaction that commits it.
+   */
+  surplusSerialIds: z.array(z.string()).optional(),
+  /**
+   * The claim's mark on the receipt (`claimReceiptForPosting`). The posting
+   * refuses when it is no longer the receipt's.
+   */
+  claim: z.string().optional()
 });
 
-export const postReceiptPermission = {
-  "inventory.receipts": "Edit"
-} satisfies PermissionRule<z.output<typeof postReceiptInput>>;
+const PURCHASE_ORDER_LINE_CHANGED =
+  "A purchase order line changed while this receipt was posting. Post the receipt again.";
+
+/** The order line fields a receipt post builds its order line writes from. */
+const POSTED_ORDER_LINE_FIELDS = [
+  "purchaseQuantity",
+  "quantityToReceive",
+  "quantityReceived",
+  "receivedComplete",
+  "conversionFactor"
+] as const;
+
+/**
+ * Under the order lines' lock, refuses a receipt post whose order lines are
+ * no longer as it read them. Each line the receipt receives (`received`) or
+ * its checks read (`checked`) must have, locked, the fields the posting
+ * built its writes from (`read`), and the ordered and received quantities
+ * the over-receipt check saw. A line the posting's read left out of the
+ * write set (its order quantity 0 when read) is compared too, so an order
+ * changed and changed back between the reads does not post stock without
+ * moving the order. Every line it writes must be one it checked.
+ */
+async function refuseUncheckedPurchaseOrderLines(
+  trx: Kysely<KyselyDatabase>,
+  companyId: string,
+  args: {
+    read: ({ id: string } & Partial<
+      Record<(typeof POSTED_ORDER_LINE_FIELDS)[number], unknown>
+    >)[];
+    received: string[];
+    checked?: {
+      id: string;
+      purchaseQuantity: number | null;
+      quantityReceived: number | null;
+    }[];
+    written: string[];
+  }
+): Promise<void> {
+  const checked = args.checked
+    ? new Map(args.checked.map((line) => [line.id, line]))
+    : undefined;
+  if (checked && args.written.some((id) => !checked.has(id))) {
+    throw new ValidationError({ message: PURCHASE_ORDER_LINE_CHANGED });
+  }
+  const read = new Map(args.read.map((line) => [line.id, line]));
+  const ids = [...new Set([...args.received, ...(checked?.keys() ?? [])])];
+  const locked = await lockOrderLines(trx, "purchaseOrderLine", companyId, ids);
+  const same = (before: unknown, after: unknown) =>
+    typeof before === "boolean" || typeof after === "boolean"
+      ? Boolean(before) === Boolean(after)
+      : equals(Number(before ?? 0), Number(after ?? 0));
+  const changed = ids.some((id) => {
+    const now = locked.get(id);
+    const was = read.get(id);
+    if (!now || !was) return true;
+    if (
+      POSTED_ORDER_LINE_FIELDS.some((field) => !same(was[field], now[field]))
+    ) {
+      return true;
+    }
+    const seen = checked?.get(id);
+    return (
+      seen !== undefined &&
+      !(
+        same(seen.purchaseQuantity, now.purchaseQuantity) &&
+        same(seen.quantityReceived, now.quantityReceived)
+      )
+    );
+  });
+  if (changed)
+    throw new ValidationError({ message: PURCHASE_ORDER_LINE_CHANGED });
+}
+
+export const postReceiptPermission = Permissions.Inventory.Receipts
+  .Edit satisfies PermissionRule<z.output<typeof postReceiptInput>>;
 
 /** Posts or voids a receipt: stock, tracked entities, cost layers and journal. */
 export async function postReceipt(
   ctx: ServiceContext,
   raw: z.input<typeof postReceiptInput>
 ) {
-  const { type, receiptId, postingDate } = postReceiptInput.parse(raw);
+  const {
+    type,
+    receiptId,
+    postingDate,
+    checkedPurchaseOrderLines,
+    surplusSerialIds,
+    claim
+  } = postReceiptInput.parse(raw);
 
   const db = ctx.asSystem.pg;
   const companyId = ctx.company.id;
@@ -15241,9 +16907,33 @@ export async function postReceipt(
       ]);
 
     if (receipt.error) throw new Error("Failed to fetch receipt");
-    if (!receipt.data) throw new NotFoundError("Receipt not found");
+    if (!receipt.data)
+      throw new NotFoundError({ message: "Receipt not found" });
     const receiptHeader = receipt.data;
     if (receiptLines.error) throw new Error("Failed to fetch receipt lines");
+    if (type === "post") {
+      const missingBin = await refuseReceiptLinesWithoutDefaultBin(
+        db,
+        companyId,
+        receiptLines.data.map((line) => ({
+          ...line,
+          locationId: line.locationId ?? receiptHeader.locationId
+        }))
+      );
+      if (missingBin) throw new ValidationError({ message: missingBin });
+    }
+    // Serial units past their line's quantity, as the claim found them: no
+    // write below moves them, and the transaction that commits the post
+    // releases them. A post that fails leaves them on the draft.
+    const surplus = new Set(type === "post" ? (surplusSerialIds ?? []) : []);
+    const surplusEntityIds = (receiptLineTracking.data ?? [])
+      .filter((entity) => surplus.has(entity.id))
+      .map((entity) => entity.id);
+    if (receiptLineTracking.data && surplusEntityIds.length > 0) {
+      receiptLineTracking.data = receiptLineTracking.data.filter(
+        (entity) => !surplus.has(entity.id)
+      );
+    }
     if (dimensions.error) {
       logger.error("Failed to fetch dimensions", {
         error: dimensions.error
@@ -15377,7 +17067,9 @@ export async function postReceipt(
 
     if (type === "void") {
       if (receiptHeader.status !== "Posted") {
-        throw new InvalidInputError("Can only void posted receipts");
+        throw new ValidationError({
+          message: "Can only void posted receipts"
+        });
       }
 
       // The enable reset the cost layers this receipt created.
@@ -15389,24 +17081,25 @@ export async function postReceipt(
       );
 
       if (receiptHeader.invoiced) {
-        throw new InvalidInputError(
-          "Cannot void a receipt created by a purchase invoice. Void the invoice instead."
-        );
+        throw new ValidationError({
+          message:
+            "Cannot void a receipt created by a purchase invoice. Void the invoice instead."
+        });
       }
 
       if (receiptHeader.sourceDocument === "Rental Agreement") {
-        throw new InvalidInputError(
-          "A rental return cannot be voided. Correct the unit by hand."
-        );
+        throw new ValidationError({
+          message: "A rental return cannot be voided. Correct the unit by hand."
+        });
       }
 
       if (
         receiptHeader.sourceDocument !== "Purchase Order" &&
         receiptHeader.sourceDocument !== "Sales Return Order"
       ) {
-        throw new InvalidInputError(
-          `Void is only supported for receipts with source document "Purchase Order" or "Sales Return Order"`
-        );
+        throw new ValidationError({
+          message: `Void is only supported for receipts with source document "Purchase Order" or "Sales Return Order"`
+        });
       }
 
       if (!receiptHeader.sourceDocumentId) {
@@ -15433,9 +17126,10 @@ export async function postReceipt(
         if (creditMemos.error)
           throw new Error("Failed to check for credit memos");
         if ((creditMemos.data ?? []).length > 0) {
-          throw new InvalidInputError(
-            "Cannot void: a credit memo exists for this return order. Void it first."
-          );
+          throw new ValidationError({
+            message:
+              "Cannot void: a credit memo exists for this return order. Void it first."
+          });
         }
 
         const [originalItemLedger, originalJournalLines] = await inOrder([
@@ -15528,9 +17222,10 @@ export async function postReceipt(
                 Number(layer.remainingQuantity) < Number(layer.quantity)
             );
             if (consumed) {
-              throw new InvalidInputError(
-                "Cannot void: stock received on this return was already consumed. Correct the remainder with an inventory adjustment instead."
-              );
+              throw new ValidationError({
+                message:
+                  "Cannot void: stock received on this return was already consumed. Correct the remainder with an inventory adjustment instead."
+              });
             }
             // The order before its lines, as a post takes them; the
             // quantities come off the lines as they read under the lock.
@@ -15648,15 +17343,19 @@ export async function postReceipt(
             const voidActivityId = voidActivity[0]?.id;
 
             const receiptLineTrackingEntities = receiptLineTracking.data ?? [];
-            await updateRowsById(
-              trx,
-              "trackedEntity",
-              companyId,
-              receiptLineTrackingEntities.map((entity) => ({
-                id: entity.id,
-                data: { status: "Consumed" }
-              }))
-            );
+            if (receiptLineTrackingEntities.length > 0) {
+              await trx
+                .updateTable("trackedEntity")
+                .set({ status: "Consumed" })
+                .where(
+                  "id",
+                  "in",
+                  receiptLineTrackingEntities.map((entity) => entity.id)
+                )
+                .where("companyId", "=", companyId)
+                .where("status", "in", trackedEntityStatus.from("Consumed"))
+                .execute();
+            }
             if (voidActivityId) {
               const activityRows = receiptLineTrackingEntities.map(
                 (entity) => ({
@@ -15676,16 +17375,23 @@ export async function postReceipt(
               }
             }
 
-            await trx
+            const receiptVoided = await trx
               .updateTable("receipt")
               .set({
                 status: "Voided",
-                updatedAt: today,
+                updatedAt: datetime.timestamp(),
                 updatedBy: userId
               })
               .where("id", "=", receiptId)
               .where("companyId", "=", companyId)
-              .execute();
+              .where("status", "in", receiptStatus.from("Voided"))
+              .returning("id")
+              .executeTakeFirst();
+            if (!receiptVoided) {
+              throw new ValidationError({
+                message: receiptStatus.refusal(receiptHeader.status, "Voided")
+              });
+            }
           })
         );
 
@@ -15731,7 +17437,7 @@ export async function postReceipt(
       if (purchaseOrderVoid.error)
         throw new Error("Failed to fetch purchase order");
 
-      const reversingItemLedger: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
+      const reversingItemLedger: ItemLedgerInsert[] =
         originalItemLedger.data.map((entry) => ({
           postingDate: today,
           itemId: entry.itemId,
@@ -15892,9 +17598,10 @@ export async function postReceipt(
               Boolean(asset.fixedAssetClass?.isConstructionInProgress);
             if (isConstructionInProgress) {
               if (asset.status !== "Under Construction") {
-                throw new InvalidInputError(
-                  "Asset was capitalized; reverse the capitalization first"
-                );
+                throw new ValidationError({
+                  message:
+                    "Asset was capitalized; reverse the capitalization first"
+                });
               }
               const cipCost = cipCostByAssetVoid.get(faPoLine.assetId!);
               if (cipCost !== undefined) {
@@ -16025,7 +17732,11 @@ export async function postReceipt(
               .where("companyId", "=", companyId)
               .where("sourceDocument", "=", "Receipt")
               .where("sourceDocumentId", "=", receiptId)
-              .where("status", "in", ["Pending", "In Progress"])
+              .where(
+                "status",
+                "in",
+                inspectionStatus.from("Cancelled", ["Pending", "In Progress"])
+              )
               .execute()
           );
           const receiptCostLedger = await trx
@@ -16055,9 +17766,10 @@ export async function postReceipt(
             }))
           );
           if (costLedgerPlan.consumed) {
-            throw new InvalidInputError(
-              "Cannot void: stock received on this receipt was already consumed. Correct the remainder with an inventory adjustment instead."
-            );
+            throw new ValidationError({
+              message:
+                "Cannot void: stock received on this receipt was already consumed. Correct the remainder with an inventory adjustment instead."
+            });
           }
           await applyAverageCostChanges(trx, {
             companyId,
@@ -16117,6 +17829,12 @@ export async function postReceipt(
               data
             }))
           );
+          await syncReceivedPurchaseRequisitions(trx, {
+            companyId,
+            userId,
+            at: datetime.timestamp(),
+            purchaseOrderLineIds: Object.keys(purchaseOrderLineUpdatesVoid)
+          });
           await restateOutsideOperations(
             trx,
             companyId,
@@ -16129,7 +17847,14 @@ export async function postReceipt(
             .set({ status: purchaseOrderStatusVoid })
             .where("id", "=", receiptHeader.sourceDocumentId!)
             .where("companyId", "=", companyId)
-            .where("status", "in", [...PURCHASE_ORDER_RELEASED_STATUSES])
+            .where(
+              "status",
+              "in",
+              purchaseOrderStatus.from(
+                purchaseOrderStatusVoid,
+                PURCHASE_ORDER_RELEASED_STATUSES
+              )
+            )
             .execute();
 
           for (const [assetId, acquisitionCost] of cipAssetUpdatesVoid) {
@@ -16276,16 +18001,23 @@ export async function postReceipt(
             }
           }
 
-          await trx
+          const receiptVoided = await trx
             .updateTable("receipt")
             .set({
               status: "Voided",
-              updatedAt: today,
+              updatedAt: datetime.timestamp(),
               updatedBy: userId
             })
             .where("id", "=", receiptId)
             .where("companyId", "=", companyId)
-            .execute();
+            .where("status", "in", receiptStatus.from("Voided"))
+            .returning("id")
+            .executeTakeFirst();
+          if (!receiptVoided) {
+            throw new ValidationError({
+              message: receiptStatus.refusal(receiptHeader.status, "Voided")
+            });
+          }
           await sql`SELECT public.refresh_receipt_inspection_status(${receiptId})`.execute(
             trx
           );
@@ -16296,7 +18028,7 @@ export async function postReceipt(
     }
 
     if (receiptHeader.status === "Voided") {
-      throw new InvalidInputError("Cannot post a voided receipt");
+      throw new ValidationError({ message: "Cannot post a voided receipt" });
     }
 
     switch (receiptHeader.sourceDocument) {
@@ -16363,8 +18095,7 @@ export async function postReceipt(
         });
         if (supplier.error) throw new Error("Failed to fetch supplier");
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
         // Cost layers created by this receipt (the receipt is the sole creator
         // of purchase layers; the invoice adjusts them later). Rows flagged
         // isInvoiceFirst carry their PO line so the flush can exclude quantity
@@ -16384,7 +18115,7 @@ export async function postReceipt(
           receiptLineId: string;
           purchaseOrderLineId: string;
           quantity: number;
-          itemLedgerRows: Database["public"]["Tables"]["itemLedger"]["Insert"][];
+          itemLedgerRows: ItemLedgerInsert[];
         }[] = [];
         // Negative receipt lines (by index) consume layers at layer cost
         // inside the transaction (calculateCOGS), and book what they
@@ -16408,7 +18139,7 @@ export async function postReceipt(
           receiptLineId: string;
           purchaseOrderLineId: string;
           quantity: number;
-          itemLedgerRows: Database["public"]["Tables"]["itemLedger"]["Insert"][];
+          itemLedgerRows: ItemLedgerInsert[];
         }[] = [];
         // What each line books (a negative line at the cost it relieves),
         // for an Average item's unit cost.
@@ -17285,7 +19016,6 @@ export async function postReceipt(
           | "id"
           | "status"
           | "acquisitionDate"
-          | "depreciationStartDate"
           | "acquisitionCost"
           | "locationId"
           | "fixedAssetClassId"
@@ -17309,7 +19039,6 @@ export async function postReceipt(
                     "id",
                     "status",
                     "acquisitionDate",
-                    "depreciationStartDate",
                     "acquisitionCost",
                     "locationId",
                     "fixedAssetClassId"
@@ -17362,11 +19091,8 @@ export async function postReceipt(
           if (!asset.acquisitionDate) {
             updateData.acquisitionDate = today;
           }
-          // A CIP asset does not depreciate until it is capitalized, so its
-          // depreciation start date stays null and it goes Under Construction.
-          if (!isConstructionInProgress && !asset.depreciationStartDate) {
-            updateData.depreciationStartDate = today;
-          }
+          // The depreciation start date stays null: an asset depreciates from
+          // the day it is placed in service, a CIP asset from its capitalization.
           if (asset.status === "Draft") {
             updateData.status = isConstructionInProgress
               ? "Under Construction"
@@ -17424,17 +19150,30 @@ export async function postReceipt(
         const receivedLinesRead = purchaseOrderLines.data.filter(
           (line) => line.id in purchaseOrderLineUpdates
         );
-
+        const orderLinesRead = purchaseOrderLines.data;
+        let requisitionsReceived: { id: string; purchaseOrderId: string }[] =
+          [];
         await db.transaction().execute(async (trx) => {
           await lockPostable(trx, "receipt", receiptId, companyId);
+          await refuseLostReceiptClaim(trx, companyId, receiptId, claim);
+          await releaseReceiptSerialEntities(trx, companyId, surplusEntityIds);
           await assertPostingStatusUnchanged(trx, companyId, postingStatus);
           await lockOrderLinesAsRead(
             trx,
             "purchaseOrderLine",
             companyId,
             receivedLinesRead,
-            "A purchase order line changed while this receipt was posting. Post the receipt again."
+            PURCHASE_ORDER_LINE_CHANGED
           );
+          await refuseUncheckedPurchaseOrderLines(trx, companyId, {
+            read: orderLinesRead,
+            received: [
+              ...receiptLines.data.map((line) => line.lineId),
+              ...receivedFaPoLineIds
+            ].flatMap((id) => (id ? [id] : [])),
+            checked: checkedPurchaseOrderLines,
+            written: Object.keys(purchaseOrderLineUpdates)
+          });
           await lockOutsideProcessingJobs(trx, companyId, outsideLineIds);
           if (!isOutsideProcessing) {
             const unheld = await unheldInspectedLineRefusal(trx, companyId, {
@@ -17452,7 +19191,7 @@ export async function postReceipt(
                 (line) => !projectConsumedLineIds.has(line.id)
               )
             });
-            if (unheld) throw new InvalidInputError(unheld);
+            if (unheld) throw new ValidationError({ message: unheld });
           }
           await fixedAssetWrites.apply(trx, companyId);
           // Grouped PO lines (Projects Phase 3): harden the line's pegs and
@@ -17750,6 +19489,12 @@ export async function postReceipt(
               data
             }))
           );
+          requisitionsReceived = await syncReceivedPurchaseRequisitions(trx, {
+            companyId,
+            userId,
+            at: datetime.timestamp(),
+            purchaseOrderLineIds: Object.keys(purchaseOrderLineUpdates)
+          });
 
           const purchaseOrderLines = await trx
             .selectFrom("purchaseOrderLine")
@@ -17794,7 +19539,11 @@ export async function postReceipt(
             })
             .where("id", "=", purchaseOrder.data.id)
             .where("companyId", "=", companyId)
-            .where("status", "in", [...PURCHASE_ORDER_RELEASED_STATUSES])
+            .where(
+              "status",
+              "in",
+              purchaseOrderStatus.from(status, PURCHASE_ORDER_RELEASED_STATUSES)
+            )
             .execute();
 
           await trx
@@ -17973,7 +19722,7 @@ export async function postReceipt(
             }
           }
 
-          await trx
+          const receiptPosted = await trx
             .updateTable("receipt")
             .set({
               status: "Posted",
@@ -17982,7 +19731,14 @@ export async function postReceipt(
             })
             .where("id", "=", receiptId)
             .where("companyId", "=", companyId)
-            .execute();
+            .where("status", "in", receiptStatus.from("Posted"))
+            .returning("id")
+            .executeTakeFirst();
+          if (!receiptPosted) {
+            throw new ValidationError({
+              message: receiptStatus.refusal(receiptHeader.status, "Posted")
+            });
+          }
 
           if (Object.keys(trackedEntityUpdates).length > 0) {
             const trackedActivity = await trx
@@ -18013,7 +19769,8 @@ export async function postReceipt(
               Object.entries(trackedEntityUpdates).map(([id, data]) => ({
                 id,
                 data
-              }))
+              })),
+              trackedEntityStatus
             );
             if (trackedActivityId) {
               const activityRows = Object.entries(trackedEntityUpdates).map(
@@ -18057,6 +19814,7 @@ export async function postReceipt(
               .set({ quantity: 0, status: "Consumed" })
               .where("id", "in", projectConsumedEntityIds)
               .where("companyId", "=", companyId)
+              .where("status", "in", trackedEntityStatus.from("Consumed"))
               .execute();
           }
 
@@ -18116,6 +19874,21 @@ export async function postReceipt(
             }
           }
         });
+        // After the commit, keyed by the receipt: a retried post dedupes.
+        await Promise.all(
+          requisitionsReceived.map((requisition) =>
+            raiseMoment("purchasing.requisitionReceived", {
+              outputs: {
+                purchaseRequisition: { id: requisition.id },
+                purchaseOrder: { id: requisition.purchaseOrderId },
+                receivedBy: { id: userId }
+              },
+              companyId,
+              actorId: userId,
+              momentId: `requisition-received:${requisition.id}:${receiptId}`
+            })
+          )
+        );
         break;
       }
       case "Sales Return Order": {
@@ -18176,9 +19949,9 @@ export async function postReceipt(
         // its caps validated, so it must be confirmed (To Receive) before
         // receiving.
         if (salesReturnOrder.data.status !== "To Receive") {
-          throw new InvalidInputError(
-            `Cannot post a receipt against a return order in ${salesReturnOrder.data.status} status`
-          );
+          throw new ValidationError({
+            message: `Cannot post a receipt against a return order in ${salesReturnOrder.data.status} status`
+          });
         }
 
         const returnLineById = new Map(
@@ -18268,8 +20041,7 @@ export async function postReceipt(
         );
         const customerTypeId = customer.data?.customerTypeId ?? null;
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
         const costLedgerInserts: Database["public"]["Tables"]["costLedger"]["Insert"][] =
           [];
         const returnJournalLines: SalesReturnReceiptLine[] = [];
@@ -18327,18 +20099,18 @@ export async function postReceipt(
                   )?.["Receipt Line"] === receiptLine.id
               ) ?? null;
             if (itemTrackingType === "Serial" && !serial) {
-              throw new InvalidInputError(
-                "Assign the serial before posting a service receipt"
-              );
+              throw new ValidationError({
+                message: "Assign the serial before posting a service receipt"
+              });
             }
             const serviceLocationId =
               receiptLine.locationId ??
               salesReturnOrder.data.locationId ??
               receiptHeader.locationId;
             if (!serviceLocationId) {
-              throw new InvalidInputError(
-                "The receipt has no location to service the unit at"
-              );
+              throw new ValidationError({
+                message: "The receipt has no location to service the unit at"
+              });
             }
             serviceUnits.push({
               salesReturnOrderLineId: returnLine.id,
@@ -18546,6 +20318,8 @@ export async function postReceipt(
 
         await db.transaction().execute(async (trx) => {
           await lockPostable(trx, "receipt", receiptId, companyId);
+          await refuseLostReceiptClaim(trx, companyId, receiptId, claim);
+          await releaseReceiptSerialEntities(trx, companyId, surplusEntityIds);
           await assertPostingStatusUnchanged(trx, companyId, postingStatus);
 
           // cancelSalesReturnOrder locks this same order row — re-check the
@@ -18559,9 +20333,9 @@ export async function postReceipt(
             .forUpdate()
             .executeTakeFirstOrThrow();
           if (lockedOrder.status !== "To Receive") {
-            throw new InvalidInputError(
-              `Cannot post a receipt against a return order in ${lockedOrder.status} status`
-            );
+            throw new ValidationError({
+              message: `Cannot post a receipt against a return order in ${lockedOrder.status} status`
+            });
           }
 
           await lockOrderLinesAsRead(
@@ -18591,9 +20365,10 @@ export async function postReceipt(
                 serviceLineIds.has(line.id)
             );
             if (changed) {
-              throw new InvalidInputError(
-                "A line's return type changed while the receipt was posting. Post the receipt again."
-              );
+              throw new ValidationError({
+                message:
+                  "A line's return type changed while the receipt was posting. Post the receipt again."
+              });
             }
           }
 
@@ -18691,7 +20466,7 @@ export async function postReceipt(
               .execute();
           }
 
-          await trx
+          const receiptPosted = await trx
             .updateTable("receipt")
             .set({
               status: "Posted",
@@ -18700,7 +20475,14 @@ export async function postReceipt(
             })
             .where("id", "=", receiptId)
             .where("companyId", "=", companyId)
-            .execute();
+            .where("status", "in", receiptStatus.from("Posted"))
+            .returning("id")
+            .executeTakeFirst();
+          if (!receiptPosted) {
+            throw new ValidationError({
+              message: receiptStatus.refusal(receiptHeader.status, "Posted")
+            });
+          }
 
           if (Object.keys(trackedEntityUpdates).length > 0) {
             const trackedActivity = await trx
@@ -18731,7 +20513,8 @@ export async function postReceipt(
               Object.entries(trackedEntityUpdates).map(([id, data]) => ({
                 id,
                 data
-              }))
+              })),
+              trackedEntityStatus
             );
             if (trackedActivityId) {
               const activityRows = Object.entries(trackedEntityUpdates).map(
@@ -18805,8 +20588,7 @@ export async function postReceipt(
           throw new Error("Failed to fetch items");
         }
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
         const journalLineInserts: Omit<
           Database["public"]["Tables"]["journalLine"]["Insert"],
           "journalId"
@@ -18964,6 +20746,8 @@ export async function postReceipt(
 
         await db.transaction().execute(async (trx) => {
           await lockPostable(trx, "receipt", receiptId, companyId);
+          await refuseLostReceiptClaim(trx, companyId, receiptId, claim);
+          await releaseReceiptSerialEntities(trx, companyId, surplusEntityIds);
           await assertPostingStatusUnchanged(trx, companyId, postingStatus);
           // Every line of the transfer: its status is set from them.
           await lockOrderLinesAsRead(
@@ -18993,6 +20777,7 @@ export async function postReceipt(
             })
             .where("id", "=", warehouseTransfer.data.id)
             .where("companyId", "=", companyId)
+            .where("status", "in", warehouseTransferStatus.from(newStatus))
             .execute();
 
           // Create journal entries if there are any
@@ -19104,7 +20889,7 @@ export async function postReceipt(
           }
 
           // Update receipt status
-          await trx
+          const receiptPosted = await trx
             .updateTable("receipt")
             .set({
               status: "Posted",
@@ -19113,18 +20898,29 @@ export async function postReceipt(
             })
             .where("id", "=", receiptId)
             .where("companyId", "=", companyId)
-            .execute();
+            .where("status", "in", receiptStatus.from("Posted"))
+            .returning("id")
+            .executeTakeFirst();
+          if (!receiptPosted) {
+            throw new ValidationError({
+              message: receiptStatus.refusal(receiptHeader.status, "Posted")
+            });
+          }
         });
 
         break;
       }
       case "Rental Agreement": {
+        // A rental return links its units through its lines, not serial
+        // boxes; any box unit past a quantity goes as it posts.
         await postRentalReceipt(db, {
           receiptId,
           companyId,
           userId,
           today,
-          postingDate
+          postingDate,
+          claim,
+          surplusEntityIds
         });
         break;
       }
@@ -19137,13 +20933,20 @@ export async function postReceipt(
   } catch (err) {
     // A failed VOID leaves the receipt Posted: its rows still stand. Only
     // from Pending: a second post refused because the first one won must
-    // leave it Posted.
-    if (type !== "void") {
+    // leave it Posted. A claimed post returns it only while its claim is
+    // the receipt's: another post that claimed it since keeps it.
+    if (type !== "void" && claim !== undefined) {
+      await releaseReceiptClaim(db, { companyId, receiptId, userId, claim });
+    } else if (type !== "void") {
       await updateRows(
         db,
         "receipt",
         { status: "Draft" },
-        { id: receiptId, companyId, status: "Pending" }
+        {
+          id: receiptId,
+          companyId,
+          status: [...receiptStatus.from("Draft", ["Pending"])]
+        }
       );
     }
     throw err;
@@ -19494,7 +21297,7 @@ export async function postRentalShipment(
   await db.transaction().execute(async (trx) => {
     const deliveredOn = args.postingDate ?? today;
     const future = futureDeliveryError(deliveredOn, today);
-    if (future) throw new InvalidInputError(future);
+    if (future) throw new ValidationError({ message: future });
 
     const shipment = await trx
       .selectFrom("shipment")
@@ -19503,7 +21306,12 @@ export async function postRentalShipment(
       .where("companyId", "=", companyId)
       .forUpdate()
       .executeTakeFirst();
-    if (!shipment) throw new NotFoundError("Shipment not found");
+    if (!shipment) throw new NotFoundError({ message: "Shipment not found" });
+    if (!shipmentStatus.can(shipment.status, "Posted")) {
+      throw new ValidationError({
+        message: shipmentStatus.refusal(shipment.status, "Posted")
+      });
+    }
 
     const assetLines = await trx
       .selectFrom("shipmentFixedAssetLine")
@@ -19516,11 +21324,13 @@ export async function postRentalShipment(
       .orderBy("id")
       .execute();
     if (assetLines.length === 0) {
-      throw new InvalidInputError("Select at least one unit to deliver");
+      throw new ValidationError({
+        message: "Select at least one unit to deliver"
+      });
     }
 
     if (!shipment.sourceDocumentId) {
-      throw new NotFoundError("Rental agreement not found");
+      throw new NotFoundError({ message: "Rental agreement not found" });
     }
     const agreement = await lockAgreement(
       trx,
@@ -19528,9 +21338,9 @@ export async function postRentalShipment(
       shipment.sourceDocumentId
     );
     if (agreement.status !== "Active") {
-      throw new InvalidInputError(
-        `Rental agreement ${agreement.rentalAgreementId} is ${agreement.status}; units are delivered from an Active agreement`
-      );
+      throw new ValidationError({
+        message: `Rental agreement ${agreement.rentalAgreementId} is ${agreement.status}; units are delivered from an Active agreement`
+      });
     }
 
     const { linesById, assetsById } = await lockRentalUnits(
@@ -19547,17 +21357,22 @@ export async function postRentalShipment(
         : undefined;
       const label = unitLabel(asset, lineId);
       if (!line || line.rentalAgreementId !== agreement.id) {
-        throw new NotFoundError("Rental agreement line not found");
+        throw new NotFoundError({
+          message: "Rental agreement line not found"
+        });
       }
-      if (line.status !== "Pending") {
-        throw new InvalidInputError(
-          `${label} is ${line.status}; only a Pending unit can be delivered`
-        );
+      const deliverable = rentalAgreementLineStatus.from("On Rent", [
+        "Pending"
+      ]);
+      if (!deliverable.includes(line.status)) {
+        throw new ValidationError({
+          message: `${label} is ${line.status}; only a Pending unit can be delivered`
+        });
       }
       if (asset?.outOfServiceSince) {
-        throw new InvalidInputError(
-          `${label} is out of service: ${asset.outOfServiceReason ?? "no reason given"}`
-        );
+        throw new ValidationError({
+          message: `${label} is out of service: ${asset.outOfServiceReason ?? "no reason given"}`
+        });
       }
       return { line, meter: assetLine.meter };
     });
@@ -19582,7 +21397,8 @@ export async function postRentalShipment(
       trx,
       "rentalAgreementLine",
       companyId,
-      rentalAgreementLineUpdates
+      rentalAgreementLineUpdates,
+      rentalAgreementLineStatus
     );
 
     for (const { line } of units) {
@@ -19625,12 +21441,17 @@ export async function voidRentalShipment(
   await db.transaction().execute(async (trx) => {
     const shipment = await trx
       .selectFrom("shipment")
-      .select(["id", "shipmentId", "sourceDocumentId"])
+      .select(["id", "shipmentId", "sourceDocumentId", "status"])
       .where("id", "=", shipmentId)
       .where("companyId", "=", companyId)
       .forUpdate()
       .executeTakeFirst();
-    if (!shipment) throw new NotFoundError("Shipment not found");
+    if (!shipment) throw new NotFoundError({ message: "Shipment not found" });
+    if (!shipmentStatus.can(shipment.status, "Voided")) {
+      throw new ValidationError({
+        message: shipmentStatus.refusal(shipment.status, "Voided")
+      });
+    }
 
     const assetLines = await trx
       .selectFrom("shipmentFixedAssetLine")
@@ -19644,7 +21465,7 @@ export async function voidRentalShipment(
       .execute();
 
     if (!shipment.sourceDocumentId) {
-      throw new NotFoundError("Rental agreement not found");
+      throw new NotFoundError({ message: "Rental agreement not found" });
     }
     const agreement = await lockAgreement(
       trx,
@@ -19677,7 +21498,9 @@ export async function voidRentalShipment(
         ? assetsById.get(line.fixedAssetId)
         : undefined;
       if (!line || line.rentalAgreementId !== agreement.id) {
-        throw new NotFoundError("Rental agreement line not found");
+        throw new NotFoundError({
+          message: "Rental agreement line not found"
+        });
       }
       const rows = accruals.filter(
         (row) => row.rentalAgreementLineId === lineId
@@ -19698,7 +21521,15 @@ export async function voidRentalShipment(
     });
 
     const blocker = rentalShipmentVoidBlocker(units);
-    if (blocker) throw new InvalidInputError(blocker);
+    if (blocker) throw new ValidationError({ message: blocker });
+    const stuck = units.find(
+      ({ line }) => !rentalAgreementLineStatus.can(line.status, "Pending")
+    );
+    if (stuck) {
+      throw new ValidationError({
+        message: rentalAgreementLineStatus.refusal(stuck.line.status, "Pending")
+      });
+    }
 
     if (lineIds.length > 0) {
       await trx
@@ -19731,7 +21562,8 @@ export async function voidRentalShipment(
       trx,
       "rentalAgreementLine",
       companyId,
-      rentalAgreementLineUpdates
+      rentalAgreementLineUpdates,
+      rentalAgreementLineStatus
     );
 
     for (const { line } of units) {
@@ -19946,41 +21778,26 @@ async function returnWriteOffAccounting(
     userId: string;
   }
 ): Promise<NonNullable<BookAdjustmentArgs["accounting"]>> {
-  const [accountDefaults, company] = await Promise.all([
-    getDefaultPostingGroup(db, companyId),
-    single(db, "company", { id: companyId }, { columns: ["companyGroupId"] })
-  ]);
-  if (accountDefaults.error || !accountDefaults.data) {
-    throw new Error("Error getting account defaults");
-  }
   // The Item / ItemPostingGroup / Location tags every adjustment carries.
+  const context = await readPostingContext(db, companyId, [
+    "Item",
+    "ItemPostingGroup",
+    "Location"
+  ]);
+  const { accountDefaults } = context;
   const dimensions: Record<string, string> = {};
-  if (company.data?.companyGroupId) {
-    const active = await many(
-      db,
-      "dimension",
-      {
-        companyGroupId: company.data.companyGroupId,
-        active: true,
-        entityType: ["Item", "ItemPostingGroup", "Location"]
-      },
-      { columns: ["id", "entityType"] }
-    );
-    for (const dim of active.data ?? []) {
-      if (dim.entityType) dimensions[dim.entityType] = dim.id;
-    }
-  }
+  for (const dim of context.dimensions) dimensions[dim.entityType] = dim.id;
   return {
     postingStatus: args.postingStatus,
     accountingPeriodId: args.accountingPeriodId,
     accountDefaults: {
-      rawMaterialsAccount: accountDefaults.data.rawMaterialsAccount,
-      finishedGoodsAccount: accountDefaults.data.finishedGoodsAccount,
+      rawMaterialsAccount: accountDefaults.rawMaterialsAccount,
+      finishedGoodsAccount: accountDefaults.finishedGoodsAccount,
       inventoryAdjustmentVarianceAccount:
-        accountDefaults.data.inventoryAdjustmentVarianceAccount
+        accountDefaults.inventoryAdjustmentVarianceAccount
     },
     offsetAccount: resolveDefaultAccount(
-      accountDefaults.data,
+      accountDefaults,
       "scrapAccount",
       args.postingStatus
     ).accountId,
@@ -20020,16 +21837,68 @@ async function adjustmentItemCosts(
 export const postShipmentInput = z.object({
   type: z.enum(["post", "void"]),
   shipmentId: z.string(),
-  /** The delivery date of a rental shipment. Other sources ignore it. */
+  /**
+   * The day a sales order shipment left, or a rental or contract delivery
+   * arrived. Other sources ignore it and post today.
+   */
   postingDate: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/)
     .optional()
 });
 
-export const postShipmentPermission = {
-  "inventory.shipments": "Edit"
-} satisfies PermissionRule<z.output<typeof postShipmentInput>>;
+export const SHIPMENT_DATE_AFTER_TODAY_ERROR =
+  "The shipment date cannot be after today.";
+
+export const SHIPMENT_DATE_FIXED_ASSET_ERROR =
+  "A shipment that sells a fixed asset posts today.";
+
+/**
+ * The past day a sales order shipment left, or null when it posts today. It
+ * needs no permission beyond posting the shipment: it records when the goods
+ * left, and a locked or closed period keeps it out of finished books.
+ *
+ * @throws ValidationError for a malformed or future day, a year before
+ *   1900, one before the cutover, or one in a locked or closed period.
+ */
+async function pastShipmentDate(
+  db: Kysely<KyselyDatabase>,
+  args: {
+    companyId: string;
+    requested: string | undefined;
+    today: string;
+    cutoverDate: string | null;
+  }
+): Promise<string | null> {
+  const { requested, today, cutoverDate } = args;
+  if (!requested || requested === today) return null;
+  let date: CalendarDate;
+  try {
+    date = parseDate(requested);
+  } catch {
+    throw new ValidationError({
+      message: "Use a shipment date in YYYY-MM-DD form."
+    });
+  }
+  if (date.compare(parseDate(today)) > 0) {
+    throw new ValidationError({ message: SHIPMENT_DATE_AFTER_TODAY_ERROR });
+  }
+  const shippedOn = date.toString();
+  const yearRefusal = postingYearRefusal(shippedOn);
+  if (yearRefusal) throw new ValidationError({ message: yearRefusal });
+  if (isBeforeCutover(shippedOn, cutoverDate)) {
+    throw new ValidationError({
+      message: `The shipment date cannot be before the accounting cutover (${cutoverDate}).`
+    });
+  }
+  if (cutoverDate) {
+    await refuseClosedPostingPeriod(db, args.companyId, shippedOn);
+  }
+  return shippedOn;
+}
+
+export const postShipmentPermission = Permissions.Inventory.Shipments
+  .Edit satisfies PermissionRule<z.output<typeof postShipmentInput>>;
 
 /**
  * The bin each serial or batch of a shipment leaves from: the one it holds
@@ -20074,11 +21943,11 @@ export async function trackedShipmentSourceBins(
         : undefined;
     if (!bin || round(bin.quantity) < round(quantity)) {
       const readableId = readableIdOf(trackedEntityId);
-      throw new InvalidInputError(
-        bin
+      throw new ValidationError({
+        message: bin
           ? `${readableId} has only ${round(bin.quantity)} in one storage unit, ${round(quantity)} needed. Move it into one storage unit first`
           : `${readableId} has no stock to ship at this location`
-      );
+      });
     }
     return bin.storageUnitId;
   };
@@ -20125,9 +21994,9 @@ export async function trackedShipmentSourceBins(
         pick.quantity
       );
       if (storageUnitId !== pick.storageUnitId) {
-        throw new InvalidInputError(
-          `${readableIdOf(pick.trackedEntityId)} moved to another storage unit while the shipment was posting. Post the shipment again`
-        );
+        throw new ValidationError({
+          message: `${readableIdOf(pick.trackedEntityId)} moved to another storage unit while the shipment was posting. Post the shipment again`
+        });
       }
     }
   };
@@ -20182,7 +22051,8 @@ export async function postShipment(
     ]);
 
     if (shipment.error) throw new Error("Failed to fetch shipment");
-    if (!shipment.data) throw new NotFoundError("Shipment not found");
+    if (!shipment.data)
+      throw new NotFoundError({ message: "Shipment not found" });
     const shipmentHeader = shipment.data;
     if (shipmentLines.error) throw new Error("Failed to fetch shipment lines");
 
@@ -20284,14 +22154,13 @@ export async function postShipment(
         shipmentLineTracking.data ?? []
       );
       if (shortfall) {
-        throw new ServerFnError(
-          serialShortfallMessage(
+        throw new RuleError({
+          message: serialShortfallMessage(
             shortfall,
             items.data.find((row) => row.id === shortfall.itemId)
               ?.readableIdWithRevision
-          ),
-          422
-        );
+          )
+        });
       }
     }
 
@@ -20348,58 +22217,32 @@ export async function postShipment(
             });
             if (customer.error) throw new Error("Failed to fetch customer");
 
-            const companyRecord = await single(
-              db,
-              "company",
-              { id: companyId },
-              { columns: ["companyGroupId"] }
-            );
-            if (companyRecord.error) throw new Error("Failed to fetch company");
-            const companyGroupId = companyRecord.data.companyGroupId;
-
             // Every shipment posts its journal: Provisional before the
             // company's accounting cutover, Posted after it. Read here to
             // decide whether to resolve a period, and again inside the
             // transaction.
-            const postingStatus = await journalPostingStatus(db, companyId);
+            const { postingStatus, cutoverDate, accountDefaults, dimensions } =
+              await readPostingContext(db, companyId, [
+                "Customer",
+                "CustomerType",
+                "Item",
+                "ItemPostingGroup",
+                "Location",
+                "CostCenter",
+                "FixedAssetClass"
+              ]);
+            const dimensionMap = new Map<string, string>(
+              dimensions.map((dim) => [dim.entityType, dim.id])
+            );
+            const pastDate = await pastShipmentDate(db, {
+              companyId,
+              requested: postingDate,
+              today,
+              cutoverDate
+            });
+            const shippedOn = pastDate ?? today;
 
-            const accountDefaults = await getDefaultPostingGroup(db, companyId);
-            if (accountDefaults.error || !accountDefaults.data) {
-              throw new Error("Error getting account defaults");
-            }
-
-            // Guarded like the return-shipment branches: a company with no
-            // group has no dimensions to read.
-            const dimensions = companyGroupId
-              ? await many(
-                  db,
-                  "dimension",
-                  {
-                    companyGroupId,
-                    active: true,
-                    entityType: [
-                      "Customer",
-                      "CustomerType",
-                      "Item",
-                      "ItemPostingGroup",
-                      "Location",
-                      "CostCenter",
-                      "FixedAssetClass"
-                    ]
-                  },
-                  { columns: ["id", "entityType"] }
-                )
-              : null;
-
-            const dimensionMap = new Map<string, string>();
-            if (dimensions?.data) {
-              for (const dim of dimensions.data) {
-                if (dim.entityType) dimensionMap.set(dim.entityType, dim.id);
-              }
-            }
-
-            const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-              [];
+            const itemLedgerInserts: ItemLedgerInsert[] = [];
 
             // The journal's facts; the lines are built once the
             // transaction has relieved each item's cost.
@@ -20423,7 +22266,7 @@ export async function postShipment(
             const warrantyExpenseAccount =
               warrantyReturnLineIds.size > 0
                 ? serviceCoverageAccount(
-                    accountDefaults.data,
+                    accountDefaults,
                     "Warranty",
                     postingStatus
                   )
@@ -20451,6 +22294,7 @@ export async function postShipment(
               string,
               Database["public"]["Tables"]["job"]["Update"]
             > = {};
+            const completedJobIds = new Set<string>();
 
             const serialNumbersConsumed: string[] = [];
 
@@ -20539,10 +22383,11 @@ export async function postShipment(
                   });
 
                   jobUpdates[jobId] = {
-                    status: newStatus,
                     quantityComplete: newQuantityComplete,
                     quantityShipped: newQuantityShipped
                   };
+                  if (newStatus === "Completed") completedJobIds.add(jobId);
+                  else completedJobIds.delete(jobId);
                 } else {
                   const newQuantityShipped =
                     currentQuantityShipped + shippedQuantity;
@@ -20569,10 +22414,11 @@ export async function postShipment(
                   });
 
                   jobUpdates[jobId] = {
-                    status: newStatus,
                     quantityComplete: newQuantityComplete,
                     quantityShipped: newQuantityShipped
                   };
+                  if (newStatus === "Completed") completedJobIds.add(jobId);
+                  else completedJobIds.delete(jobId);
                 }
               }
 
@@ -20591,7 +22437,7 @@ export async function postShipment(
 
               if (itemTrackingType === "Inventory") {
                 itemLedgerInserts.push({
-                  postingDate: today,
+                  postingDate: shippedOn,
                   itemId: shipmentLine.itemId,
                   quantity: round(-shippedQuantity),
                   locationId: shipmentLine.locationId ?? locationId,
@@ -20613,7 +22459,7 @@ export async function postShipment(
                     )?.["Shipment Line"] === shipmentLine.id
                 )?.id;
                 itemLedgerInserts.push({
-                  postingDate: today,
+                  postingDate: shippedOn,
                   itemId: shipmentLine.itemId,
                   quantity: round(-shippedQuantity),
                   locationId: shipmentLine.locationId ?? locationId,
@@ -20642,7 +22488,7 @@ export async function postShipment(
 
                 lineTracking?.forEach((tracking) => {
                   itemLedgerInserts.push({
-                    postingDate: today,
+                    postingDate: shippedOn,
                     itemId: shipmentLine.itemId,
                     quantity: -1,
                     locationId: shipmentLine.locationId ?? locationId,
@@ -20742,7 +22588,7 @@ export async function postShipment(
                 };
 
                 if (sentComplete && !salesOrderLine.sentDate) {
-                  updates[salesOrderLine.id]!.sentDate = today;
+                  updates[salesOrderLine.id]!.sentDate = shippedOn;
                 }
 
                 return updates;
@@ -20773,6 +22619,13 @@ export async function postShipment(
                 sol.saleQuantity > 0 &&
                 shippedFaSoLineIds.has(sol.id)
             );
+            // The asset's disposal and its depreciation stop on the day the
+            // sale posts, so a past date would end its depreciation early.
+            if (pastDate && faSalesOrderLines.length > 0) {
+              throw new ValidationError({
+                message: SHIPMENT_DATE_FIXED_ASSET_ERROR
+              });
+            }
 
             for (const faSoLine of faSalesOrderLines) {
               const assetRecord = await single<
@@ -20960,9 +22813,10 @@ export async function postShipment(
             // (ClientRead) while the REST hop runs, and any hang there leaves
             // an orphan that exhausts the pool (size 1) for every subsequent
             // post-shipment invocation. A Provisional journal has no
-            // accounting period.
+            // accounting period. A past date's period is resolved in the
+            // transaction instead, holding it open until commit.
             const accountingPeriodId =
-              postingStatus === "Posted"
+              postingStatus === "Posted" && !pastDate
                 ? await getCurrentAccountingPeriod(companyId, db, today)
                 : null;
 
@@ -20972,6 +22826,10 @@ export async function postShipment(
             await db.transaction().execute(async (trx) => {
               await lockPostable(trx, "shipment", shipmentId, companyId);
               await assertPostingStatusUnchanged(trx, companyId, postingStatus);
+              const periodId =
+                postingStatus === "Posted" && pastDate
+                  ? await confirmInvoicePostingPeriod(trx, companyId, pastDate)
+                  : accountingPeriodId;
               await lockOrderLinesAsRead(
                 trx,
                 "salesOrderLine",
@@ -21031,18 +22889,29 @@ export async function postShipment(
                 })
                 .where("id", "=", salesOrder.data.id)
                 .where("companyId", "=", companyId)
+                .where("status", "in", salesOrderStatus.from(status))
                 .execute();
 
-              await trx
+              const shipmentPosted = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Posted",
-                  postingDate: today,
+                  postingDate: shippedOn,
                   postedBy: userId
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Posted"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentPosted) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Posted"
+                  )
+                });
+              }
 
               if (
                 Object.keys(trackedEntityUpdates).length > 0 ||
@@ -21116,7 +22985,7 @@ export async function postShipment(
                     itemLedgerItemId: shipmentLine?.itemId ?? null,
                     companyId: splitInfo.companyId,
                     userId,
-                    postingDate: today,
+                    postingDate: shippedOn,
                     childStatus: "Consumed"
                   });
 
@@ -21125,7 +22994,7 @@ export async function postShipment(
                     .values({
                       ...split.activityInsert,
                       attributes: split.activityInsert
-                        .attributes as unknown as Json,
+                        .attributes as unknown as NonNullable<Json>,
                       sourceDocumentReadableId: shipmentHeader.shipmentId,
                       createdAt: today
                     })
@@ -21136,7 +23005,7 @@ export async function postShipment(
                     .values({
                       ...split.childEntityInsert,
                       attributes: split.childEntityInsert
-                        .attributes as unknown as Json,
+                        .attributes as unknown as NonNullable<Json>,
                       createdAt: today
                     } as Insertable<KyselyDatabase["trackedEntity"]>)
                     .execute();
@@ -21168,7 +23037,8 @@ export async function postShipment(
                     .updateTable("trackedEntity")
                     .set({
                       quantity: split.parentUpdate.quantity,
-                      attributes: retainedAttributes as unknown as Json
+                      attributes:
+                        retainedAttributes as unknown as NonNullable<Json>
                     })
                     .where("id", "=", splitInfo.originalEntityId)
                     .where("companyId", "=", companyId)
@@ -21219,7 +23089,8 @@ export async function postShipment(
                   Object.entries(trackedEntityUpdates).map(([id, data]) => ({
                     id,
                     data
-                  }))
+                  })),
+                  trackedEntityStatus
                 );
                 if (trackedActivityId) {
                   const activityRows = Object.entries(trackedEntityUpdates).map(
@@ -21260,7 +23131,7 @@ export async function postShipment(
                 customerLocationId: salesOrderDelivery.data.dropShipment
                   ? salesOrderDelivery.data.customerLocationId
                   : salesOrder.data.customerLocationId,
-                shippedDate: today
+                shippedDate: shippedOn
               });
 
               if (Object.keys(jobUpdates).length > 0) {
@@ -21271,6 +23142,16 @@ export async function postShipment(
                   companyId,
                   Object.entries(jobUpdates).map(([id, data]) => ({ id, data }))
                 );
+                // A Closed or Cancelled job keeps its status.
+                if (completedJobIds.size > 0) {
+                  await trx
+                    .updateTable("job")
+                    .set({ status: "Completed" })
+                    .where("id", "in", [...completedJobIds])
+                    .where("companyId", "=", companyId)
+                    .where("status", "in", jobStatus.from("Completed"))
+                    .execute();
+                }
               }
 
               // Relieve each item's cost, then write the journal.
@@ -21304,7 +23185,7 @@ export async function postShipment(
                     remainingQuantity: 0,
                     projectId: null,
                     companyId,
-                    postingDate: today
+                    postingDate: shippedOn
                   })
                   .execute();
               }
@@ -21315,7 +23196,7 @@ export async function postShipment(
                 externalDocumentId: salesOrder.data.customerReference,
                 customerId: salesOrder.data.customerId,
                 customerTypeId: customer.data.customerTypeId ?? null,
-                defaults: accountDefaults.data,
+                defaults: accountDefaults,
                 lines: journalShipmentLines,
                 relievedCostByItem,
                 fixedAssetSales
@@ -21323,8 +23204,8 @@ export async function postShipment(
               if (journal.lines.length > 0) {
                 await insertShipmentJournal(trx, {
                   journal,
-                  accountingPeriodId,
-                  postingDate: today,
+                  accountingPeriodId: periodId,
+                  postingDate: shippedOn,
                   postingStatus,
                   dimensionIdByEntity: dimensionMap,
                   companyId,
@@ -21359,10 +23240,7 @@ export async function postShipment(
             });
             if (supplier.error) throw new Error("Failed to fetch supplier");
 
-            const jobOperationsUpdates: Record<
-              string,
-              Database["public"]["Tables"]["jobOperation"]["Update"]
-            > = {};
+            const shippedJobOperationIds = new Set<string>();
 
             for await (const shipmentLine of shipmentLines.data) {
               const purchaseOrderLine = purchaseOrderLines.data.find(
@@ -21374,11 +23252,7 @@ export async function postShipment(
                 purchaseOrderLine.jobOperationId
               ) {
                 // Update quantity shipped on job, accumulating totals from multiple shipments
-                const jobOperationId = purchaseOrderLine.jobOperationId;
-
-                jobOperationsUpdates[jobOperationId] = {
-                  status: "In Progress"
-                };
+                shippedJobOperationIds.add(purchaseOrderLine.jobOperationId);
                 continue;
               }
             }
@@ -21545,7 +23419,7 @@ export async function postShipment(
                 }))
               );
 
-              await trx
+              const shipmentPosted = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Posted",
@@ -21554,7 +23428,17 @@ export async function postShipment(
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Posted"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentPosted) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Posted"
+                  )
+                });
+              }
 
               if (
                 Object.keys(trackedEntityUpdates).length > 0 ||
@@ -21635,7 +23519,7 @@ export async function postShipment(
                     .values({
                       ...split.activityInsert,
                       attributes: split.activityInsert
-                        .attributes as unknown as Json,
+                        .attributes as unknown as NonNullable<Json>,
                       sourceDocumentReadableId: shipmentHeader.shipmentId,
                       createdAt: today
                     })
@@ -21646,7 +23530,7 @@ export async function postShipment(
                     .values({
                       ...split.childEntityInsert,
                       attributes: split.childEntityInsert
-                        .attributes as unknown as Json,
+                        .attributes as unknown as NonNullable<Json>,
                       createdAt: today
                     } as Insertable<KyselyDatabase["trackedEntity"]>)
                     .execute();
@@ -21678,7 +23562,8 @@ export async function postShipment(
                     .updateTable("trackedEntity")
                     .set({
                       quantity: split.parentUpdate.quantity,
-                      attributes: retainedAttributes as unknown as Json
+                      attributes:
+                        retainedAttributes as unknown as NonNullable<Json>
                     })
                     .where("id", "=", splitInfo.originalEntityId)
                     .where("companyId", "=", companyId)
@@ -21733,19 +23618,17 @@ export async function postShipment(
                 }
               }
 
-              if (Object.keys(jobOperationsUpdates).length > 0) {
+              if (shippedJobOperationIds.size > 0) {
                 logger.info("Applying the final job operation updates", {
-                  jobOperationsUpdates
+                  jobOperationIds: [...shippedJobOperationIds]
                 });
-                await updateRowsById(
-                  trx,
-                  "jobOperation",
-                  companyId,
-                  Object.entries(jobOperationsUpdates).map(([id, data]) => ({
-                    id,
-                    data
-                  }))
-                );
+                await trx
+                  .updateTable("jobOperation")
+                  .set({ status: "In Progress" })
+                  .where("id", "in", [...shippedJobOperationIds])
+                  .where("companyId", "=", companyId)
+                  .where("status", "in", jobOperationStatus.from("In Progress"))
+                  .execute();
               }
             });
             break;
@@ -21770,8 +23653,7 @@ export async function postShipment(
             if (warehouseTransferLines.error)
               throw new Error("Failed to fetch warehouse transfer lines");
 
-            const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-              [];
+            const itemLedgerInserts: ItemLedgerInsert[] = [];
             const warehouseTransferLineUpdates: Record<
               string,
               Database["public"]["Tables"]["warehouseTransferLine"]["Update"]
@@ -21878,6 +23760,7 @@ export async function postShipment(
                 })
                 .where("id", "=", warehouseTransfer.data.id)
                 .where("companyId", "=", companyId)
+                .where("status", "in", warehouseTransferStatus.from(newStatus))
                 .execute();
 
               // A warehouse transfer line names no stripe: it moves common
@@ -21891,7 +23774,7 @@ export async function postShipment(
               }
 
               // Update shipment status
-              await trx
+              const shipmentPosted = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Posted",
@@ -21899,7 +23782,17 @@ export async function postShipment(
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Posted"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentPosted) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Posted"
+                  )
+                });
+              }
             });
 
             break;
@@ -21944,57 +23837,28 @@ export async function postShipment(
             // company's accounting cutover, Posted after it. Read here to
             // decide whether to resolve a period, and again inside the
             // transaction.
-            const postingStatus = await journalPostingStatus(db, companyId);
-
-            const accountDefaults = await getDefaultPostingGroup(db, companyId);
-            if (accountDefaults.error || !accountDefaults.data) {
-              throw new Error("Error getting account defaults");
-            }
-
             // GL dimensions for the return shipment journal (item, item group,
             // customer, customer type, location).
-            const [company, customer] = await inOrder([
-              () =>
-                single(
-                  db,
-                  "company",
-                  { id: companyId },
-                  { columns: ["companyGroupId"] }
-                ),
-              () =>
-                single(
-                  db,
-                  "customer",
-                  { id: salesReturnOrder.data.customerId, companyId },
-                  { columns: ["id", "customerTypeId"] }
-                )
-            ]);
-            const dimensions = company?.data?.companyGroupId
-              ? await many(
-                  db,
-                  "dimension",
-                  {
-                    companyGroupId: company.data.companyGroupId,
-                    active: true,
-                    entityType: [
-                      "CustomerType",
-                      "Customer",
-                      "ItemPostingGroup",
-                      "Item",
-                      "Location"
-                    ]
-                  },
-                  { columns: ["id", "entityType"] }
-                )
-              : null;
-            const dimensionMap = new Map<string, string>();
-            for (const dim of dimensions?.data ?? []) {
-              if (dim.entityType) dimensionMap.set(dim.entityType, dim.id);
-            }
+            const { postingStatus, accountDefaults, dimensions } =
+              await readPostingContext(db, companyId, [
+                "CustomerType",
+                "Customer",
+                "ItemPostingGroup",
+                "Item",
+                "Location"
+              ]);
+            const customer = await single(
+              db,
+              "customer",
+              { id: salesReturnOrder.data.customerId, companyId },
+              { columns: ["id", "customerTypeId"] }
+            );
+            const dimensionMap = new Map<string, string>(
+              dimensions.map((dim) => [dim.entityType, dim.id])
+            );
             const customerTypeId = customer?.data?.customerTypeId ?? null;
 
-            const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-              [];
+            const itemLedgerInserts: ItemLedgerInsert[] = [];
             const trackedEntityUpdates: Record<
               string,
               {
@@ -22203,7 +24067,7 @@ export async function postShipment(
                 locationId: shipmentHeader.locationId,
                 partyId: salesReturnOrder.data.customerId,
                 partyTypeId: customerTypeId,
-                defaults: accountDefaults.data,
+                defaults: accountDefaults,
                 items: returnedItems
               });
               if (journal.lines.length > 0) {
@@ -22258,7 +24122,8 @@ export async function postShipment(
                   Object.entries(trackedEntityUpdates).map(([id, data]) => ({
                     id,
                     data
-                  }))
+                  })),
+                  trackedEntityStatus
                 );
                 if (activityId) {
                   const activityRows = Object.entries(trackedEntityUpdates).map(
@@ -22311,6 +24176,7 @@ export async function postShipment(
                   })
                   .where("trackedEntityId", "in", returnedEntityIds)
                   .where("companyId", "=", companyId)
+                  .where("status", "in", customerAssetStatus.from("In Service"))
                   .execute();
               }
 
@@ -22331,7 +24197,7 @@ export async function postShipment(
                 userId
               );
 
-              await trx
+              const shipmentPosted = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Posted",
@@ -22340,7 +24206,17 @@ export async function postShipment(
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Posted"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentPosted) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Posted"
+                  )
+                });
+              }
             });
 
             break;
@@ -22379,61 +24255,33 @@ export async function postShipment(
             // company's accounting cutover, Posted after it. Read here to
             // decide whether to resolve a period, and again inside the
             // transaction.
-            const postingStatus = await journalPostingStatus(db, companyId);
+            // GL dimensions for the return shipment journal (item, item group,
+            // supplier, supplier type, location).
+            const { postingStatus, accountDefaults, dimensions } =
+              await readPostingContext(db, companyId, [
+                "SupplierType",
+                "Supplier",
+                "ItemPostingGroup",
+                "Item",
+                "Location"
+              ]);
 
             const returnLineById = new Map(
               (purchaseReturnOrderLines.data ?? []).map((l) => [l.id, l])
             );
 
-            const accountDefaults = await getDefaultPostingGroup(db, companyId);
-            if (accountDefaults.error || !accountDefaults.data) {
-              throw new Error("Error getting account defaults");
-            }
-
-            // GL dimensions for the return shipment journal (item, item group,
-            // supplier, supplier type, location).
-            const [company, supplier] = await inOrder([
-              () =>
-                single(
-                  db,
-                  "company",
-                  { id: companyId },
-                  { columns: ["companyGroupId"] }
-                ),
-              () =>
-                single(
-                  db,
-                  "supplier",
-                  { id: purchaseReturnOrder.data.supplierId, companyId },
-                  { columns: ["id", "supplierTypeId"] }
-                )
-            ]);
-            const dimensions = company?.data?.companyGroupId
-              ? await many(
-                  db,
-                  "dimension",
-                  {
-                    companyGroupId: company.data.companyGroupId,
-                    active: true,
-                    entityType: [
-                      "SupplierType",
-                      "Supplier",
-                      "ItemPostingGroup",
-                      "Item",
-                      "Location"
-                    ]
-                  },
-                  { columns: ["id", "entityType"] }
-                )
-              : null;
-            const dimensionMap = new Map<string, string>();
-            for (const dim of dimensions?.data ?? []) {
-              if (dim.entityType) dimensionMap.set(dim.entityType, dim.id);
-            }
+            const supplier = await single(
+              db,
+              "supplier",
+              { id: purchaseReturnOrder.data.supplierId, companyId },
+              { columns: ["id", "supplierTypeId"] }
+            );
+            const dimensionMap = new Map<string, string>(
+              dimensions.map((dim) => [dim.entityType, dim.id])
+            );
             const supplierTypeId = supplier?.data?.supplierTypeId ?? null;
 
-            const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-              [];
+            const itemLedgerInserts: ItemLedgerInsert[] = [];
             const trackedEntityUpdates: Record<
               string,
               {
@@ -22856,7 +24704,7 @@ export async function postShipment(
                   .updateTable("trackedEntity")
                   .set({
                     quantity: built.parentUpdate.quantity,
-                    attributes: retainedAttributes as Json
+                    attributes: retainedAttributes as NonNullable<Json>
                   })
                   .where("id", "=", parent.id)
                   .where("companyId", "=", companyId)
@@ -22937,7 +24785,7 @@ export async function postShipment(
                 locationId: shipmentHeader.locationId,
                 partyId: purchaseReturnOrder.data.supplierId,
                 partyTypeId: supplierTypeId,
-                defaults: accountDefaults.data,
+                defaults: accountDefaults,
                 items: returnedItems
               });
               if (journal.lines.length > 0) {
@@ -22998,6 +24846,11 @@ export async function postShipment(
                 .set({ status: returnStatus, updatedBy: userId })
                 .where("id", "=", purchaseReturnOrderId)
                 .where("companyId", "=", companyId)
+                .where(
+                  "status",
+                  "in",
+                  purchaseReturnOrderStatus.from(returnStatus)
+                )
                 .execute();
 
               if (
@@ -23030,7 +24883,8 @@ export async function postShipment(
                   Object.entries(trackedEntityUpdates).map(([id, data]) => ({
                     id,
                     data
-                  }))
+                  })),
+                  trackedEntityStatus
                 );
                 if (activityId) {
                   const activityRows = Object.entries(trackedEntityUpdates).map(
@@ -23072,7 +24926,7 @@ export async function postShipment(
                 }
               }
 
-              await trx
+              const shipmentPosted = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Posted",
@@ -23081,7 +24935,17 @@ export async function postShipment(
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Posted"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentPosted) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Posted"
+                  )
+                });
+              }
             });
 
             break;
@@ -23189,13 +25053,13 @@ export async function postShipment(
             });
             if (customer.error) throw new Error("Failed to fetch customer");
 
-            const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-              [];
+            const itemLedgerInserts: ItemLedgerInsert[] = [];
 
             const jobUpdates: Record<
               string,
               Database["public"]["Tables"]["job"]["Update"]
             > = {};
+            const reopenedJobIds = new Set<string>();
 
             // Put each serial or batch back in the bin its posting took it
             // from, which is not always the line's bin.
@@ -23286,10 +25150,11 @@ export async function postShipment(
                 }
 
                 jobUpdates[jobId] = {
-                  status: newStatus,
                   quantityComplete: newQuantityComplete,
                   quantityShipped: newQuantityShipped
                 };
+                if (newStatus === "In Progress") reopenedJobIds.add(jobId);
+                else reopenedJobIds.delete(jobId);
               }
 
               const itemTrackingType =
@@ -23576,19 +25441,30 @@ export async function postShipment(
                 })
                 .where("id", "=", salesOrder.data.id)
                 .where("companyId", "=", companyId)
+                .where("status", "in", salesOrderStatus.from(status))
                 .execute();
 
               // Update shipment status to Voided
-              await trx
+              const shipmentVoided = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Voided",
-                  updatedAt: today,
+                  updatedAt: datetime.timestamp(),
                   updatedBy: userId
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Voided"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentVoided) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Voided"
+                  )
+                });
+              }
 
               // The units this shipment created or last moved are back.
               await trx
@@ -23600,6 +25476,7 @@ export async function postShipment(
                 })
                 .where("shipmentId", "=", shipmentId)
                 .where("companyId", "=", companyId)
+                .where("status", "in", customerAssetStatus.from("Returned"))
                 .execute();
 
               // Restore tracked entities to available status
@@ -23632,7 +25509,8 @@ export async function postShipment(
                   Object.entries(trackedEntityUpdates).map(([id, data]) => ({
                     id,
                     data
-                  }))
+                  })),
+                  trackedEntityStatus
                 );
                 if (voidActivityId) {
                   const activityRows = Object.entries(trackedEntityUpdates).map(
@@ -23674,6 +25552,19 @@ export async function postShipment(
                   companyId,
                   Object.entries(jobUpdates).map(([id, data]) => ({ id, data }))
                 );
+                if (reopenedJobIds.size > 0) {
+                  await trx
+                    .updateTable("job")
+                    .set({ status: "In Progress" })
+                    .where("id", "in", [...reopenedJobIds])
+                    .where("companyId", "=", companyId)
+                    .where(
+                      "status",
+                      "in",
+                      jobStatus.from("In Progress", ["Completed"])
+                    )
+                    .execute();
+                }
               }
 
               // Create reversing journal entries
@@ -23739,10 +25630,7 @@ export async function postShipment(
             });
             if (supplier.error) throw new Error("Failed to fetch supplier");
 
-            const jobOperationsUpdates: Record<
-              string,
-              Database["public"]["Tables"]["jobOperation"]["Update"]
-            > = {};
+            const shippedJobOperationIds = new Set<string>();
 
             for await (const shipmentLine of shipmentLines.data) {
               const purchaseOrderLine = purchaseOrderLines.data.find(
@@ -23754,11 +25642,7 @@ export async function postShipment(
                 purchaseOrderLine.jobOperationId
               ) {
                 // Reset job operation status when voiding
-                const jobOperationId = purchaseOrderLine.jobOperationId;
-
-                jobOperationsUpdates[jobOperationId] = {
-                  status: "Ready"
-                };
+                shippedJobOperationIds.add(purchaseOrderLine.jobOperationId);
                 continue;
               }
             }
@@ -23870,16 +25754,26 @@ export async function postShipment(
               );
 
               // Update shipment status to Voided
-              await trx
+              const shipmentVoided = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Voided",
-                  updatedAt: today,
+                  updatedAt: datetime.timestamp(),
                   updatedBy: userId
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Voided"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentVoided) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Voided"
+                  )
+                });
+              }
 
               // Restore tracked entities
               if (Object.keys(trackedEntityUpdates).length > 0) {
@@ -23911,7 +25805,8 @@ export async function postShipment(
                   Object.entries(trackedEntityUpdates).map(([id, data]) => ({
                     id,
                     data
-                  }))
+                  })),
+                  trackedEntityStatus
                 );
                 if (voidActivityId) {
                   const activityRows = Object.entries(trackedEntityUpdates).map(
@@ -23934,19 +25829,17 @@ export async function postShipment(
               }
 
               // Update job operations to reset status
-              if (Object.keys(jobOperationsUpdates).length > 0) {
+              if (shippedJobOperationIds.size > 0) {
                 logger.info("Applying the final job operation void updates", {
-                  jobOperationsUpdates
+                  jobOperationIds: [...shippedJobOperationIds]
                 });
-                await updateRowsById(
-                  trx,
-                  "jobOperation",
-                  companyId,
-                  Object.entries(jobOperationsUpdates).map(([id, data]) => ({
-                    id,
-                    data
-                  }))
-                );
+                await trx
+                  .updateTable("jobOperation")
+                  .set({ status: "Ready" })
+                  .where("id", "in", [...shippedJobOperationIds])
+                  .where("companyId", "=", companyId)
+                  .where("status", "in", jobOperationStatus.from("Ready"))
+                  .execute();
               }
             });
             break;
@@ -23971,8 +25864,7 @@ export async function postShipment(
             if (warehouseTransferLines.error)
               throw new Error("Failed to fetch warehouse transfer lines");
 
-            const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-              [];
+            const itemLedgerInserts: ItemLedgerInsert[] = [];
             const warehouseTransferLineUpdates: Record<
               string,
               Database["public"]["Tables"]["warehouseTransferLine"]["Update"]
@@ -24082,6 +25974,7 @@ export async function postShipment(
                 })
                 .where("id", "=", warehouseTransfer.data.id)
                 .where("companyId", "=", companyId)
+                .where("status", "in", warehouseTransferStatus.from(newStatus))
                 .execute();
 
               // Reversing rows: the transfer moved common stock.
@@ -24094,16 +25987,26 @@ export async function postShipment(
               }
 
               // Update shipment status to Voided
-              await trx
+              const shipmentVoided = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Voided",
-                  updatedAt: today,
+                  updatedAt: datetime.timestamp(),
                   updatedBy: userId
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Voided"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentVoided) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Voided"
+                  )
+                });
+              }
             });
 
             break;
@@ -24374,7 +26277,8 @@ export async function postShipment(
                     id: entity.id,
                     data: { status: isServiceUnit ? "Available" : "On Hold" }
                   };
-                })
+                }),
+                trackedEntityStatus
               );
               if (voidActivityId) {
                 const activityRows = shipmentLineTrackingEntities.map(
@@ -24412,16 +26316,26 @@ export async function postShipment(
                 userId
               );
 
-              await trx
+              const shipmentVoided = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Voided",
-                  updatedAt: today,
+                  updatedAt: datetime.timestamp(),
                   updatedBy: userId
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Voided"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentVoided) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Voided"
+                  )
+                });
+              }
             });
 
             break;
@@ -24774,6 +26688,11 @@ export async function postShipment(
                 .set({ status: returnStatus, updatedBy: userId })
                 .where("id", "=", purchaseReturnOrderId)
                 .where("companyId", "=", companyId)
+                .where(
+                  "status",
+                  "in",
+                  purchaseReturnOrderStatus.from(returnStatus)
+                )
                 .execute();
 
               const voidActivity = await trx
@@ -24798,15 +26717,19 @@ export async function postShipment(
 
               const shipmentLineTrackingEntities =
                 shipmentLineTracking.data ?? [];
-              await updateRowsById(
-                trx,
-                "trackedEntity",
-                companyId,
-                shipmentLineTrackingEntities.map((entity) => ({
-                  id: entity.id,
-                  data: { status: "Available" }
-                }))
-              );
+              if (shipmentLineTrackingEntities.length > 0) {
+                await trx
+                  .updateTable("trackedEntity")
+                  .set({ status: "Available" })
+                  .where(
+                    "id",
+                    "in",
+                    shipmentLineTrackingEntities.map((entity) => entity.id)
+                  )
+                  .where("companyId", "=", companyId)
+                  .where("status", "in", trackedEntityStatus.from("Available"))
+                  .execute();
+              }
               if (voidActivityId) {
                 const activityRows = shipmentLineTrackingEntities.map(
                   (entity) => ({
@@ -24826,16 +26749,26 @@ export async function postShipment(
                 }
               }
 
-              await trx
+              const shipmentVoided = await trx
                 .updateTable("shipment")
                 .set({
                   status: "Voided",
-                  updatedAt: today,
+                  updatedAt: datetime.timestamp(),
                   updatedBy: userId
                 })
                 .where("id", "=", shipmentId)
                 .where("companyId", "=", companyId)
-                .execute();
+                .where("status", "in", shipmentStatus.from("Voided"))
+                .returning("id")
+                .executeTakeFirst();
+              if (!shipmentVoided) {
+                throw new ValidationError({
+                  message: shipmentStatus.refusal(
+                    shipmentHeader.status,
+                    "Voided"
+                  )
+                });
+              }
             });
 
             break;
@@ -24876,7 +26809,11 @@ export async function postShipment(
         db,
         "shipment",
         { status: "Draft" },
-        { id: shipmentId, companyId, status: "Pending" }
+        {
+          id: shipmentId,
+          companyId,
+          status: [...shipmentStatus.from("Draft", ["Pending"])]
+        }
       );
     }
     throw err;
@@ -25057,9 +26994,10 @@ function lotOnHandAfter(lotRows: TrackedQuantityRow[], movement: number) {
     lotRows.reduce((sum, q) => sum + (q.quantity ?? 0), movement)
   );
   if (total < 0) {
-    throw new InvalidInputError(
-      "This tracked entity has a negative quantity in a storage unit — correct that row first"
-    );
+    throw new ValidationError({
+      message:
+        "This tracked entity has a negative quantity in a storage unit — correct that row first"
+    });
   }
   return total;
 }
@@ -25097,7 +27035,9 @@ async function refuseSerialAboveOneUnit(
     .where("companyId", "=", companyId)
     .executeTakeFirst();
   if (round(Number(row?.quantity ?? 0) + increase) > 1) {
-    throw new InvalidInputError("Serial items can only have a quantity of 1");
+    throw new ValidationError({
+      message: "Serial items can only have a quantity of 1"
+    });
   }
 }
 
@@ -25109,13 +27049,9 @@ async function refuseSerialAboveOneUnit(
 // cost layers + a balanced journal (Provisional before the accounting
 // cutover, Posted after it) against the inventory adjustment variance account. Storage-unit transfers
 // move value-neutral stock and never post to the GL.
-// Business-validation failures are 400s (InvalidInputError) with the exact
+// Business-validation failures are 400s (ValidationError) with the exact
 // message the app routes string-match on; everything else is a 500 so real
 // outages surface in monitoring.
-
-export const postInventoryAdjustmentPermission = {
-  "inventory.quantities": "Edit"
-} satisfies PermissionRule<z.output<typeof postInventoryAdjustmentInput>>;
 
 /**
  * What an inventory adjustment is decided on, read and checked before its
@@ -25183,9 +27119,11 @@ async function planInventoryAdjustment(
       .where("id", "=", requestedStripe)
       .where("companyId", "=", companyId)
       .executeTakeFirst();
-    if (!project) throw new NotFoundError("Project not found");
+    if (!project) throw new NotFoundError({ message: "Project not found" });
     if (!project.projectStock) {
-      throw new InvalidInputError("The project does not keep project stock");
+      throw new ValidationError({
+        message: "The project does not keep project stock"
+      });
     }
   }
   // A trackedEntityId that exists nowhere is legitimate: the app mints the id
@@ -25200,7 +27138,7 @@ async function planInventoryAdjustment(
       .where("id", "=", requestedTrackedEntityId)
       .executeTakeFirst();
     if (existing && existing.companyId !== companyId) {
-      throw new NotFoundError("Tracked entity not found");
+      throw new NotFoundError({ message: "Tracked entity not found" });
     }
     namesExistingEntity = !!existing;
     const held =
@@ -25211,7 +27149,7 @@ async function planInventoryAdjustment(
         adjustmentType,
         quantity
       }));
-    if (held) throw new InvalidInputError(held);
+    if (held) throw new ValidationError({ message: held });
   }
 
   const today = datetime
@@ -25287,7 +27225,7 @@ async function planInventoryAdjustment(
     storageUnitId,
     originalStorageUnitId
   });
-  if (trackingRefusal) throw new InvalidInputError(trackingRefusal);
+  if (trackingRefusal) throw new ValidationError({ message: trackingRefusal });
   // Every caller gets the stock of a Serial or Batch item as a serial or lot:
   // one that names none is given a new id, as the quantities page does, which
   // an increase creates and a decrease resolves by number in the bin. An
@@ -25303,45 +27241,19 @@ async function planInventoryAdjustment(
 
   // Every adjustment that carries value posts a journal: Provisional before
   // the company's accounting cutover, Posted after it. Read here to decide
-  // whether to resolve a period, and again inside the transaction.
-  const postingStatus = await journalPostingStatus(db, companyId);
-  const accountDefaults = await getDefaultPostingGroup(db, companyId);
-  if (accountDefaults.error || !accountDefaults.data) {
-    throw new Error("Error getting account defaults");
-  }
-
-  // Active dimensions for the company group (post-shipment precedent) —
-  // journal lines get Item / ItemPostingGroup / Location tags.
+  // whether to resolve a period, and again inside the transaction. Journal
+  // lines get the group's dimension tags (post-shipment precedent).
+  const { postingStatus, accountDefaults, dimensions } =
+    await readPostingContext(db, companyId, [
+      "Item",
+      "ItemPostingGroup",
+      "Location",
+      "ScrapReason",
+      "WorkCenter",
+      "Employee"
+    ]);
   const dimensionMap: Record<string, string> = {};
-  const companyRecord = await single(
-    db,
-    "company",
-    { id: companyId },
-    { columns: ["companyGroupId"] }
-  );
-  if (companyRecord.error) throw new Error("Failed to fetch company");
-  const dimensions = await many(
-    db,
-    "dimension",
-    {
-      companyGroupId: companyRecord.data.companyGroupId!,
-      active: true,
-      entityType: [
-        "Item",
-        "ItemPostingGroup",
-        "Location",
-        "ScrapReason",
-        "WorkCenter",
-        "Employee"
-      ]
-    },
-    { columns: ["id", "entityType"] }
-  );
-  // Fail closed: journal lines must not silently lose dimension tags.
-  if (dimensions.error) throw new Error("Failed to fetch dimensions");
-  for (const dim of dimensions.data ?? []) {
-    if (dim.entityType) dimensionMap[dim.entityType] = dim.id;
-  }
+  for (const dim of dimensions) dimensionMap[dim.entityType] = dim.id;
   // Resolved before the posting transaction opens: given `db`, it runs and
   // commits its own short transaction. A Provisional journal has no period.
   const accountingPeriodId =
@@ -25352,10 +27264,10 @@ async function planInventoryAdjustment(
     postingStatus,
     accountingPeriodId,
     accountDefaults: {
-      rawMaterialsAccount: accountDefaults.data.rawMaterialsAccount,
-      finishedGoodsAccount: accountDefaults.data.finishedGoodsAccount,
+      rawMaterialsAccount: accountDefaults.rawMaterialsAccount,
+      finishedGoodsAccount: accountDefaults.finishedGoodsAccount,
       inventoryAdjustmentVarianceAccount:
-        accountDefaults.data.inventoryAdjustmentVarianceAccount
+        accountDefaults.inventoryAdjustmentVarianceAccount
     },
     description: comment?.trim()
       ? `Inventory Adjustment — ${comment.trim()}`
@@ -25383,9 +27295,9 @@ async function planInventoryAdjustment(
     lotRows.length === 0 &&
     adjustmentType !== "Unscrap"
   ) {
-    throw new InvalidInputError(
-      "The tracked entity has no stock of this item at this location"
-    );
+    throw new ValidationError({
+      message: "The tracked entity has no stock of this item at this location"
+    });
   }
   // An id that names no entity is a new serial or lot: the quantities page
   // mints one for every adjustment it does not open on a row. An increase
@@ -25397,7 +27309,7 @@ async function planInventoryAdjustment(
     originalStorageUnitId &&
     originalStorageUnitId !== storageUnitId
   ) {
-    throw new InvalidInputError("Tracked entity not found");
+    throw new ValidationError({ message: "Tracked entity not found" });
   }
   // Where a lot is read again under its lock: this item at this location.
   const lotScope = { companyId, itemId, locationId };
@@ -25462,9 +27374,9 @@ async function planInventoryAdjustment(
       .executeTakeFirst();
     if (!existing || existing.expirationDate === providedExpirationDate) return;
     if (existing.status === "Consumed") {
-      throw new InvalidInputError(
-        "Cannot edit expiry of a consumed tracked entity"
-      );
+      throw new ValidationError({
+        message: "Cannot edit expiry of a consumed tracked entity"
+      });
     }
     const prevAttrs =
       (existing.attributes as Record<string, unknown> | null) ?? {};
@@ -25489,7 +27401,7 @@ async function planInventoryAdjustment(
       .updateTable("trackedEntity")
       .set({
         expirationDate: providedExpirationDate,
-        attributes: nextAttrs as unknown as Json
+        attributes: nextAttrs as unknown as NonNullable<Json>
       })
       .where("id", "=", targetEntityId)
       .where("companyId", "=", companyId)
@@ -25510,7 +27422,7 @@ async function planInventoryAdjustment(
   // account.
   const scrapAccountingFor = (description: string) => {
     const scrapAccountId = resolveDefaultAccount(
-      accountDefaults.data,
+      accountDefaults,
       "scrapAccount",
       postingStatus
     ).accountId;
@@ -25572,7 +27484,7 @@ type AdjustmentEntry = {
 };
 
 /** The single write path for manual inventory adjustments; see the note
- *  above `postInventoryAdjustmentPermission`. Returns the ledger row it
+ *  above `planInventoryAdjustment`. Returns the ledger row it
  *  booked, null when nothing changed. */
 export async function postInventoryAdjustment(
   ctx: ServiceContext,
@@ -25661,17 +27573,20 @@ async function postScrap(
       .where("id", "=", trackedEntityId)
       .where("companyId", "=", companyId)
       .executeTakeFirst();
-    if (!entity) throw new InvalidInputError("Tracked entity not found");
+    if (!entity)
+      throw new ValidationError({ message: "Tracked entity not found" });
     if (entity.status !== "Available") {
-      throw new InvalidInputError(
-        "Only available tracked entities can be scrapped"
-      );
+      throw new ValidationError({
+        message: "Only available tracked entities can be scrapped"
+      });
     }
     const entityQuantity = round(Number(entity.quantity) || 0);
     // quantity 0 ⇒ scrap the whole entity (serial UIs don't send a qty)
     const scrapQuantity = quantity > 0 ? round(quantity) : entityQuantity;
     if (scrapQuantity > entityQuantity) {
-      throw new InvalidInputError("Insufficient quantity for scrap");
+      throw new ValidationError({
+        message: "Insufficient quantity for scrap"
+      });
     }
     // The lot's row in the payload's bin when it has stock there, else
     // the row holding most of it (a serial UI sends no bin). The scrap
@@ -25683,11 +27598,12 @@ async function postScrap(
     // The scrap is booked on that one row, so it takes no more than the
     // row holds: the lot's stock in another bin or stripe stays put.
     if (scrapQuantity > round(scrappedFrom?.quantity ?? 0)) {
-      throw new InvalidInputError(
-        storageUnitsHolding(lockedRows) > 1
-          ? "The lot is in more than one storage unit: scrap a quantity from one, or move it first"
-          : "Insufficient quantity for scrap"
-      );
+      throw new ValidationError({
+        message:
+          storageUnitsHolding(lockedRows) > 1
+            ? "The lot is in more than one storage unit: scrap a quantity from one, or move it first"
+            : "Insufficient quantity for scrap"
+      });
     }
     const bin =
       (scrappedFrom ? scrappedFrom.storageUnitId : storageUnitId) ?? null;
@@ -25730,7 +27646,8 @@ async function postScrap(
           ...split.childEntityInsert,
           sourceDocument: split.childEntityInsert.sourceDocument ?? "Item",
           sourceDocumentId: split.childEntityInsert.sourceDocumentId ?? itemId,
-          attributes: split.childEntityInsert.attributes as unknown as Json
+          attributes: split.childEntityInsert
+            .attributes as unknown as NonNullable<Json>
         })
         .execute();
       await trx
@@ -25743,7 +27660,8 @@ async function postScrap(
         .insertInto("trackedActivity")
         .values({
           ...split.activityInsert,
-          attributes: split.activityInsert.attributes as unknown as Json
+          attributes: split.activityInsert
+            .attributes as unknown as NonNullable<Json>
         })
         .execute();
       await trx
@@ -25774,6 +27692,7 @@ async function postScrap(
         .set({ status: "Scrapped" })
         .where("id", "=", trackedEntityId)
         .where("companyId", "=", companyId)
+        .where("status", "in", trackedEntityStatus.from("Scrapped"))
         .execute();
     }
 
@@ -25824,7 +27743,9 @@ async function postScrap(
 
   // Untracked scrap: negative movement from the bin's untracked stock.
   if (quantity <= 0) {
-    throw new InvalidInputError("Scrap quantity must be greater than zero");
+    throw new ValidationError({
+      message: "Scrap quantity must be greater than zero"
+    });
   }
   // Re-read under the item lock assignBatchToUnnumberedStock takes, so a
   // batch given to this stock meanwhile is not scrapped as unnumbered too.
@@ -25854,7 +27775,7 @@ async function postScrap(
     )
     .executeTakeFirst();
   if (round(Number(untracked?.quantity ?? 0)) < quantity) {
-    throw new InvalidInputError("Insufficient quantity for scrap");
+    throw new ValidationError({ message: "Insufficient quantity for scrap" });
   }
   const booked = await bookAdjustment(trx, {
     ledger: {
@@ -25911,19 +27832,24 @@ async function postUnscrap(
       .where("companyId", "=", companyId)
       .forUpdate()
       .executeTakeFirst();
-    if (!entity) throw new InvalidInputError("Tracked entity not found");
+    if (!entity)
+      throw new ValidationError({ message: "Tracked entity not found" });
     // The restored quantity is booked against `itemId`.
     if ((entity.itemId ?? entity.sourceDocumentId) !== itemId) {
-      throw new InvalidInputError("The tracked entity is not of this item");
+      throw new ValidationError({
+        message: "The tracked entity is not of this item"
+      });
     }
     if (entity.status !== "Scrapped") {
-      throw new InvalidInputError(
-        "Only scrapped tracked entities can be unscrapped"
-      );
+      throw new ValidationError({
+        message: "Only scrapped tracked entities can be unscrapped"
+      });
     }
     const entityQuantity = Number(entity.quantity) || 0;
     if (entityQuantity <= 0) {
-      throw new InvalidInputError("Tracked entity has no quantity to restore");
+      throw new ValidationError({
+        message: "Tracked entity has no quantity to restore"
+      });
     }
 
     // The original scrap movement: explicit id from the payload, else
@@ -26013,6 +27939,7 @@ async function postUnscrap(
       .set({ status: "Available" })
       .where("id", "=", trackedEntityId)
       .where("companyId", "=", companyId)
+      .where("status", "in", trackedEntityStatus.from("Available"))
       .execute();
 
     const unscrapActivityId = nanoid();
@@ -26067,16 +27994,18 @@ async function postUnscrap(
   // Untracked unscrap: positive movement at current cost (no original
   // movement linkage to reverse against — v1).
   if (quantity <= 0) {
-    throw new InvalidInputError("Unscrap quantity must be greater than zero");
+    throw new ValidationError({
+      message: "Unscrap quantity must be greater than zero"
+    });
   }
   // Unscrap makes locationId optional in the validator (the tracked path
   // recovers it from the scrap movement). The untracked path has no such
   // recovery, so require it — a null-location ledger row is invisible to
   // location-scoped inventory queries.
   if (!locationId) {
-    throw new InvalidInputError(
-      "Location is required to unscrap untracked stock"
-    );
+    throw new ValidationError({
+      message: "Location is required to unscrap untracked stock"
+    });
   }
   const booked = await bookAdjustment(trx, {
     ledger: {
@@ -26250,9 +28179,9 @@ async function adjustOnHand(
   let signedQuantity = adjustmentQuantity;
   if (entryType === "Negative Adjmt.") {
     if (adjustmentQuantity > adjustedOnHand) {
-      throw new InvalidInputError(
-        "Insufficient quantity for negative adjustment"
-      );
+      throw new ValidationError({
+        message: "Insufficient quantity for negative adjustment"
+      });
     }
     signedQuantity = -Math.abs(adjustmentQuantity);
   }
@@ -26273,10 +28202,11 @@ async function adjustOnHand(
       // takes an arbitrary trackedEntityId from the payload, so it is the
       // one that can land on a Scrapped lot — settleQuantity preserves it.
       // Settled on the lot's total, so stock in another bin keeps it open.
-      const entityUpdate: Record<string, unknown> = settleQuantity({
+      const settled = settleQuantity({
         quantity: lotOnHandAfter(namedLot.rows, signedQuantity),
         status: namedLot.status
       });
+      const entityUpdate: Record<string, unknown> = { ...settled };
       if (readableId !== undefined && readableId !== null) {
         entityUpdate.readableId = readableId;
       }
@@ -26285,6 +28215,7 @@ async function adjustOnHand(
         .set(entityUpdate)
         .where("id", "=", trackedEntityId)
         .where("companyId", "=", companyId)
+        .where("status", "in", trackedEntityStatus.from(settled.status))
         .execute();
       await applyExpirationOverride(trx, trackedEntityId);
     } else {
@@ -26334,7 +28265,7 @@ async function adjustOnHand(
           quantity: round(signedQuantity),
           status: "Available",
           expirationDate,
-          attributes: attributes as unknown as Json,
+          attributes: attributes as unknown as NonNullable<Json>,
           companyId,
           createdBy: userId
         })
@@ -26392,14 +28323,15 @@ async function reduceResolvedStock(
       );
     const resolvedQtyRow = matches[0];
     if (!resolvedQtyRow) {
-      throw new InvalidInputError("Serial number not found");
+      throw new ValidationError({ message: "Serial number not found" });
     }
     if (
       matches.some((q) => q.trackedEntityId !== resolvedQtyRow.trackedEntityId)
     ) {
-      throw new InvalidInputError(
-        "Multiple tracked entities in this storage unit — select a specific row to adjust"
-      );
+      throw new ValidationError({
+        message:
+          "Multiple tracked entities in this storage unit — select a specific row to adjust"
+      });
     }
     return reduceResolvedLot(trx, plan, entry, resolvedQtyRow, readableId);
   }
@@ -26414,9 +28346,9 @@ async function reduceResolvedStock(
   if (legacyRow) {
     const legacyQty = legacyRow.quantity ?? 0;
     if (adjustmentQuantity > legacyQty) {
-      throw new InvalidInputError(
-        "Insufficient quantity for negative adjustment"
-      );
+      throw new ValidationError({
+        message: "Insufficient quantity for negative adjustment"
+      });
     }
     const booked = await bookAdjustment(trx, {
       ledger: {
@@ -26438,14 +28370,15 @@ async function reduceResolvedStock(
     .filter(isLotRow)
     .filter((q) => q.storageUnitId == storageUnitId && (q.quantity ?? 0) > 0);
   if (trackedRowsInUnit.length === 0) {
-    throw new InvalidInputError(
-      "Insufficient quantity for negative adjustment"
-    );
+    throw new ValidationError({
+      message: "Insufficient quantity for negative adjustment"
+    });
   }
   if (trackedRowsInUnit.length > 1) {
-    throw new InvalidInputError(
-      "Multiple tracked entities in this storage unit — select a specific row to adjust"
-    );
+    throw new ValidationError({
+      message:
+        "Multiple tracked entities in this storage unit — select a specific row to adjust"
+    });
   }
   return reduceResolvedLot(trx, plan, entry, trackedRowsInUnit[0]!);
 }
@@ -26485,7 +28418,7 @@ async function reduceResolvedLot(
     adjustmentType,
     quantity
   });
-  if (holdRefusal) throw new InvalidInputError(holdRefusal);
+  if (holdRefusal) throw new ValidationError({ message: holdRefusal });
   // The row's bin and stripe, as read under the lock.
   const rowUnderLock = lot.rows.find(
     (q) =>
@@ -26493,30 +28426,30 @@ async function reduceResolvedLot(
       (q.projectId ?? null) === (row.projectId ?? null)
   );
   if (!rowUnderLock) {
-    throw new InvalidInputError(
-      "Insufficient quantity for negative adjustment"
-    );
+    throw new ValidationError({
+      message: "Insufficient quantity for negative adjustment"
+    });
   }
   // A rename that committed before the lock: the number no longer
   // names this lot, as if it had been renamed before the lookup.
   if (foundBy && rowUnderLock.readableId !== foundBy) {
-    throw new InvalidInputError("Serial number not found");
+    throw new ValidationError({ message: "Serial number not found" });
   }
   if (round(adjustmentQuantity) > round(rowUnderLock.quantity ?? 0)) {
-    throw new InvalidInputError(
-      "Insufficient quantity for negative adjustment"
-    );
+    throw new ValidationError({
+      message: "Insufficient quantity for negative adjustment"
+    });
   }
+  const settled = settleQuantity({
+    quantity: lotOnHandAfter(lot.rows, -adjustmentQuantity),
+    status: lot.status
+  });
   await trx
     .updateTable("trackedEntity")
-    .set(
-      settleQuantity({
-        quantity: lotOnHandAfter(lot.rows, -adjustmentQuantity),
-        status: lot.status
-      })
-    )
+    .set(settled)
     .where("id", "=", lotId)
     .where("companyId", "=", companyId)
+    .where("status", "in", trackedEntityStatus.from(settled.status))
     .execute();
   const booked = await bookAdjustment(trx, {
     ledger: {
@@ -26533,7 +28466,10 @@ async function reduceResolvedLot(
   return booked.itemLedgerId;
 }
 
-type ItemLedgerInsert = Database["public"]["Tables"]["itemLedger"]["Insert"];
+/** The column's own default is the database's day, not the company's. */
+type ItemLedgerInsert = Database["public"]["Tables"]["itemLedger"]["Insert"] & {
+  postingDate: string;
+};
 
 class DryRunRollback extends Error {
   constructor(readonly plannedRows: ItemLedgerInsert[] = []) {
@@ -26569,9 +28505,9 @@ async function assertPickSourceNettable(
     .select(["name", "effectiveNettable"])
     .executeTakeFirst();
   if (unit && !unit.effectiveNettable) {
-    throw new InvalidInputError(
-      `${unit.name} is non-nettable. A picking list never takes stock from a non-nettable storage unit: move the stock with a stock transfer, or generate the picking list again.`
-    );
+    throw new ValidationError({
+      message: `${unit.name} is non-nettable. A picking list never takes stock from a non-nettable storage unit: move the stock with a stock transfer, or generate the picking list again.`
+    });
   }
 }
 
@@ -26608,9 +28544,10 @@ async function resolvePickDestination<
       ).rows[0]?.id ?? null)
     : null;
   if (!lineside) {
-    throw new InvalidInputError(
-      "No lineside destination is set for this line. Set a work center on its operation, then pick again."
-    );
+    throw new ValidationError({
+      message:
+        "No lineside destination is set for this line. Set a work center on its operation, then pick again."
+    });
   }
   await trx
     .updateTable("pickingListLine")
@@ -26623,6 +28560,139 @@ async function resolvePickDestination<
     .where("companyId", "=", companyId)
     .execute();
   return { ...line, toStorageUnitId: lineside };
+}
+
+/**
+ * Moves `quantity` of an untracked line from its warehouse bin to lineside,
+ * under the line's row lock.
+ */
+// A multi-line pick planned from counts another device has since changed.
+class PickPlanStale extends defineServiceError("PickPlanStale", "conflict")<{
+  stale: true;
+}> {}
+
+async function pickUntrackedLine(
+  trx: Transaction<KyselyDatabase>,
+  args: {
+    pickingListLineId: string;
+    pickingListId: string;
+    quantity: number;
+    locationId: string;
+    userId: string;
+    companyId: string;
+    today: string;
+  }
+) {
+  const {
+    pickingListId,
+    pickingListLineId,
+    quantity,
+    locationId,
+    userId,
+    companyId,
+    today
+  } = args;
+  // Lock the line: a pick read-modify-writes its picked counter, so two
+  // concurrent scans of the same line would both add to the same stale total
+  // and the ledger would double. Same lock post-stock-transfer takes.
+  const locked = await trx
+    .selectFrom("pickingListLine")
+    .where("id", "=", pickingListLineId)
+    .where("companyId", "=", companyId)
+    .selectAll()
+    .forUpdate()
+    .executeTakeFirstOrThrow();
+  const line = await resolvePickDestination(trx, locked, companyId, userId);
+  const nextQuantity = resolvePick({
+    lineQuantity: line.quantityToPick ?? 0,
+    pickedQuantity: line.quantityPicked ?? 0,
+    transferQuantity: quantity
+  });
+  await lockUntrackedDraws(trx, {
+    companyId,
+    locationId,
+    itemIds: [line.itemId]
+  });
+  const bins =
+    (
+      await getUntrackedBinStock(trx, {
+        companyId,
+        itemIds: [line.itemId],
+        locationId,
+        stripes: [line.projectId ?? null]
+      })
+    ).get(line.itemId) ?? [];
+  const nettableBins = bins.filter((bin) => bin.nettable);
+  const sourceStorageUnitId = chooseSourceBin({
+    bins: nettableBins,
+    preferredStorageUnitId: line.storageUnitId,
+    quantity
+  });
+  const draws = planStripedUntrackedDraw({
+    bins: nettableBins,
+    stripes: [line.projectId ?? null],
+    preferredStorageUnitId: sourceStorageUnitId,
+    quantity
+  });
+  await assertPickSourceNettable(trx, companyId, sourceStorageUnitId);
+  const inserts: ItemLedgerInsert[] = draws.flatMap((draw) => [
+    {
+      postingDate: today,
+      itemId: line.itemId,
+      quantity: round(-draw.quantity),
+      locationId,
+      storageUnitId: draw.storageUnitId,
+      entryType: "Transfer",
+      documentType: "Direct Transfer",
+      documentId: pickingListId,
+      documentLineId: pickingListLineId,
+      createdBy: userId,
+      companyId
+    },
+    {
+      postingDate: today,
+      itemId: line.itemId,
+      quantity: round(draw.quantity),
+      locationId,
+      storageUnitId: line.toStorageUnitId,
+      entryType: "Transfer",
+      documentType: "Direct Transfer",
+      documentId: pickingListId,
+      documentLineId: pickingListLineId,
+      createdBy: userId,
+      companyId
+    }
+  ]);
+
+  // Both legs carry the line's stripe: a pick moves the stock it drew.
+  await trx
+    .insertInto("itemLedger")
+    .values(withStripe(inserts, line.projectId ?? null))
+    .execute();
+
+  if (!pickingListLineStatus.can(line.status, "Picked")) {
+    throw new ValidationError({
+      message: pickingListLineStatus.refusal(line.status, "Picked")
+    });
+  }
+  await trx
+    .updateTable("pickingListLine")
+    .set({
+      quantityPicked: nextQuantity,
+      storageUnitId:
+        (line.quantityPicked ?? 0) > 0
+          ? line.storageUnitId
+          : sourceStorageUnitId,
+      status: "Picked",
+      updatedBy: userId,
+      updatedAt: datetime.timestamp()
+    })
+    .where("id", "=", pickingListLineId)
+    .where("companyId", "=", companyId)
+    .execute();
+
+  // Production consumes from where the material now physically sits.
+  await pointJobMaterialAtLineside(trx, line, userId, companyId);
 }
 
 export async function postPicking(
@@ -26653,7 +28723,8 @@ export async function postPicking(
       .where("pickingListId", "=", pickingListId)
       .where("companyId", "=", companyId)
       .executeTakeFirst();
-    if (!line) throw new NotFoundError("Picking list line not found");
+    if (!line)
+      throw new NotFoundError({ message: "Picking list line not found" });
     await assertCompanyRecords(
       db,
       "location",
@@ -26702,107 +28773,107 @@ export async function postPicking(
       } = validatedPayload;
 
       await db.transaction().execute(async (trx) => {
-        // Lock the line: every case here read-modify-writes its picked or
-        // returned counter, so two concurrent scans of the same line would
-        // both add to the same stale total and the ledger would double. Same
-        // lock post-stock-transfer takes.
-        const line = await resolvePickDestination(
-          trx,
-          await trx
-            .selectFrom("pickingListLine")
-            .where("id", "=", pickingListLineId)
-            .where("companyId", "=", companyId)
-            .selectAll()
-            .forUpdate()
-            .executeTakeFirstOrThrow(),
-          companyId,
-          userId
-        );
-        const nextQuantity = resolvePick({
-          lineQuantity: line.quantityToPick ?? 0,
-          pickedQuantity: line.quantityPicked ?? 0,
-          transferQuantity: quantity
-        });
-        await lockUntrackedDraws(trx, {
-          companyId,
+        await pickUntrackedLine(trx, {
+          pickingListLineId,
+          pickingListId,
+          quantity,
           locationId,
-          itemIds: [line.itemId]
+          userId,
+          companyId,
+          today
         });
-        const bins =
-          (
-            await getUntrackedBinStock(trx, {
-              companyId,
-              itemIds: [line.itemId],
-              locationId,
-              stripes: [line.projectId ?? null]
-            })
-          ).get(line.itemId) ?? [];
-        const nettableBins = bins.filter((bin) => bin.nettable);
-        const sourceStorageUnitId = chooseSourceBin({
-          bins: nettableBins,
-          preferredStorageUnitId: line.storageUnitId,
-          quantity
-        });
-        const draws = planStripedUntrackedDraw({
-          bins: nettableBins,
-          stripes: [line.projectId ?? null],
-          preferredStorageUnitId: sourceStorageUnitId,
-          quantity
-        });
-        await assertPickSourceNettable(trx, companyId, sourceStorageUnitId);
-        const inserts: ItemLedgerInsert[] = draws.flatMap((draw) => [
-          {
-            postingDate: today,
-            itemId: line.itemId,
-            quantity: round(-draw.quantity),
-            locationId,
-            storageUnitId: draw.storageUnitId,
-            entryType: "Transfer",
-            documentType: "Direct Transfer",
-            documentId: pickingListId,
-            documentLineId: pickingListLineId,
-            createdBy: userId,
-            companyId
-          },
-          {
-            postingDate: today,
-            itemId: line.itemId,
-            quantity: round(draw.quantity),
-            locationId,
-            storageUnitId: line.toStorageUnitId,
-            entryType: "Transfer",
-            documentType: "Direct Transfer",
-            documentId: pickingListId,
-            documentLineId: pickingListLineId,
-            createdBy: userId,
-            companyId
-          }
-        ]);
+      });
+      break;
+    }
 
-        // Both legs carry the line's stripe: a pick moves the stock it drew.
-        await trx
-          .insertInto("itemLedger")
-          .values(withStripe(inserts, line.projectId ?? null))
-          .execute();
+    case "inventoryLines": {
+      const { pickingListId, picks, locationId, userId, companyId } =
+        validatedPayload;
 
-        await trx
-          .updateTable("pickingListLine")
-          .set({
-            quantityPicked: nextQuantity,
-            storageUnitId:
-              (line.quantityPicked ?? 0) > 0
-                ? line.storageUnitId
-                : sourceStorageUnitId,
-            status: "Picked",
-            updatedBy: userId,
-            updatedAt: datetime.timestamp()
-          })
-          .where("id", "=", pickingListLineId)
+      await assertCompanyRecords(
+        db,
+        "location",
+        [locationId],
+        companyId,
+        "Location"
+      );
+
+      await db.transaction().execute(async (trx) => {
+        // Shares the list's row with the header-status trigger, so a list
+        // closed concurrently is seen here or waits for this pick.
+        const list = await trx
+          .selectFrom("pickingList")
+          .where("id", "=", pickingListId)
           .where("companyId", "=", companyId)
+          .select("status")
+          .forShare()
+          .executeTakeFirst();
+        if (!list) {
+          throw new NotFoundError({ message: "Picking list not found" });
+        }
+        if (pickingListStatus.is("locked", list.status)) {
+          throw new ValidationError({
+            message:
+              "This picking list is closed. Reopen it from the ERP to continue."
+          });
+        }
+        // Every line locked up front, in id order, so two confirms over the
+        // same lines queue instead of deadlocking.
+        const lineIds = [
+          ...new Set(picks.map((pick) => pick.pickingListLineId))
+        ].sort();
+        const lines = await trx
+          .selectFrom("pickingListLine")
+          .where("id", "in", lineIds)
+          .where("pickingListId", "=", pickingListId)
+          .where("companyId", "=", companyId)
+          .orderBy("id")
+          .selectAll()
+          .forUpdate()
           .execute();
-
-        // Production consumes from where the material now physically sits.
-        await pointJobMaterialAtLineside(trx, line, userId, companyId);
+        if (lines.length !== lineIds.length) {
+          throw new NotFoundError({
+            message: "Picking list line not found"
+          });
+        }
+        const tracked = await trx
+          .selectFrom("item")
+          .where(
+            "id",
+            "in",
+            pluckUnique(lines, (line) => line.itemId)
+          )
+          .where("itemTrackingType", "in", ["Serial", "Batch"])
+          .select("id")
+          .executeTakeFirst();
+        if (tracked) {
+          throw new ValidationError({
+            message: "Serial and batch items are picked by scanning their lot"
+          });
+        }
+        const byId = new Map(lines.map((line) => [line.id, line]));
+        // The split was planned from what each line had picked. If another
+        // device picked since, the split is stale: refuse all of it.
+        for (const pick of picks) {
+          const line = byId.get(pick.pickingListLineId)!;
+          if (!equals(line.quantityPicked ?? 0, pick.expectedPicked)) {
+            throw new PickPlanStale({
+              stale: true,
+              message: "This list changed since the scan. Scan the item again."
+            });
+          }
+        }
+        for (const pick of picks) {
+          await pickUntrackedLine(trx, {
+            pickingListLineId: pick.pickingListLineId,
+            pickingListId,
+            quantity: pick.quantity,
+            locationId,
+            userId,
+            companyId,
+            today
+          });
+        }
       });
       break;
     }
@@ -26887,9 +28958,9 @@ export async function postPicking(
           left = round(left - take);
         }
         if (left > 0) {
-          throw new InvalidInputError(
-            "The picked source quantities do not balance"
-          );
+          throw new ValidationError({
+            message: "The picked source quantities do not balance"
+          });
         }
         const inserts: ItemLedgerInsert[] = returns.flatMap((returned) => [
           {
@@ -26926,6 +28997,11 @@ export async function postPicking(
           .values(withStripe(inserts, line.projectId ?? null))
           .execute();
 
+        if (!pickingListLineStatus.can(line.status, "Pending")) {
+          throw new ValidationError({
+            message: pickingListLineStatus.refusal(line.status, "Pending")
+          });
+        }
         await trx
           .updateTable("pickingListLine")
           .set({
@@ -27063,6 +29139,11 @@ export async function postPicking(
           .values(withStripe(inserts, line.projectId ?? null))
           .execute();
 
+        if (!pickingListLineStatus.can(line.status, "Picked")) {
+          throw new ValidationError({
+            message: pickingListLineStatus.refusal(line.status, "Picked")
+          });
+        }
         await trx
           .updateTable("pickingListLine")
           .set({
@@ -27346,6 +29427,11 @@ export async function postPicking(
           .values(withStripe(inserts, line.projectId ?? null))
           .execute();
 
+        if (!pickingListLineStatus.can(line.status, "Picked")) {
+          throw new ValidationError({
+            message: pickingListLineStatus.refusal(line.status, "Picked")
+          });
+        }
         await trx
           .updateTable("pickingListLine")
           .set({
@@ -27440,6 +29526,7 @@ export async function postPicking(
           .where("trackedActivity.companyId", "=", companyId)
           .selectAll("trackedActivity")
           .executeTakeFirstOrThrow();
+        const shelf = pickedFromShelf(activity.attributes, line);
 
         const inserts: ItemLedgerInsert[] = [
           {
@@ -27460,7 +29547,7 @@ export async function postPicking(
             itemId: line.itemId,
             quantity: round(qty),
             locationId,
-            storageUnitId: line.storageUnitId,
+            storageUnitId: shelf,
             entryType: "Transfer",
             documentType: "Direct Transfer",
             documentId: pickingListId,
@@ -27486,6 +29573,11 @@ export async function postPicking(
           .where("companyId", "=", companyId)
           .execute();
 
+        if (!pickingListLineStatus.can(line.status, "Pending")) {
+          throw new ValidationError({
+            message: pickingListLineStatus.refusal(line.status, "Pending")
+          });
+        }
         await trx
           .updateTable("pickingListLine")
           .set({
@@ -27577,6 +29669,7 @@ export async function postPicking(
           .where("trackedActivity.companyId", "=", companyId)
           .selectAll("trackedActivity")
           .executeTakeFirstOrThrow();
+        const shelf = pickedFromShelf(activity.attributes, line);
 
         // Reverse the Transfer pair at the picked magnitude.
         const inserts: ItemLedgerInsert[] = [
@@ -27598,7 +29691,7 @@ export async function postPicking(
             itemId: line.itemId,
             quantity: round(unpickQuantity),
             locationId,
-            storageUnitId: line.storageUnitId,
+            storageUnitId: shelf,
             entryType: "Transfer",
             documentType: "Direct Transfer",
             documentId: pickingListId,
@@ -27663,6 +29756,11 @@ export async function postPicking(
               .set(childSettled)
               .where("id", "=", trackedEntityId)
               .where("companyId", "=", companyId)
+              .where(
+                "status",
+                "in",
+                trackedEntityStatus.from(childSettled.status)
+              )
               .execute();
 
             // Net out the original split pair at the source bin. Keep the
@@ -27674,7 +29772,7 @@ export async function postPicking(
                 itemId: line.itemId,
                 quantity: round(-unpickQuantity),
                 locationId,
-                storageUnitId: line.storageUnitId,
+                storageUnitId: shelf,
                 entryType: "Negative Adjmt.",
                 documentType: "Batch Split",
                 documentId: splitActivity?.id ?? pickingListId,
@@ -27687,7 +29785,7 @@ export async function postPicking(
                 itemId: line.itemId,
                 quantity: round(unpickQuantity),
                 locationId,
-                storageUnitId: line.storageUnitId,
+                storageUnitId: shelf,
                 entryType: "Positive Adjmt.",
                 documentType: "Batch Split",
                 documentId: splitActivity?.id ?? pickingListId,
@@ -27735,6 +29833,11 @@ export async function postPicking(
           .where("companyId", "=", companyId)
           .execute();
 
+        if (!pickingListLineStatus.can(line.status, "Pending")) {
+          throw new ValidationError({
+            message: pickingListLineStatus.refusal(line.status, "Pending")
+          });
+        }
         await trx
           .updateTable("pickingListLine")
           .set({
@@ -27816,7 +29919,8 @@ export async function postPicking(
           .where("companyId", "=", companyId)
           .select(["id", "jobId", "quantityComplete"])
           .executeTakeFirst();
-        if (!op) throw new NotFoundError("Job operation not found");
+        if (!op)
+          throw new NotFoundError({ message: "Job operation not found" });
         if (!op.jobId) return;
 
         const job = await trx
@@ -27825,7 +29929,7 @@ export async function postPicking(
           .where("companyId", "=", companyId)
           .select(["id", "quantity", "locationId", "status"])
           .executeTakeFirst();
-        if (!job) throw new NotFoundError("Job not found");
+        if (!job) throw new NotFoundError({ message: "Job not found" });
         if (!job.locationId) return;
         const sweepJob = {
           id: job.id,
@@ -27876,7 +29980,7 @@ export async function postPicking(
           .where("companyId", "=", companyId)
           .select(["id", "quantity", "locationId", "status"])
           .executeTakeFirst();
-        if (!job) throw new NotFoundError("Job not found");
+        if (!job) throw new NotFoundError({ message: "Job not found" });
         // Job scope is the final catch-all: only a finished job's remainder
         // is provably surplus (completion-time backflush has already run,
         // or the job is being cancelled and will never consume it).
@@ -27996,6 +30100,16 @@ type ReturnSweepLine = {
   createdAt: string | Date | null;
 };
 
+/** The bin a pick took its stock from, as its Pick activity records it; the
+ *  list's planned bin where it records none. */
+function pickedFromShelf(
+  attributes: unknown,
+  line: { storageUnitId: string | null }
+): string | null {
+  const from = (attributes as Record<string, unknown> | null)?.["From Shelf"];
+  return typeof from === "string" ? from : line.storageUnitId;
+}
+
 // Return the un-consumed remainder of ONE tracked (batch/serial) allocation from
 // the lineside shelf back to the warehouse source. Walks the picked entity's
 // split lineage and moves whatever is still physically on hand at the lineside
@@ -28062,12 +30176,7 @@ async function returnTrackedAllocationRemainder(
       (a: Record<string, unknown> | null) =>
         a?.["Picking List Line"] === line.id
     );
-  const pickedFromShelf = latestPickForLine?.["From Shelf"] as
-    | string
-    | null
-    | undefined;
-
-  const source = pickedFromShelf ?? line.storageUnitId;
+  const source = pickedFromShelf(latestPickForLine ?? null, line);
   // No lineside stage or no source to return to → nothing to do.
   if (!lineside || !source) return 0;
 
@@ -28348,7 +30457,8 @@ async function returnUntrackedMaterialRemainder(
   const returnableKey = (itemId: string, projectId: string | null) =>
     `${itemId}\u0000${projectId ?? ""}`;
   const returnableByItem = new Map<string, number>();
-  let owedRemaining = Math.max(0, owed);
+  // What was issued is already out of the budgets.
+  let owedRemaining = Math.max(0, owed - Number(material.quantityIssued ?? 0));
   for (const budget of budgets) {
     const hold =
       budget.factor > 0
@@ -28684,23 +30794,24 @@ export function resolveMaintenanceReturnCost(
 
   return { quantity, unitCost: issuedCost / issuedQuantity };
 }
-// Reopen + capacity top-up after scrapping units of a make method, so the
-// replacement units can run the FULL routing (spec
-// .ai/specs/2026-08-06-scrap-unscrap-flow.md §1.6).
-//
-// - Done operations reopen to Ready (never Canceled); the quantity-sync
-//   interceptor re-flips them once good quantity reaches targetQuantity —
-//   which scrap no longer counts toward (20260807090629).
-// - targetQuantity is NEVER written: it is the good quantity to produce.
-// - operationQuantity (capacity incl. planned scrap allowance) is topped up
-//   only when cumulative actual scrap exceeds the allowance:
-//   needed = targetQuantity + totalScrapped; bump = max(0, needed − current).
-// - job.scrapQuantity mirrors the same monotonic rule for the ROOT make
-//   method so the generated job.productionQuantity stays coherent.
-// - jobMaterial estimates grow by their per-parent quantity × the bump so
-//   backflush caps (estimatedQuantity − quantityIssued) cover the
-//   replacement units. Make-to-Order children are excluded (their capacity
-//   is their own make method's).
+/**
+ * Reopen + capacity top-up after scrapping units of a make method, so the
+ * replacement units can run the FULL routing.
+ *
+ * - Done operations reopen to Ready (never Canceled); the quantity-sync
+ *   interceptor re-flips them once good quantity reaches targetQuantity —
+ *   which scrap no longer counts toward (20260807090629).
+ * - targetQuantity is NEVER written: it is the good quantity to produce.
+ * - operationQuantity (capacity incl. planned scrap allowance) is topped up
+ *   only when cumulative actual scrap exceeds the allowance:
+ *   needed = targetQuantity + totalScrapped; bump = max(0, needed − current).
+ * - job.scrapQuantity mirrors the same monotonic rule for the ROOT make
+ *   method so the generated job.productionQuantity stays coherent.
+ * - jobMaterial estimates grow by their per-parent quantity × the bump so
+ *   backflush caps (estimatedQuantity − quantityIssued) cover the
+ *   replacement units. Make-to-Order children are excluded (their capacity
+ *   is their own make method's).
+ */
 export async function applyScrapReplacement(
   trx: Transaction<KyselyDatabase>,
   args: {
@@ -28744,7 +30855,7 @@ export async function applyScrapReplacement(
     })
     .where("jobMakeMethodId", "=", jobMakeMethodId)
     .where("companyId", "=", companyId)
-    .where("status", "=", "Done")
+    .where("status", "in", jobOperationStatus.from("Ready", ["Done"]))
     .execute();
 
   let addedQuantity = 0;
@@ -29076,8 +31187,7 @@ async function issueJobOperationMaterials(
     .today(await getCompanyTimeZone(trx, companyId))
     .toString();
 
-  const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-    [];
+  const itemLedgerInserts: ItemLedgerInsert[] = [];
 
   const opStorageUnitId = await getOperationLinesideBin(trx, {
     jobOperationId,
@@ -30142,9 +32252,9 @@ function binForDraw(
   const held = bins.get(entity.id);
   const heldQuantity = round(held?.quantity ?? 0);
   if (!held || heldQuantity < draw) {
-    throw new InvalidInputError(
-      `${entity.readableId ?? "The selected lot"} has ${heldQuantity} in one storage unit at this location. Draw no more than that, or move the rest into that storage unit first.`
-    );
+    throw new ValidationError({
+      message: `${entity.readableId ?? "The selected lot"} has ${heldQuantity} in one storage unit at this location. Draw no more than that, or move the rest into that storage unit first.`
+    });
   }
   return held.storageUnitId;
 }
@@ -30197,49 +32307,36 @@ async function loadConsumeAccountingContext(
   db: Kysely<KyselyDatabase>,
   companyId: string
 ) {
-  const companyRecord = await single(
+  const { accountDefaults, dimensions } = await readPostingContext(
     db,
-    "company",
-    { id: companyId },
-    { columns: ["companyGroupId"] }
+    companyId,
+    ["ItemPostingGroup", "Item", "Location", "Project", "ProjectElement"]
   );
-  if (companyRecord.error) throw new Error("Failed to fetch company");
-
-  const accountDefaults = await getDefaultPostingGroup(db, companyId);
-  if (accountDefaults.error || !accountDefaults.data) {
-    throw new Error("Error getting account defaults");
-  }
-
-  const dimensions = await many(
-    db,
-    "dimension",
-    {
-      companyGroupId: companyRecord.data.companyGroupId!,
-      active: true,
-      entityType: [
-        "ItemPostingGroup",
-        "Item",
-        "Location",
-        "Project",
-        "ProjectElement"
-      ]
-    },
-    { columns: ["id", "entityType"] }
+  const dimensionMap = new Map<string, string>(
+    dimensions.map((dim) => [dim.entityType, dim.id])
   );
-
-  const dimensionMap = new Map<string, string>();
-  if (dimensions.data) {
-    for (const dim of dimensions.data) {
-      if (dim.entityType) dimensionMap.set(dim.entityType, dim.id);
-    }
-  }
-
-  return { accountDefaults: accountDefaults.data, dimensionMap };
+  return { accountDefaults, dimensionMap };
 }
 
 type ConsumeAccountDefaults = Awaited<
   ReturnType<typeof loadConsumeAccountingContext>
 >["accountDefaults"];
+
+/**
+ * The account a job's material cost goes to, and comes back from. Closing a
+ * job wrote its WIP off to production variance, so there on a closed job; one
+ * that charges a project never held WIP to write off.
+ */
+function materialCostAccount(
+  accountDefaults: ConsumeAccountDefaults,
+  projectCharge: Awaited<ReturnType<typeof loadJobProjectCharge>>,
+  jobClosed: boolean
+) {
+  if (jobClosed && (!projectCharge || projectCharge.keepsWip)) {
+    return accountDefaults.materialVarianceAccount;
+  }
+  return projectCharge?.accountId ?? accountDefaults.workInProgressAccount;
+}
 
 // Spare parts issued to a maintenance dispatch are an expense the moment they
 // leave stock. The caller writes the item ledger rows; this values them: each
@@ -30749,9 +32846,9 @@ async function assertUnitsNotInProduction(
       return !(`Operation ${operation.id}` in attributes);
     });
     if (building) {
-      throw new InvalidInputError(
-        `${unit.readableId ?? unit.id} is still being built on its own job`
-      );
+      throw new ValidationError({
+        message: `${unit.readableId ?? unit.id} is still being built on its own job`
+      });
     }
   }
 }
@@ -30765,21 +32862,41 @@ async function assertUnitsNotInProduction(
  * job's remaining quantity (`estimatedQuantity`, else `quantity`, less
  * `quantityIssued`) above zero. The MES `resolveTravelerMaterial` makes the
  * same test before the posting; this one is authoritative. The Issue dialog
- * makes it too: `overIssue` on the refusal lets the dialog ask the operator
+ * makes it too, and passes `issuing`, so an issue past what is still needed
+ * asks as well: `overIssue` on the refusal lets the dialog ask the operator
  * to confirm.
  */
+class OverIssue extends defineServiceError("OverIssue", "validation")<{
+  overIssue: true;
+}> {}
+
 async function assertTravelerRequirementOpen(
   trx: Transaction<KyselyDatabase>,
   {
     companyId,
     jobMaterial,
-    parentTrackedEntityId
+    parentTrackedEntityId,
+    issuing
   }: {
     companyId: string;
     jobMaterial: Selectable<KyselyDatabase["jobMaterial"]>;
     parentTrackedEntityId: string;
+    /** What the dialog or workflow issues now. A traveler scan leaves it out. */
+    issuing?: number;
   }
 ): Promise<void> {
+  const name = jobMaterial.description || "material";
+  const unit = jobMaterial.unitOfMeasureCode
+    ? ` ${jobMaterial.unitOfMeasureCode}`
+    : "";
+  const refuseBeyond = (remaining: number, whose: string) => {
+    if (issuing !== undefined && round(issuing) - remaining > EPSILON) {
+      throw new OverIssue({
+        message: `${whose} needs only ${remaining}${unit} more ${name}`,
+        overIssue: true
+      });
+    }
+  };
   const makeMethod = await trx
     .selectFrom("jobMakeMethod")
     .select("requiresSerialTracking")
@@ -30791,11 +32908,12 @@ async function assertTravelerRequirementOpen(
     const required = jobMaterial.estimatedQuantity ?? jobMaterial.quantity ?? 0;
     const remaining = round(required - (jobMaterial.quantityIssued ?? 0));
     if (remaining <= EPSILON) {
-      throw new InvalidInputError(
-        `This job already has all its ${jobMaterial.description || "material"}`,
-        { overIssue: true }
-      );
+      throw new OverIssue({
+        message: `This job already has all its ${name}`,
+        overIssue: true
+      });
     }
+    refuseBeyond(remaining, "This job");
     return;
   }
 
@@ -30838,11 +32956,204 @@ async function assertTravelerRequirementOpen(
     (jobMaterial.quantity ?? 0) - (consumed.rows[0]?.quantity ?? 0)
   );
   if (remaining <= EPSILON) {
-    throw new InvalidInputError(
-      `This unit already has its ${jobMaterial.description || "material"}`,
-      { overIssue: true }
-    );
+    throw new OverIssue({
+      message: `This unit already has its ${name}`,
+      overIssue: true
+    });
   }
+  refuseBeyond(remaining, "This unit");
+}
+
+const FLOOR_JOB_STATUSES = new Set(["Ready", "In Progress", "Paused"]);
+
+/** Starts a unit for a free serial unit and issues it there, in one transaction. */
+async function startTrackedEntityUnit(
+  db: Kysely<KyselyDatabase>,
+  args: {
+    companyId: string;
+    userId: string;
+    jobOperationId: string;
+    materialId: string;
+    trackedEntityId: string;
+    companyToday: CalendarDate;
+    accounting: Awaited<ReturnType<typeof loadConsumeAccountingContext>>;
+  }
+): Promise<{
+  trackedEntityId: string;
+  readableId: string | null;
+  warning: string | undefined;
+}> {
+  const { companyId, userId, jobOperationId, companyToday, accounting } = args;
+
+  return db.transaction().execute(async (trx) => {
+    const operation = await trx
+      .selectFrom("jobOperation")
+      .innerJoin(
+        "jobMakeMethod",
+        "jobMakeMethod.id",
+        "jobOperation.jobMakeMethodId"
+      )
+      .select([
+        "jobOperation.jobId",
+        "jobOperation.jobMakeMethodId",
+        "jobOperation.status",
+        "jobMakeMethod.parentMaterialId",
+        "jobMakeMethod.requiresSerialTracking"
+      ])
+      .where("jobOperation.id", "=", jobOperationId)
+      .where("jobOperation.companyId", "=", companyId)
+      .executeTakeFirst();
+    if (!operation?.jobMakeMethodId) {
+      throw new NotFoundError({ message: "Job operation not found" });
+    }
+    // Only the job's own make method starts units: its quantity caps them.
+    if (operation.parentMaterialId) {
+      throw new ValidationError({
+        message: "Only the job's own units start from a scan"
+      });
+    }
+    if (!operation.requiresSerialTracking) {
+      throw new ValidationError({
+        message: "Only a serial job starts a unit from a scan"
+      });
+    }
+    if (operation.status === "Done" || operation.status === "Canceled") {
+      throw new ValidationError({
+        message: "This operation is already closed"
+      });
+    }
+
+    // A new unit has no work done, so it starts at the first operation.
+    const earlier = await trx
+      .selectFrom("jobOperationDependency")
+      .innerJoin(
+        "jobOperation",
+        "jobOperation.id",
+        "jobOperationDependency.dependsOnId"
+      )
+      .select("jobOperationDependency.dependsOnId")
+      .where("jobOperationDependency.operationId", "=", jobOperationId)
+      .where("jobOperation.jobMakeMethodId", "=", operation.jobMakeMethodId)
+      .limit(1)
+      .executeTakeFirst();
+    if (earlier) {
+      throw new ValidationError({
+        message: "Only the first operation starts a unit"
+      });
+    }
+
+    // The requirement is this operation's, or its make method's with no
+    // operation, as a scan picks it; and it takes the scanned serial item.
+    const requirement = await trx
+      .selectFrom("jobMaterial")
+      .innerJoin("item", "item.id", "jobMaterial.itemId")
+      .select("jobMaterial.id")
+      .where("jobMaterial.id", "=", args.materialId)
+      .where("jobMaterial.companyId", "=", companyId)
+      .where("jobMaterial.jobMakeMethodId", "=", operation.jobMakeMethodId)
+      .where((eb) =>
+        eb.or([
+          eb("jobMaterial.jobOperationId", "=", jobOperationId),
+          eb("jobMaterial.jobOperationId", "is", null)
+        ])
+      )
+      .where("item.itemTrackingType", "=", "Serial")
+      // A received unit may name its item as its source document only.
+      .where(
+        sql<boolean>`"jobMaterial"."itemId" = (
+          SELECT coalesce(te."itemId", CASE WHEN te."sourceDocument" = 'Item' THEN te."sourceDocumentId" END)
+          FROM "trackedEntity" te
+          WHERE te."id" = ${args.trackedEntityId} AND te."companyId" = ${companyId}
+        )`
+      )
+      .executeTakeFirst();
+    if (!requirement) {
+      throw new ValidationError({
+        message: "This operation does not take this unit's item"
+      });
+    }
+
+    // Locked first, so every start on this job runs one after the other.
+    const job = await trx
+      .selectFrom("job")
+      .select(["id", "jobId", "quantity", "itemId", "status"])
+      .where("id", "=", operation.jobId)
+      .where("companyId", "=", companyId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!job) throw new NotFoundError({ message: "Job not found" });
+    if (!FLOOR_JOB_STATUSES.has(job.status)) {
+      throw new ValidationError({
+        message: "This job is not released to the shop floor"
+      });
+    }
+
+    // Scrapped units are replaced, so they do not count toward the quantity.
+    const onMakeMethod = trx
+      .selectFrom("trackedEntity")
+      .where("companyId", "=", companyId)
+      .where(
+        sql<boolean>`attributes->>'Job Make Method' = ${operation.jobMakeMethodId}`
+      )
+      .where("status", "!=", "Scrapped");
+
+    const built = await onMakeMethod
+      .select(sql<string>`coalesce(sum(quantity), 0)`.as("built"))
+      .executeTakeFirstOrThrow();
+    if (Number(built.built) >= Number(job.quantity)) {
+      throw new ValidationError({
+        message: "This job already has all its units"
+      });
+    }
+
+    const unit = await trx
+      .insertInto("trackedEntity")
+      .values({
+        sourceDocument: "Job",
+        sourceDocumentId: job.id,
+        sourceDocumentReadableId: job.jobId,
+        quantity: 1,
+        status: "Reserved",
+        attributes: {
+          Job: operation.jobId,
+          "Job Make Method": operation.jobMakeMethodId
+        },
+        itemId: job.itemId,
+        companyId,
+        createdBy: userId
+      })
+      .returning(["id"])
+      .executeTakeFirstOrThrow();
+
+    // A new unit is numbered here under any serial number timing.
+    const readableId = await sequence.assignSerialNumberIfMissing(trx, {
+      trackedEntityId: unit.id,
+      companyId,
+      onlyIfSingleUnit: true,
+      jobMakeMethodId: operation.jobMakeMethodId
+    });
+
+    const consumed = await consumeTrackedEntitiesIntoOperation(trx, {
+      db,
+      materialId: args.materialId,
+      jobOperationId,
+      parentTrackedEntityId: unit.id,
+      children: [{ trackedEntityId: args.trackedEntityId, quantity: 1 }],
+      travelerScan: true,
+      companyId,
+      userId,
+      companyToday,
+      // Provisional before the company's accounting cutover, Posted after it.
+      postingStatus: await journalPostingStatus(trx, companyId),
+      ...accounting
+    });
+
+    return {
+      trackedEntityId: unit.id,
+      readableId,
+      warning: consumed.warning
+    };
+  });
 }
 
 // The per-operation tracked-consumption write sequence, extracted verbatim from
@@ -30863,13 +33174,16 @@ async function consumeTrackedEntitiesIntoOperation(
     overrideReason,
     travelerScan,
     refuseOverIssue,
+    refuseOvershoot,
     companyId,
     userId,
     companyToday,
     db,
     postingStatus,
     accountDefaults: accountDefaultsTracked,
-    dimensionMap: dimensionMapTracked
+    dimensionMap: dimensionMapTracked,
+    refill,
+    correction
   }: {
     materialId?: string;
     jobOperationId?: string;
@@ -30888,6 +33202,8 @@ async function consumeTrackedEntitiesIntoOperation(
     travelerScan?: boolean;
     /** The Issue dialog, not yet confirmed: the same lock and refusal. */
     refuseOverIssue?: boolean;
+    /** Under the same lock, also refuse an issue past what the job still needs. */
+    refuseOvershoot?: boolean;
     companyId: string;
     userId: string;
     companyToday: CalendarDate;
@@ -30896,6 +33212,20 @@ async function consumeTrackedEntitiesIntoOperation(
     postingStatus: AutomaticJournalStatus;
     accountDefaults: ConsumeAccountDefaults;
     dimensionMap: Map<string, string>;
+    /** A refill has already locked both lots, then the material, in this transaction. */
+    refill?: {
+      stockTransferId: string;
+      incomingId: string;
+      projectId: string | null;
+      previous: Selectable<KyselyDatabase["trackedEntity"]>;
+      material: Selectable<KyselyDatabase["jobMaterial"]>;
+    };
+    /** An administrator records this after the fact (`linkPartToUnit`). */
+    correction?: {
+      reason: string;
+      idempotencyKey?: string;
+      jobClosed: boolean;
+    };
   }
 ): Promise<{
   splitEntities: Array<{
@@ -30912,21 +33242,24 @@ async function consumeTrackedEntitiesIntoOperation(
   // Locked (id order, as every lot draw takes them) before the quantity and
   // the ledger are read: a partial draw writes the lot's quantity as an
   // absolute value, so an adjustment that committed meanwhile must count.
-  const trackedEntities = await trx
-    .selectFrom("trackedEntity")
-    .where(
-      "id",
-      "in",
-      children.map((child) => child.trackedEntityId)
-    )
-    .where("companyId", "=", companyId)
-    .selectAll()
-    .orderBy("id")
-    .forUpdate()
-    .execute();
+  const trackedEntities = refill
+    ? [refill.previous]
+    : await trx
+        .selectFrom("trackedEntity")
+        .where(
+          "id",
+          "in",
+          children.map((child) => child.trackedEntityId)
+        )
+        .where("companyId", "=", companyId)
+        .selectAll()
+        .orderBy("id")
+        .forUpdate()
+        .execute();
 
   const itemLedgers = await trx
     .selectFrom("itemLedger")
+    .where("companyId", "=", companyId)
     .where("trackedEntityId", "in", [
       ...children.map((child) => child.trackedEntityId)
     ])
@@ -30935,7 +33268,7 @@ async function consumeTrackedEntitiesIntoOperation(
     .execute();
 
   if (trackedEntities.length !== children.length) {
-    throw new NotFoundError("Tracked entities not found");
+    throw new NotFoundError({ message: "Tracked entities not found" });
   }
 
   if (trackedEntities.some((entity) => entity.status !== "Available")) {
@@ -30978,10 +33311,29 @@ async function consumeTrackedEntitiesIntoOperation(
       .where("id", "=", materialId)
       .where("companyId", "=", companyId)
       .selectAll();
-    if (travelerScan || refuseOverIssue) {
+    if (travelerScan || refuseOverIssue || refuseOvershoot) {
       jobMaterialQuery = jobMaterialQuery.forUpdate();
     }
-    jobMaterial = await jobMaterialQuery.executeTakeFirst();
+    jobMaterial =
+      refill?.material ?? (await jobMaterialQuery.executeTakeFirst());
+
+    // The caller judged the need before this lock; another issue may have
+    // filled part of it since.
+    if (refuseOvershoot && jobMaterial) {
+      const stillNeeded = round(
+        (jobMaterial.estimatedQuantity ?? jobMaterial.quantity ?? 0) -
+          (jobMaterial.quantityIssued ?? 0)
+      );
+      const name = jobMaterial.description || "material";
+      if (roundedChildTotal(children) - stillNeeded > EPSILON) {
+        throw new ValidationError({
+          message:
+            stillNeeded > EPSILON
+              ? `This job needs only ${stillNeeded} more ${name}`
+              : `This job already has all its ${name}`
+        });
+      }
+    }
 
     // An unplanned material has no requirement for the dialog to exceed.
     const planned =
@@ -30994,7 +33346,9 @@ async function consumeTrackedEntitiesIntoOperation(
       await assertTravelerRequirementOpen(trx, {
         companyId,
         jobMaterial,
-        parentTrackedEntityId
+        parentTrackedEntityId,
+        // The job-wide limit above cannot enforce a serial's own requirement.
+        issuing: refuseOverIssue ? roundedChildTotal(children) : undefined
       });
     }
 
@@ -31054,7 +33408,7 @@ async function consumeTrackedEntitiesIntoOperation(
       .executeTakeFirst();
 
     if (!jobOperation) {
-      throw new NotFoundError("Job operation not found");
+      throw new NotFoundError({ message: "Job operation not found" });
     }
 
     const item = await trx
@@ -31065,7 +33419,7 @@ async function consumeTrackedEntitiesIntoOperation(
       .executeTakeFirst();
 
     if (!item) {
-      throw new NotFoundError("Item not found");
+      throw new NotFoundError({ message: "Item not found" });
     }
 
     const totalChildQuantity = roundedChildTotal(children);
@@ -31122,13 +33476,14 @@ async function consumeTrackedEntitiesIntoOperation(
   }
 
   if (!jobMaterial) {
-    throw new NotFoundError("Job material not found");
+    throw new NotFoundError({ message: "Job material not found" });
   }
 
   // Get item details
   const item = await trx
     .selectFrom("item")
     .where("id", "=", jobMaterial?.itemId!)
+    .where("companyId", "=", companyId)
     .select(["readableIdWithRevision"])
     .executeTakeFirst();
 
@@ -31137,6 +33492,7 @@ async function consumeTrackedEntitiesIntoOperation(
     .selectFrom("job")
     .select(["id", "locationId", "projectId"])
     .where("id", "=", jobMaterial?.jobId!)
+    .where("companyId", "=", companyId)
     .executeTakeFirst();
 
   // Each consumed entity stays in the stripe that holds it, and only the
@@ -31147,6 +33503,10 @@ async function consumeTrackedEntitiesIntoOperation(
       trackedEntityStripe(itemLedgers, entity.id)
     ])
   );
+  if (refill && entityStripes.get(refill.previous.id) !== refill.projectId)
+    throw new ValidationError({
+      message: "The previous batch changed stock owner."
+    });
   await assertEntitiesInStripes(
     trx,
     companyId,
@@ -31172,6 +33532,11 @@ async function consumeTrackedEntitiesIntoOperation(
     })),
     job?.locationId
   );
+  const expiredOverride =
+    expiredPolicy === "BlockWithOverride" &&
+    !!overrideExpired &&
+    !!overrideReason?.trim() &&
+    expiredEntities(trackedEntities, companyToday).length > 0;
   const localLedgers = job?.locationId
     ? itemLedgers.filter((row) => row.locationId === job.locationId)
     : itemLedgers;
@@ -31182,6 +33547,20 @@ async function consumeTrackedEntitiesIntoOperation(
     parentTrackedEntityId,
     jobMaterial.jobMakeMethodId
   );
+  if (
+    refill &&
+    (parentTrackedEntity.jobMakeMethodId !== jobMaterial.jobMakeMethodId ||
+      trackedEntityStatus.is("spent", parentTrackedEntity.status))
+  )
+    throw new ValidationError({
+      message: "The job no longer has this output unit."
+    });
+  // Checked on the locked row: a scrap can commit up to here.
+  if (correction && parentTrackedEntity.status === "Scrapped") {
+    throw new RuleError({
+      message: `${parentTrackedEntity.readableId ?? parentTrackedEntity.id} is scrapped`
+    });
+  }
   // A held serial cannot go in as a part either: consumed, its open issue
   // would leave inside the assembly. Each part is judged by its own make
   // method or item, never the parent's, and locked after the parent, the
@@ -31215,7 +33594,21 @@ async function consumeTrackedEntitiesIntoOperation(
         ...(jobOperationStepId
           ? { "Job Operation Step": jobOperationStepId }
           : {}),
-        ...(unitNumber !== undefined ? { Unit: unitNumber } : {})
+        ...(unitNumber !== undefined ? { Unit: unitNumber } : {}),
+        ...(expiredOverride
+          ? { "Expired Override Reason": overrideReason!.trim() }
+          : {}),
+        ...(refill && firstTrackedEntity
+          ? {
+              "Refill Transfer": refill.stockTransferId,
+              "Incoming Batch": refill.incomingId,
+              "Previous Batch": firstTrackedEntity.id
+            }
+          : {}),
+        ...(correction ? { "Correction Reason": correction.reason } : {}),
+        ...(correction?.idempotencyKey
+          ? { "Idempotency Key": correction.idempotencyKey }
+          : {})
       },
       companyId,
       createdBy: userId
@@ -31233,8 +33626,7 @@ async function consumeTrackedEntitiesIntoOperation(
     })
     .execute();
 
-  const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-    [];
+  const itemLedgerInserts: ItemLedgerInsert[] = [];
   const trackedActivityInputs: Database["public"]["Tables"]["trackedActivityInput"]["Insert"][] =
     [];
 
@@ -31252,7 +33644,7 @@ async function consumeTrackedEntitiesIntoOperation(
       (entity) => entity.id === child.trackedEntityId
     );
     if (!trackedEntity) {
-      throw new NotFoundError("Tracked entity not found");
+      throw new NotFoundError({ message: "Tracked entity not found" });
     }
     const { trackedEntityId } = child;
 
@@ -31317,7 +33709,8 @@ async function consumeTrackedEntitiesIntoOperation(
       splitEntities.push({
         originalId: trackedEntityId,
         newId: consumedChildId,
-        readableId: trackedEntity.sourceDocumentReadableId ?? "",
+        // The lot's own number, which the MES names in its confirmation.
+        readableId: trackedEntity.readableId ?? "",
         quantity,
         remainingQuantity: split.parentUpdate.quantity
       });
@@ -31374,6 +33767,7 @@ async function consumeTrackedEntitiesIntoOperation(
       })
       .where("id", "=", consumedEntityId)
       .where("companyId", "=", companyId)
+      .where("status", "in", trackedEntityStatus.from("Consumed"))
       .execute();
 
     trackedActivityInputs.push({
@@ -31386,6 +33780,7 @@ async function consumeTrackedEntitiesIntoOperation(
 
     if (jobMaterial?.methodType !== "Make to Order") {
       itemLedgerInserts.push({
+        postingDate: companyToday.toString(),
         entryType: "Consumption",
         documentType: "Job Consumption",
         documentId: job?.id!,
@@ -31443,9 +33838,11 @@ async function consumeTrackedEntitiesIntoOperation(
         jobId: job?.id!,
         operationId: jobMaterial?.jobOperationId ?? actualMaterialId!,
         description: "Tracked Entity Material Issue",
-        wipAccount:
-          projectCharge?.accountId ??
-          accountDefaultsTracked.workInProgressAccount,
+        wipAccount: materialCostAccount(
+          accountDefaultsTracked,
+          projectCharge,
+          correction?.jobClosed ?? false
+        ),
         projectCharge,
         rawMaterialsAccount: accountDefaultsTracked.rawMaterialsAccount,
         finishedGoodsAccount: accountDefaultsTracked.finishedGoodsAccount,
@@ -31486,8 +33883,743 @@ async function consumeTrackedEntitiesIntoOperation(
   return { splitEntities, warning: expiredWarning };
 }
 
-// Older serial completions have Complete/Produce genealogy without an
-// Operation marker. A serial must account for exactly one output unit.
+/**
+ * Refuses a give-back of a part whose newest Consume did not put it into this
+ * unit on this job material. The same item can be on several lines of a job,
+ * so the line the caller names is checked against the lineage: booked against
+ * the wrong one, the two lines' `quantityIssued` drift apart. A Consume that
+ * names no line (an old record) passes.
+ */
+async function assertConsumedOnMaterial(
+  trx: Transaction<KyselyDatabase>,
+  args: {
+    companyId: string;
+    materialId: string;
+    parentTrackedEntityId: string;
+    trackedEntities: { id: string; readableId: string | null }[];
+  }
+) {
+  const { companyId, materialId, parentTrackedEntityId, trackedEntities } =
+    args;
+  const consumes = await trx
+    .selectFrom("trackedActivityInput as input")
+    .innerJoin("trackedActivity as a", (join) =>
+      join
+        .onRef("a.id", "=", "input.trackedActivityId")
+        .onRef("a.companyId", "=", "input.companyId")
+    )
+    .distinctOn("input.trackedEntityId")
+    .select((eb) => [
+      "input.trackedEntityId",
+      sql<string | null>`a.attributes->>'Job Material'`.as("materialId"),
+      eb
+        .exists(
+          eb
+            .selectFrom("trackedActivityOutput as output")
+            .select("output.trackedActivityId")
+            .whereRef("output.trackedActivityId", "=", "a.id")
+            .where("output.trackedEntityId", "=", parentTrackedEntityId)
+            .where("output.companyId", "=", companyId)
+        )
+        .as("intoParent")
+    ])
+    .where(
+      "input.trackedEntityId",
+      "in",
+      trackedEntities.map((entity) => entity.id)
+    )
+    .where("input.companyId", "=", companyId)
+    .where("a.type", "=", "Consume")
+    .orderBy("input.trackedEntityId")
+    .orderBy("a.createdAt", "desc")
+    .execute();
+  const consumeOf = new Map(consumes.map((row) => [row.trackedEntityId, row]));
+
+  for (const entity of trackedEntities) {
+    const name = entity.readableId ?? entity.id;
+    const consume = consumeOf.get(entity.id);
+    if (!consume?.intoParent) {
+      throw new ValidationError({
+        message: `${name} was not consumed into this unit`
+      });
+    }
+    if (consume.materialId && consume.materialId !== materialId) {
+      throw new ValidationError({
+        message: `${name} was consumed on another line of this job. Unconsume it from that line.`
+      });
+    }
+  }
+}
+
+/** The serial unit a correction names, with its make method and job. */
+async function readCorrectionUnit(
+  db: Kysely<KyselyDatabase>,
+  companyId: string,
+  trackedEntityId: string
+) {
+  const unit = await db
+    .selectFrom("trackedEntity as unit")
+    .innerJoin("jobMakeMethod as method", (join) =>
+      join
+        .on("method.id", "=", sql<string>`unit.attributes->>'Job Make Method'`)
+        .onRef("method.companyId", "=", "unit.companyId")
+    )
+    .innerJoin("job", (join) =>
+      join
+        .onRef("job.id", "=", "method.jobId")
+        .onRef("job.companyId", "=", "method.companyId")
+    )
+    .select([
+      "unit.id",
+      "unit.readableId",
+      "method.id as jobMakeMethodId",
+      "method.requiresSerialTracking",
+      "job.id as jobId",
+      "job.jobId as jobReadableId"
+    ])
+    .where("unit.id", "=", trackedEntityId)
+    .where("unit.companyId", "=", companyId)
+    .executeTakeFirst();
+  if (!unit?.requiresSerialTracking) {
+    throw new NotFoundError({ message: "Serial unit of a job not found" });
+  }
+  return unit;
+}
+
+/**
+ * How much of a Consume its line still counts: what the part's next give-back
+ * returned, else what the part holds in the unit now. The rest was scrapped
+ * out of the unit, and the scrap took it off the line.
+ */
+const countedOfConsume = (
+  part: { status: string; quantity: number | string },
+  givenBack: number | string | undefined
+) =>
+  round(Number(givenBack ?? (part.status === "Consumed" ? part.quantity : 0)));
+
+export const getUnitTraceabilityInput = z.object({
+  trackedEntityId: z.string().min(1)
+});
+
+/**
+ * What a traceability correction chooses from: the tracked lines a serial
+ * unit takes parts on, and its Consume and Unconsume records, newest first.
+ * `correctable` is false for a record a correction already replaced, for the
+ * half of a correction that takes it back, and for a part since scrapped.
+ */
+export async function getUnitTraceability(
+  ctx: ServiceContext,
+  raw: z.input<typeof getUnitTraceabilityInput>
+) {
+  const { trackedEntityId } = getUnitTraceabilityInput.parse(raw);
+  const db = ctx.asSystem.pg;
+  const companyId = ctx.company.id;
+  const unit = await readCorrectionUnit(db, companyId, trackedEntityId);
+
+  const records = (type: "Consume" | "Unconsume") => {
+    const [unitSide, partSide] =
+      type === "Consume"
+        ? (["trackedActivityOutput", "trackedActivityInput"] as const)
+        : (["trackedActivityInput", "trackedActivityOutput"] as const);
+    return db
+      .selectFrom(`${unitSide} as unit`)
+      .innerJoin("trackedActivity as a", (join) =>
+        join
+          .onRef("a.id", "=", "unit.trackedActivityId")
+          .onRef("a.companyId", "=", "unit.companyId")
+      )
+      .innerJoin(`${partSide} as link`, (join) =>
+        join
+          .onRef("link.trackedActivityId", "=", "a.id")
+          .onRef("link.companyId", "=", "a.companyId")
+      )
+      .innerJoin("trackedEntity as part", (join) =>
+        join
+          .onRef("part.id", "=", "link.trackedEntityId")
+          .onRef("part.companyId", "=", "link.companyId")
+      )
+      .select([
+        "a.id as trackedActivityId",
+        "a.type",
+        "a.createdAt",
+        "a.createdBy",
+        "part.id as trackedEntityId",
+        "part.readableId",
+        "part.sourceDocumentId as itemId",
+        "part.status as partStatus",
+        "part.quantity as partQuantity",
+        "link.quantity",
+        sql<string | null>`a.attributes->>'Job Material'`.as("materialId"),
+        sql<string | null>`a.attributes->>'Correction Reason'`.as("reason"),
+        sql<string | null>`a.attributes->>'Corrects Activity'`.as("corrects"),
+        sql<string | null>`a.attributes->>'Correction'`.as("correction"),
+        sql<string | null>`a.attributes->>'Corrected At'`.as("correctedAt")
+      ])
+      .where("unit.trackedEntityId", "=", trackedEntityId)
+      .where("unit.companyId", "=", companyId)
+      .where("a.type", "=", type)
+      .where("a.sourceDocument", "=", "Job Material");
+  };
+
+  const [lines, events] = await Promise.all([
+    db
+      .selectFrom("jobMaterial as line")
+      .innerJoin("item", (join) =>
+        join
+          .onRef("item.id", "=", "line.itemId")
+          .onRef("item.companyId", "=", "line.companyId")
+      )
+      .leftJoin("jobOperation as operation", (join) =>
+        join
+          .onRef("operation.id", "=", "line.jobOperationId")
+          .onRef("operation.companyId", "=", "line.companyId")
+      )
+      .select([
+        "line.id",
+        "line.itemId",
+        "item.readableIdWithRevision as itemReadableId",
+        "operation.description as operation",
+        "operation.order as operationOrder",
+        "line.methodType",
+        "line.quantity",
+        "line.quantityIssued"
+      ])
+      .where("line.jobMakeMethodId", "=", unit.jobMakeMethodId)
+      .where("line.companyId", "=", companyId)
+      .where((eb) =>
+        eb.or([
+          eb("line.requiresBatchTracking", "=", true),
+          eb("line.requiresSerialTracking", "=", true)
+        ])
+      )
+      .orderBy("operation.order")
+      .orderBy("item.readableIdWithRevision")
+      .orderBy("line.id")
+      .execute(),
+    records("Consume")
+      .unionAll(records("Unconsume"))
+      .orderBy("createdAt", "desc")
+      .orderBy("trackedActivityId")
+      .execute()
+  ]);
+
+  const settled = new Set<string>();
+  // Newest first, so a part's entry is the give-back that followed a Consume.
+  const givenBack = new Map<string, number | string>();
+  for (const event of events) {
+    const { trackedEntityId: partId, quantity } = event;
+    if (event.corrects) settled.add(`${event.corrects}:${partId}`);
+    if (event.type === "Unconsume") {
+      givenBack.set(partId, quantity);
+      continue;
+    }
+    const part = { status: event.partStatus, quantity: event.partQuantity };
+    if (countedOfConsume(part, givenBack.get(partId)) < round(Number(quantity)))
+      settled.add(`${event.trackedActivityId}:${partId}`);
+  }
+  return {
+    unit: {
+      id: unit.id,
+      readableId: unit.readableId,
+      jobId: unit.jobId,
+      jobReadableId: unit.jobReadableId
+    },
+    lines: lines.map((line) => ({
+      ...line,
+      quantity: Number(line.quantity ?? 0),
+      quantityIssued: Number(line.quantityIssued ?? 0)
+    })),
+    events: events.map((event) => ({
+      trackedActivityId: event.trackedActivityId,
+      type: event.type,
+      trackedEntityId: event.trackedEntityId,
+      readableId: event.readableId,
+      itemId: event.itemId,
+      materialId: event.materialId,
+      quantity: Number(event.quantity),
+      reason: event.reason,
+      createdBy: event.createdBy,
+      // A correction is dated at the record it corrects.
+      recordedAt: event.correctedAt ?? event.createdAt,
+      correctable:
+        event.correction !== "Reversal" &&
+        !settled.has(`${event.trackedActivityId}:${event.trackedEntityId}`)
+    }))
+  };
+}
+
+const correctionReason = z
+  .string()
+  .trim()
+  .min(1, { message: "Reason is required" })
+  .max(500);
+
+export const linkPartToUnitInput = z.object({
+  trackedEntityId: z.string().min(1),
+  materialId: z.string().min(1),
+  part: z.string().trim().min(1),
+  quantity: z.number().positive(),
+  reason: correctionReason,
+  idempotencyKey: z.string().trim().min(1).max(200).optional()
+});
+
+/** The part a link sent before with this key put into the unit. */
+async function readLinkedPart(
+  trx: Transaction<KyselyDatabase>,
+  companyId: string,
+  unitId: string,
+  {
+    idempotencyKey,
+    materialId,
+    part,
+    quantity
+  }: z.infer<typeof linkPartToUnitInput>
+) {
+  if (!idempotencyKey) return undefined;
+  const linked = await trx
+    .selectFrom("trackedActivityOutput as output")
+    .innerJoin("trackedActivity as a", (join) =>
+      join
+        .onRef("a.id", "=", "output.trackedActivityId")
+        .onRef("a.companyId", "=", "output.companyId")
+    )
+    .innerJoin("trackedActivityInput as input", (join) =>
+      join
+        .onRef("input.trackedActivityId", "=", "a.id")
+        .onRef("input.companyId", "=", "a.companyId")
+    )
+    .innerJoin("trackedEntity as part", (join) =>
+      join
+        .onRef("part.id", "=", "input.trackedEntityId")
+        .onRef("part.companyId", "=", "input.companyId")
+    )
+    .select([
+      "part.id",
+      "part.readableId",
+      "input.quantity",
+      sql<string | null>`part.attributes->>'Split From Entity ID'`.as("lotId"),
+      sql<string | null>`a.attributes->>'Job Material'`.as("materialId")
+    ])
+    .where("output.trackedEntityId", "=", unitId)
+    .where("output.companyId", "=", companyId)
+    .where(sql<string>`a.attributes->>'Idempotency Key'`, "=", idempotencyKey)
+    .executeTakeFirst();
+  if (!linked) return undefined;
+  if (
+    linked.materialId !== materialId ||
+    round(Number(linked.quantity)) !== round(quantity) ||
+    ![linked.id, linked.readableId, linked.lotId].includes(part)
+  ) {
+    throw new ConflictError({
+      message: "This idempotency key was already used for another link"
+    });
+  }
+  return linked.id;
+}
+
+/**
+ * Consumes a tracked part into a job's serial unit after the fact. The part
+ * leaves stock as an issue takes it, with an issue's checks (quality hold,
+ * expiry, location, stock stripe); only the unit being done or received does
+ * not refuse it. On a Closed job the cost goes to production variance, where
+ * the close wrote its WIP. A repeated `idempotencyKey` returns the first link.
+ */
+export async function linkPartToUnit(
+  ctx: ServiceContext,
+  raw: z.input<typeof linkPartToUnitInput>
+) {
+  const input = linkPartToUnitInput.parse(raw);
+  const { trackedEntityId, materialId, part, reason, idempotencyKey } = input;
+  const quantity = round(input.quantity);
+  const db = ctx.asSystem.pg;
+  const companyId = ctx.company.id;
+  const userId = ctx.auditUserId;
+
+  const [unit, timeZone, accounting] = await Promise.all([
+    readCorrectionUnit(db, companyId, trackedEntityId),
+    getCompanyTimeZone(db, companyId),
+    loadConsumeAccountingContext(db, companyId)
+  ]);
+
+  return db.transaction().execute(async (trx) => {
+    // Held to the end: a close must not write WIP off under this issue.
+    const job = await lockProductionJob(trx, unit.jobId, companyId);
+    const linkedId = await readLinkedPart(trx, companyId, unit.id, input);
+    if (linkedId) {
+      return { jobId: unit.jobId, trackedEntityId: linkedId, replayed: true };
+    }
+    if (job.status === "Cancelled") {
+      throw new RuleError({
+        message: `Job ${unit.jobReadableId} is cancelled`
+      });
+    }
+    const line = await trx
+      .selectFrom("jobMaterial")
+      .select(["itemId", "requiresSerialTracking"])
+      .where("id", "=", materialId)
+      .where("jobMakeMethodId", "=", unit.jobMakeMethodId)
+      .where("companyId", "=", companyId)
+      .executeTakeFirst();
+    if (!line) {
+      throw new ValidationError({
+        message: "That material is not a line of this unit's job"
+      });
+    }
+
+    // An id wins over a number, which a split lot shares with what it left.
+    const [found, another] = await trx
+      .selectFrom("trackedEntity")
+      .select(["id", "readableId", "quantity"])
+      .where("companyId", "=", companyId)
+      .where("sourceDocumentId", "=", line.itemId)
+      .where("status", "=", "Available")
+      .where((eb) => eb.or([eb("id", "=", part), eb("readableId", "=", part)]))
+      .orderBy((eb) => eb("id", "=", part), "desc")
+      .limit(2)
+      .forUpdate()
+      .execute();
+    if (!found) {
+      throw new ValidationError({
+        message: `No available lot or serial ${part} of this material`
+      });
+    }
+    if (another && found.id !== part) {
+      throw new ValidationError({
+        message: `More than one lot is numbered ${part}. Give its tracking ID.`
+      });
+    }
+    const held = round(Number(found.quantity));
+    if (
+      quantity <= 0 ||
+      quantity > held ||
+      (line.requiresSerialTracking && !isFullDraw(held, quantity))
+    ) {
+      throw new ValidationError({
+        message: `${found.readableId ?? found.id} holds ${held}`
+      });
+    }
+
+    const { splitEntities } = await consumeTrackedEntitiesIntoOperation(trx, {
+      db,
+      materialId,
+      parentTrackedEntityId: unit.id,
+      children: [{ trackedEntityId: found.id, quantity }],
+      correction: {
+        reason,
+        idempotencyKey,
+        jobClosed: job.status === "Closed"
+      },
+      companyId,
+      userId,
+      companyToday: datetime.today(timeZone),
+      postingStatus: await journalPostingStatus(trx, companyId),
+      ...accounting
+    });
+    return {
+      jobId: unit.jobId,
+      // Part of a lot goes in as a record split off it.
+      trackedEntityId: splitEntities[0]?.newId ?? found.id,
+      replayed: false
+    };
+  });
+}
+
+export const reassignTrackedPartInput = z.object({
+  trackedActivityId: z.string().min(1),
+  trackedEntityId: z.string().min(1),
+  materialId: z.string().min(1),
+  reason: correctionReason
+});
+
+/**
+ * Moves one part of a Consume or an Unconsume to another line of the same
+ * item. The record stays: two more reverse it on its line and book it again
+ * on the right one, so every reader that sums or pairs the lineage needs no
+ * new case. They are dated just after the record they correct, not now:
+ * readers take a part's newest record as where it is, and it may have moved
+ * since. Stock and cost do not change. The line it leaves can be deleted by
+ * now: the move is then the only way to give the part back.
+ */
+export async function reassignTrackedPart(
+  ctx: ServiceContext,
+  raw: z.input<typeof reassignTrackedPartInput>
+) {
+  const { trackedActivityId, trackedEntityId, materialId, reason } =
+    reassignTrackedPartInput.parse(raw);
+  const db = ctx.asSystem.pg;
+  const companyId = ctx.company.id;
+  const userId = ctx.auditUserId;
+
+  return db.transaction().execute(async (trx) => {
+    const record = await trx
+      .selectFrom("trackedActivity as a")
+      .leftJoin("trackedActivityInput as input", (join) =>
+        join
+          .onRef("input.trackedActivityId", "=", "a.id")
+          .onRef("input.companyId", "=", "a.companyId")
+      )
+      .leftJoin("trackedActivityOutput as output", (join) =>
+        join
+          .onRef("output.trackedActivityId", "=", "a.id")
+          .onRef("output.companyId", "=", "a.companyId")
+      )
+      .select([
+        "a.type",
+        "a.sourceDocumentReadableId",
+        sql<string | null>`a.attributes->>'Job Material'`.as("lineId"),
+        sql<string | null>`a.attributes->>'Correction'`.as("correction"),
+        "input.trackedEntityId as inputId",
+        "input.quantity as inputQuantity",
+        "output.trackedEntityId as outputId",
+        "output.quantity as outputQuantity"
+      ])
+      .where("a.id", "=", trackedActivityId)
+      .where("a.companyId", "=", companyId)
+      .where("a.type", "in", ["Consume", "Unconsume"])
+      .where("a.sourceDocument", "=", "Job Material")
+      .where((eb) =>
+        eb.or([
+          eb.and([
+            eb("a.type", "=", "Consume"),
+            eb("input.trackedEntityId", "=", trackedEntityId)
+          ]),
+          eb.and([
+            eb("a.type", "=", "Unconsume"),
+            eb("output.trackedEntityId", "=", trackedEntityId)
+          ])
+        ])
+      )
+      .executeTakeFirst();
+    const consumed = record?.type === "Consume";
+    const unitId = consumed ? record?.outputId : record?.inputId;
+    if (!record?.lineId || !unitId) {
+      throw new NotFoundError({
+        message: "No record of this part on a job material"
+      });
+    }
+    if (record.correction === "Reversal") {
+      throw new ValidationError({
+        message: "This record only takes a correction back"
+      });
+    }
+    const quantity = round(
+      Number(consumed ? record.inputQuantity : record.outputQuantity)
+    );
+    const unit = await readCorrectionUnit(trx, companyId, unitId);
+    await lockProductionJob(trx, unit.jobId, companyId);
+
+    // One correction of a part at a time, so the checks below hold.
+    const part = await trx
+      .selectFrom("trackedEntity")
+      .select(["readableId", "status", "quantity", "sourceDocumentId"])
+      .where("id", "=", trackedEntityId)
+      .where("companyId", "=", companyId)
+      .forUpdate()
+      .executeTakeFirstOrThrow();
+    // Each correction holds a Consume of the part.
+    const corrected = await trx
+      .selectFrom("trackedActivityInput as input")
+      .innerJoin("trackedActivity as a", (join) =>
+        join
+          .onRef("a.id", "=", "input.trackedActivityId")
+          .onRef("a.companyId", "=", "input.companyId")
+      )
+      .select("a.id")
+      .where("input.trackedEntityId", "=", trackedEntityId)
+      .where("input.companyId", "=", companyId)
+      .where(
+        sql<string>`a.attributes->>'Corrects Activity'`,
+        "=",
+        trackedActivityId
+      )
+      .executeTakeFirst();
+    if (corrected) {
+      throw new ConflictError({
+        message: "This record is already corrected. Refresh to see it."
+      });
+    }
+    const recordedAt = sql<string>`(SELECT "createdAt" FROM "trackedActivity" WHERE "id" = ${trackedActivityId})`;
+    if (consumed) {
+      const next = await trx
+        .selectFrom("trackedActivityOutput as output")
+        .innerJoin("trackedActivity as a", (join) =>
+          join
+            .onRef("a.id", "=", "output.trackedActivityId")
+            .onRef("a.companyId", "=", "output.companyId")
+        )
+        .select("output.quantity")
+        .where("output.trackedEntityId", "=", trackedEntityId)
+        .where("output.companyId", "=", companyId)
+        .where("a.type", "=", "Unconsume")
+        .where("a.createdAt", ">", recordedAt)
+        .orderBy("a.createdAt")
+        .limit(1)
+        .executeTakeFirst();
+      if (countedOfConsume(part, next?.quantity) < quantity) {
+        throw new ValidationError({
+          message: `${part.readableId ?? trackedEntityId} was scrapped out of this unit, so its record stays on its line`
+        });
+      }
+    }
+
+    const fromId = record.lineId;
+    const lines = await trx
+      .selectFrom("jobMaterial")
+      .select([
+        "id",
+        "itemId",
+        "jobMakeMethodId",
+        "methodType",
+        "quantityIssued"
+      ])
+      .where("id", "in", [fromId, materialId])
+      .where("companyId", "=", companyId)
+      .orderBy("id")
+      .forUpdate()
+      .execute();
+    const from = lines.find((line) => line.id === fromId);
+    const to = lines.find((line) => line.id === materialId);
+    if (!to) {
+      throw new NotFoundError({ message: "Job material not found" });
+    }
+    if (fromId === to.id) {
+      throw new ValidationError({
+        message: "The part is already on that line"
+      });
+    }
+    if (
+      to.itemId !== (from?.itemId ?? part.sourceDocumentId) ||
+      to.jobMakeMethodId !== unit.jobMakeMethodId
+    ) {
+      throw new ValidationError({
+        message: "Choose a line of the same item on this unit's job"
+      });
+    }
+    // A Make to Order line draws no stock and books no cost, so a part moved
+    // across would later be returned for a draw that never was. Of a deleted
+    // line, the draw tells which it was.
+    const drewStock = from
+      ? from.methodType !== "Make to Order"
+      : Boolean(
+          await trx
+            .selectFrom("itemLedger")
+            .select("id")
+            .where("trackedEntityId", "=", trackedEntityId)
+            .where("companyId", "=", companyId)
+            .where("entryType", "=", "Consumption")
+            .where("documentId", "=", unit.jobId)
+            .limit(1)
+            .executeTakeFirst()
+        );
+    if (drewStock !== (to.methodType !== "Make to Order")) {
+      throw new ValidationError({
+        message:
+          "A part cannot move between a Make to Order line and a line drawn from stock"
+      });
+    }
+    // The line that gives the quantity up: a Consume leaves the line it was
+    // on, an Unconsume takes from the line it moves to.
+    const giving = consumed ? from : to;
+    const receivingId = consumed ? to.id : fromId;
+    if (giving && round(Number(giving.quantityIssued ?? 0) - quantity) < 0) {
+      throw new ValidationError({
+        message: "That would leave a line with less than 0 issued"
+      });
+    }
+
+    const reversal = {
+      id: nanoid(),
+      type: consumed ? "Unconsume" : "Consume",
+      lineId: fromId,
+      correction: "Reversal"
+    };
+    const rebooking = {
+      id: nanoid(),
+      type: record.type!,
+      lineId: to.id,
+      correction: "Rebooking"
+    };
+    const correctedAt = datetime.timestamp();
+    const activities = [reversal, rebooking];
+    await trx
+      .insertInto("trackedActivity")
+      .values(
+        activities.map(({ id, type, lineId, correction }, index) => ({
+          id,
+          type,
+          sourceDocument: "Job Material",
+          sourceDocumentId: lineId,
+          sourceDocumentReadableId: record.sourceDocumentReadableId,
+          attributes: {
+            Job: unit.jobId,
+            "Job Make Method": unit.jobMakeMethodId,
+            "Job Material": lineId,
+            Employee: userId,
+            Correction: correction,
+            "Corrects Activity": trackedActivityId,
+            "Correction Reason": reason,
+            "Corrected At": correctedAt
+          },
+          createdAt: sql<string>`${recordedAt} + ${index + 1} * interval '1 microsecond'`,
+          companyId,
+          createdBy: userId
+        }))
+      )
+      .execute();
+    const link = (
+      { id }: { id: string },
+      linkedId: string,
+      linkedQuantity: number
+    ) => ({
+      trackedActivityId: id,
+      trackedEntityId: linkedId,
+      quantity: linkedQuantity,
+      companyId,
+      createdBy: userId
+    });
+    await trx
+      .insertInto("trackedActivityInput")
+      .values(
+        activities.map((activity) =>
+          activity.type === "Consume"
+            ? link(activity, trackedEntityId, quantity)
+            : link(activity, unit.id, 1)
+        )
+      )
+      .execute();
+    await trx
+      .insertInto("trackedActivityOutput")
+      .values(
+        activities.map((activity) =>
+          activity.type === "Consume"
+            ? link(activity, unit.id, 1)
+            : link(activity, trackedEntityId, quantity)
+        )
+      )
+      .execute();
+    await trx
+      .updateTable("jobMaterial")
+      .set((eb) => ({
+        quantityIssued: sql<number>`coalesce(${eb.ref("quantityIssued")}, 0) + CASE "id" WHEN ${receivingId} THEN ${quantity}::numeric ELSE ${-quantity}::numeric END`,
+        updatedBy: userId,
+        updatedAt: correctedAt
+      }))
+      .where("id", "in", [fromId, to.id])
+      .where("companyId", "=", companyId)
+      .execute();
+    return {
+      jobId: unit.jobId,
+      unitId: unit.id,
+      fromMaterialId: fromId,
+      trackedActivityId: rebooking.id
+    };
+  });
+}
+
+/**
+ * Older serial completions have Complete/Produce genealogy without an
+ * Operation marker. A serial must account for exactly one output unit.
+ */
 export function getOperationSerialOutputs(
   trx: Transaction<KyselyDatabase>,
   companyId: string,
@@ -31532,11 +34664,13 @@ async function isSerialCompleteAtOperation(
   return outputs.length > 0;
 }
 
-// These postings accept both lots and serials. Decide from each unit's own
-// method (or the item's tracking when the method is missing). Taking the
-// unit lock before reading its holds orders a posting against Quality close.
-// `nameHeldUnit` names the serial in the refusal, for a part being consumed,
-// so it is not read as the unit on screen.
+/**
+ * These postings accept both lots and serials. Decide from each unit's own
+ * method (or the item's tracking when the method is missing). Taking the
+ * unit lock before reading its holds orders a posting against Quality close.
+ * `nameHeldUnit` names the serial in the refusal, for a part being consumed,
+ * so it is not read as the unit on screen.
+ */
 export async function lockProductionOutputsForPosting(
   trx: Transaction<KyselyDatabase>,
   companyId: string,
@@ -31567,6 +34701,9 @@ export async function lockProductionOutputsForPosting(
       "unit.status",
       "unit.readableId",
       "unit.quantity",
+      sql<string | null>`unit.attributes ->> 'Job Make Method'`.as(
+        "jobMakeMethodId"
+      ),
       "method.requiresSerialTracking",
       "item.itemTrackingType"
     ])
@@ -31576,7 +34713,7 @@ export async function lockProductionOutputsForPosting(
     .forUpdate("unit")
     .execute();
   if (entities.length !== ids.length)
-    throw new NotFoundError("Tracked entity not found");
+    throw new NotFoundError({ message: "Tracked entity not found" });
   const serialIds = entities
     .filter(
       (entity) =>
@@ -31596,8 +34733,10 @@ export async function lockProductionOutputsForPosting(
   return entities;
 }
 
-// Production, rework and receipts can all write the job. Take its lock
-// before any operation or output unit.
+/**
+ * Production, rework and receipts can all write the job. Take its lock
+ * before any operation or output unit.
+ */
 export function lockProductionJob(
   trx: Transaction<KyselyDatabase>,
   jobId: string,
@@ -31705,37 +34844,10 @@ async function produceBatchOutput(
       })
       .where("id", "=", trackedEntityId)
       .where("companyId", "=", companyId)
+      .where("status", "in", trackedEntityStatus.from("Available"))
       .execute();
   }
 }
-
-export const issueMaterialPermission = {
-  by: "type",
-  rules: {
-    convertEntity: { "inventory.trackedEntities": "Edit" },
-    jobCompleteMakeToOrder: {},
-    jobOperation: { "production.jobs": "Edit" },
-    jobOperationBatchComplete: { "production.batches": "Edit" },
-    jobOperationDryRun: { "production.jobs": "Edit" },
-    jobOperationBatchOutput: { "production.batches": "Edit" },
-    jobOperationSerialComplete: { "production.jobs": "Edit" },
-    jobOperationScrap: { "production.jobs": "Edit" },
-    partToOperation: { "production.jobs": "Edit" },
-    scrapJobPart: { "production.jobs": "Edit" },
-    scrapTrackedEntity: { "production.jobs": "Edit" },
-    mergeTrackedEntities: { "inventory.trackedEntities": "Edit" },
-    trackedEntitiesToBatch: { "production.batches": "Edit" },
-    trackedEntitiesToOperation: { "production.jobs": "Edit" },
-    unconsumeTrackedEntities: { "production.jobs": "Edit" },
-    maintenanceDispatchInventory: { "resources.dispatches": "Edit" },
-    maintenanceDispatchTrackedEntities: { "resources.dispatches": "Edit" },
-    maintenanceDispatchUnconsume: { "resources.dispatches": "Edit" },
-    maintenanceDispatchUnissue: { "resources.dispatches": "Edit" },
-    serviceJobInventory: { "service.jobs": "Edit" },
-    serviceJobTrackedEntities: { "service.jobs": "Edit" },
-    serviceJobUnconsume: { "service.jobs": "Edit" }
-  }
-} satisfies PermissionRule<z.output<typeof issueInput>>;
 
 /**
  * Issues material and records production against jobs, operations, tracked
@@ -31797,6 +34909,73 @@ export async function dryRunJobOperationIssues(
 }
 
 /**
+ * Issue the batch an operator took off the shelf to replace a scrapped one:
+ * the same item, Available, with enough at the job's location. It is consumed
+ * into the unit the scrapped batch went into, from the bin its ledger names,
+ * so the reopened requirement is filled again with a known lot and bin.
+ */
+async function issueShelfReplacement(
+  trx: Transaction<KyselyDatabase>,
+  args: {
+    db: Kysely<KyselyDatabase>;
+    companyId: string;
+    userId: string;
+    materialId: string;
+    entity: ScrappableEntity;
+    replacementId: string;
+    quantity: number;
+    locationId: string;
+    companyToday: CalendarDate;
+    postingStatus: AutomaticJournalStatus;
+    accountDefaults: ConsumeAccountDefaults;
+    dimensionMap: Map<string, string>;
+  }
+) {
+  const { companyId, entity, replacementId, quantity, locationId, ...rest } =
+    args;
+  const taken = await trx
+    .selectFrom("trackedEntity as e")
+    .leftJoin("itemLedger as l", (join) =>
+      join
+        .onRef("l.trackedEntityId", "=", "e.id")
+        .on("l.companyId", "=", companyId)
+        .on("l.locationId", "=", locationId)
+    )
+    .where("e.id", "=", replacementId)
+    .where("e.companyId", "=", companyId)
+    .groupBy("e.id")
+    .select((eb) => [
+      "e.readableId",
+      "e.status",
+      eb.fn.coalesce("e.itemId", "e.sourceDocumentId").as("itemId"),
+      eb.fn
+        .coalesce(eb.fn.sum<string>("l.quantity"), sql<string>`0`)
+        .as("onHand")
+    ])
+    .executeTakeFirst();
+  const name = taken?.readableId ?? "That batch";
+  if (!taken || taken.itemId !== entity.itemId) {
+    throw new ValidationError({
+      message: `${name} is not a ${entity.itemReadableId} batch`
+    });
+  }
+  if (taken.status !== "Available") {
+    throw new ValidationError({ message: `${name} is not available` });
+  }
+  if (round(Number(taken.onHand)) < round(quantity)) {
+    throw new ValidationError({
+      message: `${name} holds ${round(Number(taken.onHand))} here`
+    });
+  }
+  await consumeTrackedEntitiesIntoOperation(trx, {
+    ...rest,
+    companyId,
+    parentTrackedEntityId: entity.parentEntityId!,
+    children: [{ trackedEntityId: replacementId, quantity }]
+  });
+}
+
+/**
  * Scrap a serial or batch that was consumed at an operation: split off the
  * scrapped quantity of a batch, mark it Scrapped under a Scrap activity (its
  * genealogy keeps where it was used), relieve its cost from WIP, and reopen
@@ -31836,15 +35015,15 @@ async function scrapConsumedEntity(
     .forUpdate()
     .executeTakeFirstOrThrow();
   if (current.status !== "Consumed") {
-    throw new InvalidInputError(
-      `${entity.readableId} was already scrapped or given back`
-    );
+    throw new ValidationError({
+      message: `${entity.readableId} was already scrapped or given back`
+    });
   }
   // Read before the lock: another scrap may have taken part of the batch.
   if (round(quantity) > round(Number(current.quantity))) {
-    throw new InvalidInputError(
-      `${entity.readableId} holds ${round(Number(current.quantity))}`
-    );
+    throw new ValidationError({
+      message: `${entity.readableId} holds ${round(Number(current.quantity))}`
+    });
   }
 
   let scrappedId = current.id;
@@ -31907,6 +35086,7 @@ async function scrapConsumedEntity(
       .set({ status: "Scrapped" })
       .where("id", "=", current.id)
       .where("companyId", "=", companyId)
+      .where("status", "in", trackedEntityStatus.from("Scrapped"))
       .execute();
   }
 
@@ -31922,6 +35102,8 @@ async function scrapConsumedEntity(
       attributes: {
         Job: operation.jobId,
         "Job Material": args.materialId,
+        // The Production Record links each jobMaterialScrap row to its activity by this.
+        "Job Material Scrap": args.scrapId,
         "Scrap Reason": args.scrapReasonId,
         Employee: userId
       },
@@ -31981,6 +35163,41 @@ async function scrapConsumedEntity(
     return;
   }
   // Inside a kit serial: the job now needs the replacement part itself.
+  await requireReplacementPart(trx, {
+    companyId,
+    userId,
+    jobOperationId: args.jobOperationId,
+    operation,
+    item,
+    quantity,
+    unitCost: args.unitCost
+  });
+}
+
+/**
+ * The job needs a scrapped part's replacement scanned in at the station, for
+ * a part that sat inside a kit: the kit's line holds the kit, so the part's
+ * own line on the operation's make method takes the requirement, or one is
+ * added.
+ */
+async function requireReplacementPart(
+  trx: Transaction<KyselyDatabase>,
+  args: {
+    companyId: string;
+    userId: string;
+    jobOperationId: string;
+    operation: Pick<ScrappableOperation, "jobId" | "jobMakeMethodId">;
+    item: {
+      id: string;
+      name: string | null;
+      type: Database["public"]["Enums"]["itemType"] | null;
+      itemTrackingType: string | null;
+    };
+    quantity: number;
+    unitCost: number;
+  }
+) {
+  const { companyId, userId, operation, item, quantity } = args;
   const existing = await trx
     .selectFrom("jobMaterial")
     .select("id")
@@ -32185,48 +35402,26 @@ async function loadScrapAccountingContext(
   db: Kysely<KyselyDatabase>,
   companyId: string
 ) {
-  const [company, postingStatus, accountDefaults, timeZone] = await Promise.all(
-    [
-      single(db, "company", { id: companyId }, { columns: ["companyGroupId"] }),
-      // Provisional before the company's accounting cutover, Posted after it.
-      journalPostingStatus(db, companyId),
-      getDefaultPostingGroup(db, companyId),
-      getCompanyTimeZone(db, companyId)
-    ]
+  // Provisional before the company's accounting cutover, Posted after it.
+  const { postingStatus, accountDefaults, dimensions, timeZone } =
+    await readPostingContext(db, companyId, [
+      "ItemPostingGroup",
+      "Item",
+      "Location",
+      "ScrapReason",
+      "WorkCenter",
+      "Employee",
+      "Project",
+      "ProjectElement"
+    ]);
+  const dimensionMap = new Map<string, string>(
+    dimensions.map((dim) => [dim.entityType, dim.id])
   );
-  if (company.error) throw new Error("Failed to fetch company");
-  if (accountDefaults.error || !accountDefaults.data) {
-    throw new Error("Error getting account defaults");
-  }
-
-  const dimensions = await many(
-    db,
-    "dimension",
-    {
-      companyGroupId: company.data.companyGroupId!,
-      active: true,
-      entityType: [
-        "ItemPostingGroup",
-        "Item",
-        "Location",
-        "ScrapReason",
-        "WorkCenter",
-        "Employee",
-        "Project",
-        "ProjectElement"
-      ]
-    },
-    { columns: ["id", "entityType"] }
-  );
-  const dimensionMap = new Map<string, string>();
-  for (const dim of dimensions.data ?? []) {
-    if (dim.entityType) dimensionMap.set(dim.entityType, dim.id);
-  }
 
   const today = datetime.today(timeZone).toString();
   return {
     postingStatus,
-    accountDefaults: accountDefaults.data,
+    accountDefaults,
     dimensionMap,
     today,
     // A Provisional journal has no accounting period.
@@ -32236,7 +35431,7 @@ async function loadScrapAccountingContext(
         : null,
     // An empty scrapAccount falls back to the variance account.
     scrapAccountId: resolveDefaultAccount(
-      accountDefaults.data,
+      accountDefaults,
       "scrapAccount",
       postingStatus
     ).accountId
@@ -32261,9 +35456,1270 @@ export async function assertSerialsOffQualityHold(
     const unit =
       (hold.trackedEntityId && serialNumbers?.get(hold.trackedEntityId)) ||
       "This unit";
-    throw new InvalidInputError(
-      `${unit} is on hold for issue ${hold.issueNumber}${reason}`
+    throw new ValidationError({
+      message: `${unit} is on hold for issue ${hold.issueNumber}${reason}`
+    });
+  }
+}
+
+/**
+ * A dismissal's or cancellation's refusal, as a service function answers it:
+ * not found when the request is not there (or not the caller's), else a rule.
+ */
+export function materialRequestRefusal(
+  ctx: ServiceContext,
+  result: { error: string | null },
+  failed: string
+) {
+  if (result.error === MATERIAL_REQUEST_NOT_FOUND) {
+    return new NotFoundError({ message: result.error });
+  }
+  return new RuleError({ message: result.error ?? failed });
+}
+
+// Every column of the view: the list is read for analysis, so all of them
+// filter and sort.
+const MATERIAL_REQUESTS_LIST_COLUMNS =
+  "id,companyId,status,createdAt,createdBy,createdByName,itemId,itemReadableId,itemName,itemUnitOfMeasureCode,quantity,deliveredQuantity,note,onBom,jobMaterialId,jobId,jobReadableId,jobItemId,jobItemReadableId,jobItemName,jobOperationId,jobOperationDescription,workCenterId,workCenterName,locationId,locationName,resolvedAt,resolvedBy,resolvedByName,dismissedReason,minutesToResolve" as const;
+
+export const MATERIAL_REQUESTS_PAGING: Paging = {
+  defaultSorts: [{ column: "createdAt", ascending: false }]
+};
+
+/** Material requests of every status, newest first, as flat rows. */
+export async function getMaterialRequests(
+  client: SupabaseClient<Database>,
+  companyId: string,
+  args: GenericQueryFilters & { search?: string | null }
+) {
+  let query = client
+    .from("materialRequests")
+    .select(MATERIAL_REQUESTS_LIST_COLUMNS, { count: listCount(args) })
+    .eq("companyId", companyId);
+
+  if (args.search) {
+    query = query.or(
+      searchFilter(
+        [
+          "itemReadableId",
+          "itemName",
+          "note",
+          "jobReadableId",
+          "jobItemReadableId",
+          "jobItemName"
+        ],
+        args.search
+      )
     );
+  }
+
+  query = setGenericQueryFilters(query, args, MATERIAL_REQUESTS_PAGING);
+  return query;
+}
+
+/**
+ * Material requests raised from `from` to `to` (days in the company's time
+ * zone), counted by the part being built and the item asked for.
+ */
+export async function getMaterialRequestSummary(
+  client: SupabaseClient<Database>,
+  companyId: string,
+  args: {
+    from: string;
+    to: string;
+    locationId?: string | null;
+    statuses?: Database["public"]["Enums"]["materialRequestStatus"][] | null;
+    limit?: number;
+    offset?: number;
+  }
+) {
+  const query = client.rpc(
+    "get_material_request_summary",
+    {
+      p_company_id: companyId,
+      p_from: args.from,
+      p_to: args.to,
+      p_location_id: args.locationId ?? undefined,
+      p_statuses: args.statuses ?? undefined
+    },
+    { count: "exact" }
+  );
+  const offset = args.offset ?? 0;
+  const page =
+    typeof args.limit === "number"
+      ? query.range(offset, offset + args.limit - 1)
+      : query;
+  return page.overrideTypes<MaterialRequestSummaryRow[]>();
+}
+
+type MaterialRequestSummaryReturn =
+  Database["public"]["Functions"]["get_material_request_summary"]["Returns"][number];
+
+/**
+ * The generated type reads a function's columns as NOT NULL. A note-only
+ * request has no item, a deleted operation leaves no part, and a group with
+ * no quantity given sums to null.
+ */
+type MaterialRequestSummaryRow = Omit<
+  MaterialRequestSummaryReturn,
+  | "jobItemId"
+  | "jobItemReadableId"
+  | "jobItemName"
+  | "itemId"
+  | "itemReadableId"
+  | "itemName"
+  | "itemUnitOfMeasureCode"
+  | "quantityRequested"
+  | "quantityDelivered"
+> & {
+  jobItemId: string | null;
+  jobItemReadableId: string | null;
+  jobItemName: string | null;
+  itemId: string | null;
+  itemReadableId: string | null;
+  itemName: string | null;
+  itemUnitOfMeasureCode: string | null;
+  quantityRequested: number | null;
+  quantityDelivered: number | null;
+};
+
+/**
+ * Consumes the serials or batches a line feeder scanned into the unit a
+ * material request names: the station scan's posting
+ * (`consumeTrackedEntitiesIntoOperation`), after the checks only a delivery
+ * needs. Each lot is the request's part, Available, and drawn from the
+ * warehouse bin it is in at the request's location, never a lineside one.
+ * Returns the bin when every lot came from one, for the request to keep.
+ */
+async function deliverMaterialRequestLots(
+  trx: Transaction<KyselyDatabase>,
+  {
+    db,
+    request,
+    lots,
+    companyId,
+    userId,
+    companyToday,
+    accountDefaults,
+    dimensionMap
+  }: {
+    db: Kysely<KyselyDatabase>;
+    request: {
+      itemId: string;
+      itemTrackingType: Database["public"]["Enums"]["itemTrackingType"];
+      locationId: string;
+      jobOperationId: string | null;
+      parentTrackedEntityId: string;
+      requestedQuantity: number | string | null;
+      /** The job's line it is issued to; null adds it as an extra part. */
+      lineId: string | null;
+    };
+    lots: { trackedEntityId: string; quantity: number }[];
+    companyId: string;
+    userId: string;
+    companyToday: CalendarDate;
+    accountDefaults: ConsumeAccountDefaults;
+    dimensionMap: Map<string, string>;
+  }
+): Promise<{ storageUnitId: string | null; warning: string | undefined }> {
+  if (!request.jobOperationId) {
+    throw new ValidationError({
+      message: "The request has no operation to issue to"
+    });
+  }
+  const ids = lots.map((lot) => lot.trackedEntityId);
+  if (new Set(ids).size !== ids.length) {
+    throw new ValidationError({
+      message: "Scan each serial or batch number once"
+    });
+  }
+  const total = round(lots.reduce((sum, lot) => sum + lot.quantity, 0));
+  if (
+    request.requestedQuantity !== null &&
+    total > round(Number(request.requestedQuantity))
+  ) {
+    throw new ValidationError({
+      message: `Deliver no more than the ${Number(request.requestedQuantity)} asked for`
+    });
+  }
+
+  // The order the consumption below takes them, so it waits on nothing new.
+  const entities = await trx
+    .selectFrom("trackedEntity")
+    .where("id", "in", ids)
+    .where("companyId", "=", companyId)
+    .select([
+      "id",
+      "readableId",
+      "status",
+      "quantity",
+      "itemId",
+      "sourceDocumentId"
+    ])
+    .orderBy("id")
+    .forUpdate()
+    .execute();
+  const [ledgers, unit] = await Promise.all([
+    trx
+      .selectFrom("itemLedger")
+      .where("trackedEntityId", "in", ids)
+      .where("companyId", "=", companyId)
+      .where("locationId", "=", request.locationId)
+      .select(["trackedEntityId", "storageUnitId", "quantity"])
+      .execute(),
+    trx
+      .selectFrom("trackedEntity")
+      .where("id", "=", request.parentTrackedEntityId)
+      .where("companyId", "=", companyId)
+      .select("status")
+      .executeTakeFirst()
+  ]);
+  if (!unit || unit.status === "Consumed" || unit.status === "Scrapped") {
+    throw new ValidationError({
+      message:
+        "The unit this request was for is finished or scrapped: close the request"
+    });
+  }
+
+  const byId = new Map(entities.map((entity) => [entity.id, entity]));
+  const heldIn = resolveTrackedEntityBins(ledgers);
+  for (const lot of lots) {
+    const entity = byId.get(lot.trackedEntityId);
+    const name = entity?.readableId ?? "That serial or batch";
+    // Older lots name their item only as their source document.
+    if (
+      !entity ||
+      (entity.itemId ?? entity.sourceDocumentId) !== request.itemId
+    ) {
+      throw new ValidationError({
+        message: `${name} is not the part this request asks for`
+      });
+    }
+    if (entity.status !== "Available") {
+      throw new ValidationError({ message: `${name} is not available` });
+    }
+    const held = heldIn.get(entity.id);
+    if (!held?.storageUnitId) {
+      throw new ValidationError({
+        message: `${name} is not in a bin at this location`
+      });
+    }
+    const onHand = Math.min(Number(entity.quantity), held.quantity);
+    if (
+      request.itemTrackingType === "Serial"
+        ? !isFullDraw(onHand, lot.quantity)
+        : round(lot.quantity) > round(onHand)
+    ) {
+      throw new ValidationError({ message: `${name} holds ${onHand}` });
+    }
+  }
+
+  const binIds = [
+    ...new Set(
+      lots.map((lot) => heldIn.get(lot.trackedEntityId)!.storageUnitId!)
+    )
+  ];
+  const bins = await trx
+    .selectFrom("storageUnit")
+    .where("id", "in", binIds)
+    .where("companyId", "=", companyId)
+    .select([
+      "id",
+      "locationId",
+      "active",
+      "effectiveNettable",
+      sql<string | null>`get_effective_work_center_id(${sql.ref("id")})`.as(
+        "workCenterId"
+      )
+    ])
+    .execute();
+  const binById = new Map(bins.map((bin) => [bin.id, bin]));
+  for (const binId of binIds) {
+    const refusal = deliveryBinRefusal(binById.get(binId), request.locationId);
+    if (refusal) throw new ValidationError({ message: refusal });
+  }
+
+  const consumed = await consumeTrackedEntitiesIntoOperation(trx, {
+    db,
+    ...(request.lineId
+      ? { materialId: request.lineId }
+      : { jobOperationId: request.jobOperationId, itemId: request.itemId }),
+    parentTrackedEntityId: request.parentTrackedEntityId,
+    children: lots,
+    // A line the station already filled is refused, not issued past.
+    refuseOverIssue: true,
+    companyId,
+    userId,
+    companyToday,
+    postingStatus: await journalPostingStatus(trx, companyId),
+    accountDefaults,
+    dimensionMap
+  });
+  return {
+    storageUnitId: binIds.length === 1 ? binIds[0]! : null,
+    warning: consumed.warning
+  };
+}
+
+type RefillAssignment = {
+  companyId: string;
+  jobId: string;
+  materialId: string;
+  jobOperationId: string;
+  jobMakeMethodId: string;
+  itemId: string;
+  stockUnit: string;
+  storageUnitId: string;
+};
+
+/** The job lock doesn't protect edits to the material or its item. When
+ * issuing, take both lot locks before checking the assignment here. */
+export async function lockRefillMaterial(
+  trx: Transaction<KyselyDatabase>,
+  args: RefillAssignment
+) {
+  const material = await trx
+    .selectFrom("jobMaterial as m")
+    .innerJoin("item as i", (join) =>
+      join
+        .onRef("i.id", "=", "m.itemId")
+        .onRef("i.companyId", "=", "m.companyId")
+    )
+    .selectAll("m")
+    .where("m.companyId", "=", args.companyId)
+    .where("m.id", "=", args.materialId)
+    .where("m.jobId", "=", args.jobId)
+    .where("m.jobOperationId", "=", args.jobOperationId)
+    .where("m.jobMakeMethodId", "=", args.jobMakeMethodId)
+    .where("m.itemId", "=", args.itemId)
+    .where("m.methodType", "!=", "Make to Order")
+    .where("m.storageUnitId", "=", args.storageUnitId)
+    .where("m.requiresBatchTracking", "=", true)
+    .where("m.unitOfMeasureCode", "=", args.stockUnit)
+    .where("i.unitOfMeasureCode", "=", args.stockUnit)
+    .where("i.itemTrackingType", "=", "Batch")
+    .forUpdate("m")
+    .forShare("i")
+    .executeTakeFirst();
+  if (!material)
+    throw new ValidationError({
+      message:
+        "The assigned material must be batch tracked and use its stock unit of measure."
+    });
+  return material;
+}
+
+/**
+ * The caller locks the completed transfer and job before reconstructing the
+ * two loads. The pre-refill ledger balance measures usage, but only the
+ * balance still in this bin under the batch locks can be issued.
+ */
+export async function consumeRefillRemainder(
+  trx: Transaction<KyselyDatabase>,
+  args: RefillAssignment & {
+    db: Kysely<KyselyDatabase>;
+    userId: string;
+    parentTrackedEntityId: string;
+    locationId: string;
+    stockTransferId: string;
+    trackedEntityId: string;
+    incomingId: string;
+    projectId: string | null;
+    remaining: number;
+  }
+): Promise<{ issued: number }> {
+  const {
+    companyId,
+    materialId,
+    itemId,
+    locationId,
+    storageUnitId,
+    stockTransferId,
+    trackedEntityId,
+    incomingId,
+    projectId,
+    parentTrackedEntityId
+  } = args;
+  const quantity = round(args.remaining);
+  if (
+    !Number.isFinite(quantity) ||
+    quantity <= 0 ||
+    new Set([trackedEntityId, incomingId, parentTrackedEntityId]).size !== 3
+  ) {
+    throw new ValidationError({
+      message: "A refill needs two distinct batches and a positive remainder."
+    });
+  }
+
+  const ids = [trackedEntityId, incomingId];
+  const lots = await trx
+    .selectFrom("trackedEntity")
+    .selectAll()
+    .where("companyId", "=", companyId)
+    .where("id", "in", ids)
+    .orderBy("id")
+    .forUpdate()
+    .execute();
+  const old = lots.find((lot) => lot.id === trackedEntityId);
+  // A mismatched source would make the shared posting add a substitute line.
+  if (
+    lots.length !== 2 ||
+    !old ||
+    old.sourceDocumentId !== itemId ||
+    lots.some(
+      (lot) =>
+        (lot.itemId ?? lot.sourceDocumentId) !== itemId ||
+        lot.status !== "Available"
+    )
+  ) {
+    throw new ValidationError({
+      message: "Both batches must be available for the job item."
+    });
+  }
+  const companyToday = datetime.today(await getCompanyTimeZone(trx, companyId));
+  if (expiredEntities(lots, companyToday).length) {
+    throw new ValidationError({
+      message: "A refill cannot use expired batches."
+    });
+  }
+  await assertSerialsOffQualityHold(trx, companyId, ids);
+
+  const material = await lockRefillMaterial(trx, args);
+  const bin = await trx
+    .selectFrom("storageUnit")
+    .select("id")
+    .where("companyId", "=", companyId)
+    .where("id", "=", storageUnitId)
+    .where("locationId", "=", locationId)
+    .where("active", "=", true)
+    .where("effectiveNettable", "=", true)
+    .forShare()
+    .executeTakeFirst();
+  if (!bin) {
+    throw new ValidationError({
+      message: "The refill needs an active, nettable bin at the job's location."
+    });
+  }
+
+  // The explicitly assigned bin may be lineside. Limit the ordinary stock
+  // read to this bin and owner, still excluding allocations and quarantine.
+  const { rows } = await sql<{
+    trackedEntityId: string;
+    availableQuantity: number | string;
+  }>`
+    SELECT "trackedEntityId", "availableQuantity"
+    FROM get_available_tracked_entities(
+      p_item_id => ${itemId}, p_company_id => ${companyId},
+      p_location_id => ${locationId}, p_exclude_allocated => true,
+      p_project_ids => ARRAY[${projectId}::text],
+      p_filter_storage_unit => true, p_storage_unit_id => ${storageUnitId},
+      p_exclude_non_nettable => true
+    )
+  `.execute(trx);
+  const prior = rows.find((lot) => lot.trackedEntityId === trackedEntityId);
+  if (
+    rows.length !== 2 ||
+    !prior ||
+    !rows.some((lot) => lot.trackedEntityId === incomingId) ||
+    !isFullDraw(Number(prior.availableQuantity), quantity) ||
+    !isFullDraw(Number(old.quantity), quantity)
+  ) {
+    throw new ValidationError({
+      message:
+        "The previous batch is no longer fully available in the refill bin."
+    });
+  }
+  await consumeTrackedEntitiesIntoOperation(trx, {
+    db: args.db,
+    companyId,
+    userId: args.userId,
+    materialId,
+    jobOperationId: args.jobOperationId,
+    itemId,
+    parentTrackedEntityId,
+    children: [{ trackedEntityId, quantity }],
+    refuseOverIssue: true,
+    refuseOvershoot: true,
+    refill: { stockTransferId, incomingId, projectId, previous: old, material },
+    companyToday,
+    postingStatus: await journalPostingStatus(trx, companyId),
+    ...(await loadConsumeAccountingContext(trx, companyId))
+  });
+  return { issued: quantity };
+}
+
+/** Whether a retried resolve asks for what the request already recorded. */
+function isSameDelivery(
+  recorded: {
+    storageUnitId: string | null;
+    deliveredQuantity: number | string | null;
+  },
+  asked: { storageUnitId: string | null; quantity: number | null },
+  /** Lots name their own bins: the request kept one only if all shared it. */
+  { anyBin = false }: { anyBin?: boolean } = {}
+) {
+  return (
+    (anyBin || recorded.storageUnitId === asked.storageUnitId) &&
+    (recorded.deliveredQuantity === null
+      ? asked.quantity === null
+      : asked.quantity !== null &&
+        round(Number(recorded.deliveredQuantity)) === round(asked.quantity))
+  );
+}
+
+/** Why a bin cannot be delivered from, or null when it can. */
+function deliveryBinRefusal(
+  bin:
+    | {
+        locationId: string | null;
+        active: boolean | null;
+        effectiveNettable: boolean | null;
+        workCenterId: string | null;
+      }
+    | undefined,
+  locationId: string
+): string | null {
+  if (!bin || bin.locationId !== locationId) {
+    return "That bin is not at this request's location";
+  }
+  if (!bin.active) return "That bin is inactive";
+  if (bin.workCenterId) {
+    return "That bin is a station's lineside bin: deliver from a warehouse bin";
+  }
+  if (bin.effectiveNettable === false) {
+    return "That bin holds stock that is not available to use";
+  }
+  return null;
+}
+
+/** Why a request the feeder only brings is not delivered from a bin. */
+function bringRefusal(request: {
+  itemType: Database["public"]["Enums"]["itemType"] | null;
+  itemTrackingType: Database["public"]["Enums"]["itemTrackingType"] | null;
+}): string {
+  if (request.itemTrackingType === "Non-Inventory") {
+    return "This part is not kept in stock, so it is not delivered from a bin";
+  }
+  // In the order `materialRequestDelivery` decides.
+  if (request.itemType === "Tool" || request.itemType === "Fixture") {
+    return "Tools and fixtures are lent, not used up: bring it and resolve the request";
+  }
+  // A serial or batch goes into a unit; with none named, the operator scans
+  // it into the unit they are building.
+  if (request.itemTrackingType !== "Inventory") {
+    return "This request names no unit: scan serial and batch parts in at the station";
+  }
+  return "The job makes this part: bring it from where it is made and resolve the request";
+}
+
+/**
+ * Issues an untracked part to a job operation, or returns it: the
+ * `partToOperation` posting. With `fromStorageUnitId` the stock comes from
+ * that bin, and a bin short of it is refused: a line feeder delivering a
+ * material request chose it, and `materialItemId` refuses a material line
+ * that no longer takes the part the request asked for.
+ */
+async function issuePartToOperation(
+  trx: Transaction<KyselyDatabase>,
+  {
+    db,
+    id,
+    companyId,
+    userId,
+    itemId,
+    quantity,
+    materialId,
+    jobOperationStepId,
+    adjustmentType,
+    refuseOverIssue,
+    refuseShort,
+    maxQuantityIssued,
+    fromStorageUnitId,
+    materialItemId,
+    accountDefaults,
+    dimensionMap,
+    postingDate
+  }: {
+    db: Kysely<KyselyDatabase>;
+    id: string;
+    companyId: string;
+    userId: string;
+    itemId: string;
+    quantity: number;
+    materialId?: string | null;
+    jobOperationStepId?: string;
+    adjustmentType: "Set Quantity" | "Positive Adjmt." | "Negative Adjmt.";
+    refuseOverIssue?: boolean;
+    /** Refuse a draw the job's nettable stock at the location does not cover. */
+    refuseShort?: boolean;
+    maxQuantityIssued?: number;
+    fromStorageUnitId?: string;
+    /** The part `materialId` must still take, checked under its lock. */
+    materialItemId?: string;
+    accountDefaults: ConsumeAccountDefaults;
+    dimensionMap: Map<string, string>;
+    postingDate: string;
+  }
+) {
+  const itemLedgerInserts: ItemLedgerInsert[] = [];
+  // Provisional before the company's accounting cutover, Posted after it.
+  const postingStatus = await journalPostingStatus(trx, companyId);
+  // The issue modal lists every material of the job, so the material
+  // may belong to another operation.
+  const materialOwner = materialId
+    ? await trx
+        .selectFrom("jobMaterial")
+        .where("id", "=", materialId)
+        .where("companyId", "=", companyId)
+        .select(["jobId", "jobOperationId", "itemId"])
+        .executeTakeFirst()
+    : undefined;
+  if (materialId && !materialOwner) {
+    throw new NotFoundError({ message: "Job material not found" });
+  }
+  // The lock each operation's completion backflush takes, in id order
+  // so two issues cannot deadlock.
+  const lockedOperations = await trx
+    .selectFrom("jobOperation")
+    .where(
+      "id",
+      "in",
+      pluckUnique(
+        [id, materialOwner?.jobOperationId].filter(
+          (operationId): operationId is string => !!operationId
+        ),
+        (operationId) => operationId
+      )
+    )
+    .where("companyId", "=", companyId)
+    .select(["id", "jobId", "jobMakeMethodId"])
+    .orderBy("id")
+    .forUpdate()
+    .execute();
+  const jobOperation = lockedOperations.find(
+    (operation) => operation.id === id
+  );
+  if (!jobOperation)
+    throw new NotFoundError({ message: "Job operation not found" });
+  if (materialOwner && materialOwner.jobId !== jobOperation.jobId) {
+    throw new ValidationError({
+      message: "The material is not on this operation's job"
+    });
+  }
+
+  const [job, item] = await Promise.all([
+    trx
+      .selectFrom("job")
+      .where("id", "=", jobOperation?.jobId!)
+      .where("companyId", "=", companyId)
+      .select(["locationId", "jobId", "projectId"])
+      .executeTakeFirst(),
+    trx
+      .selectFrom("item")
+      .where("id", "=", itemId)
+      .where("companyId", "=", companyId)
+      .select([
+        "id",
+        "itemTrackingType",
+        "name",
+        "readableIdWithRevision",
+        "type",
+        "unitOfMeasureCode"
+      ])
+      .executeTakeFirst()
+  ]);
+
+  // The stock stripes this job's demand may draw (Projects Phase 2a).
+  const stripes = await loadDemandStripes(trx, companyId, job?.projectId);
+  // A draw at one bin takes the stripes in order.
+  const untrackedRows = async (
+    rowItemId: string,
+    storageUnitId: string | null | undefined,
+    signedQuantity: number
+  ): Promise<StripeQuantity[]> =>
+    signedQuantity > 0
+      ? [{ stripe: stripes[0] ?? null, quantity: signedQuantity }]
+      : (
+          await drawUntrackedAtBin(trx, {
+            companyId,
+            itemId: rowItemId,
+            locationId: job?.locationId!,
+            storageUnitId,
+            stripes,
+            quantity: -signedQuantity
+          })
+        ).map((draw) => ({ ...draw, quantity: -draw.quantity }));
+  const binRows = async (
+    rowItemId: string,
+    storageUnitId: string | null,
+    signedQuantity: number
+  ) =>
+    (await untrackedRows(rowItemId, storageUnitId, signedQuantity)).map(
+      (row) => ({ ...row, storageUnitId })
+    );
+  const reverseUntrackedIssues = async (
+    rowItemId: string,
+    jobId: string,
+    operationIds: string[],
+    returnQuantity: number
+  ) => {
+    // Net every untracked draw of the item on this job by bin and
+    // stripe. A completion backflush writes no operation (the job's SQL
+    // backflush) or another operation's, so the operation only orders
+    // the sources: its own draws are returned first.
+    const priorDraws = (
+      await trx
+        .selectFrom("itemLedger")
+        .select([
+          "storageUnitId",
+          "projectId",
+          (eb) => eb.fn.sum<number>("quantity").as("balance"),
+          sql<
+            number | null
+          >`max("entryNumber") filter (where "quantity" < 0)`.as("latestDraw"),
+          sql<
+            number | null
+          >`max("entryNumber") filter (where "quantity" < 0 and "documentLineId" in (${sql.join(operationIds)}))`.as(
+            "latestOwnDraw"
+          )
+        ])
+        .where("companyId", "=", companyId)
+        .where("documentType", "=", "Job Consumption")
+        .where("documentId", "=", jobId)
+        .where("itemId", "=", rowItemId)
+        .where("locationId", "=", job?.locationId!)
+        .where("entryType", "=", "Consumption")
+        .where("trackedEntityId", "is", null)
+        .groupBy(["storageUnitId", "projectId"])
+        .execute()
+    ).sort(
+      (a, b) =>
+        Number(b.latestOwnDraw ?? -1) - Number(a.latestOwnDraw ?? -1) ||
+        Number(b.latestDraw ?? -1) - Number(a.latestDraw ?? -1)
+    );
+    let left = round(returnQuantity);
+    const returned: {
+      storageUnitId: string | null;
+      stripe: string | null;
+      quantity: number;
+    }[] = [];
+    for (const draw of priorDraws) {
+      const take = round(Math.min(left, Math.max(0, -Number(draw.balance))));
+      if (take <= 0) continue;
+      returned.push({
+        storageUnitId: draw.storageUnitId,
+        stripe: draw.projectId ?? null,
+        quantity: take
+      });
+      left = round(left - take);
+      if (left <= 0) break;
+    }
+    if (left > 0) {
+      throw new ValidationError({
+        message: "The issued source quantities do not balance"
+      });
+    }
+    return returned;
+  };
+  // A draw no bin rule decides, net of the rows this call planned.
+  const planBinDraws = async (
+    rowItemId: string,
+    preferredStorageUnitId: string | null,
+    drawQuantity: number
+  ) => {
+    const bins =
+      (
+        await getUntrackedBinStock(trx, {
+          companyId,
+          itemIds: [rowItemId],
+          locationId: job?.locationId!,
+          stripes
+        })
+      ).get(rowItemId) ?? [];
+    const planned = (storageUnitId: string | null, projectId: string | null) =>
+      itemLedgerInserts
+        .filter(
+          (row) =>
+            row.itemId === rowItemId &&
+            (row.storageUnitId ?? null) === storageUnitId &&
+            (row.projectId ?? null) === projectId
+        )
+        .reduce((sum, row) => sum + Number(row.quantity ?? 0), 0);
+    const available = bins.map((bin) => ({
+      ...bin,
+      quantity: bin.quantity + planned(bin.storageUnitId, bin.projectId ?? null)
+    }));
+    // Picks and lineside stock have already covered part of the issue. Check
+    // only the balance under the draw lock, against the same bins we draw.
+    if (refuseShort && adjustmentType === "Negative Adjmt.") {
+      const warehouse = round(
+        available.reduce(
+          (sum, bin) => (bin.nettable ? sum + Math.max(0, bin.quantity) : sum),
+          0
+        )
+      );
+      if (round(drawQuantity) - warehouse > EPSILON) {
+        const onHand = round(quantity - drawQuantity + warehouse);
+        throw new ValidationError({
+          message: `Only ${onHand}${item?.unitOfMeasureCode ? ` ${item.unitOfMeasureCode}` : ""} of ${item?.readableIdWithRevision ?? "the item"} is on hand for ${job?.jobId ?? "the job"}.`
+        });
+      }
+    }
+    return planStripedUntrackedDraw({
+      bins: available,
+      stripes,
+      preferredStorageUnitId,
+      quantity: drawQuantity
+    }).map((draw) => ({
+      storageUnitId: draw.storageUnitId,
+      stripe: draw.projectId,
+      quantity: -draw.quantity
+    }));
+  };
+
+  if (!job?.locationId) {
+    throw new ValidationError({ message: "The job has no location" });
+  }
+  // Before the material row: the completion's lock order is operation,
+  // draw, material.
+  await lockUntrackedDraws(trx, {
+    companyId,
+    locationId: job.locationId,
+    itemIds: pluckUnique(
+      [itemId, materialOwner?.itemId].filter(
+        (drawnItemId): drawnItemId is string => !!drawnItemId
+      ),
+      (drawnItemId) => drawnItemId
+    )
+  });
+  // The bin a line feeder chose must hold what it delivers. Read under the
+  // draw lock, so two deliveries cannot both take its last parts.
+  if (fromStorageUnitId) {
+    const problem = await binCoverProblem(trx, {
+      companyId,
+      itemId,
+      locationId: job.locationId,
+      storageUnitId: fromStorageUnitId,
+      quantity,
+      plannedRows: [],
+      preventNegative: true,
+      jobReadableId: job.jobId ?? jobOperation.jobId
+    });
+    if (problem) throw new ValidationError({ message: problem });
+  }
+  if (materialId) {
+    // Locked, so two issues of one material never both write
+    // quantityIssued from the same read.
+    const material = await trx
+      .selectFrom("jobMaterial")
+      .where("id", "=", materialId)
+      .where("companyId", "=", companyId)
+      .selectAll()
+      .forUpdate()
+      .executeTakeFirst();
+    if (!material)
+      throw new NotFoundError({ message: "Job material not found" });
+    // The caller decided to issue to this line from a read taken before the
+    // lock: a line since moved to another part no longer plans this one.
+    if (materialItemId && material.itemId !== materialItemId) {
+      throw new ValidationError({
+        message: "The job's line for this part changed. Deliver it again."
+      });
+    }
+
+    let storageUnitId: string | null | undefined;
+    // Prioritize material.storageUnitId if available
+    if (material?.storageUnitId) {
+      storageUnitId = material.storageUnitId;
+    } else if (material?.defaultStorageUnit) {
+      // The item's default when it is nettable, else the fullest nettable
+      // bin, as the backflush does.
+      storageUnitId =
+        (await getNettableDefaultStorageUnitId(
+          trx,
+          itemId,
+          job?.locationId!,
+          companyId
+        )) ??
+        (
+          await getStorageUnitWithHighestQuantity(trx, {
+            companyId,
+            itemId: itemId,
+            locationId: job?.locationId!,
+            stripes
+          })
+        )?.storageUnitId ??
+        null;
+    } else {
+      storageUnitId =
+        (
+          await getStorageUnitWithHighestQuantity(trx, {
+            companyId,
+            itemId: itemId,
+            locationId: job?.locationId!,
+            stripes
+          })
+        )?.storageUnitId ?? null;
+    }
+
+    // Rounded once here: it drives the ledger rows, the budget
+    // allocation and the quantityIssued write below.
+    const previouslyIssued = Math.max(0, round(material.quantityIssued ?? 0));
+    if (
+      adjustmentType === "Positive Adjmt." &&
+      round(quantity) > previouslyIssued
+    ) {
+      throw new ValidationError({
+        message: "Cannot unissue more than the material's issued quantity"
+      });
+    }
+    // An item scan counts pieces against the requirement it read
+    // before this lock. Another device, or the completion backflush,
+    // may have filled the material since: refuse rather than over-issue.
+    if (refuseOverIssue && adjustmentType === "Negative Adjmt.") {
+      const stillNeeded = round(
+        (material.estimatedQuantity ?? material.quantity ?? 0) -
+          previouslyIssued
+      );
+      const name =
+        item?.readableIdWithRevision ?? material.description ?? "material";
+      if (stillNeeded <= EPSILON) {
+        throw new ValidationError({
+          message: `This job already has all its ${name}`
+        });
+      }
+      if (round(quantity) - stillNeeded > EPSILON) {
+        throw new ValidationError({
+          message: `This job needs only ${stillNeeded} more ${name}`
+        });
+      }
+    }
+    // A step backflush planned its quantity from an unlocked read: a
+    // completion or another step that issued since has covered part of
+    // it.
+    const consumingQuantity =
+      maxQuantityIssued === undefined
+        ? Number(quantity)
+        : Math.min(
+            Number(quantity),
+            Math.max(0, round(maxQuantityIssued) - previouslyIssued)
+          );
+    const quantityToIssue = round(
+      adjustmentType === "Positive Adjmt."
+        ? Number(quantity)
+        : adjustmentType === "Negative Adjmt."
+          ? consumingQuantity
+          : round(Number(quantity)) - round(Number(material?.quantityIssued)) // set quantity
+    );
+
+    if (material && material.methodType !== "Make to Order") {
+      let remaining = Number(quantityToIssue);
+      if (
+        adjustmentType !== "Positive Adjmt." &&
+        remaining > 0 &&
+        !fromStorageUnitId
+      ) {
+        const budgets = orderOldFirst(
+          await getPickedBudgets(trx, {
+            material,
+            locationId: job?.locationId!,
+            companyId,
+            opStorageUnitId: await getOperationLinesideBin(trx, {
+              jobOperationId: material.jobOperationId,
+              companyId
+            }),
+            stripes
+          }),
+          material.itemId
+        );
+        const allocation = allocateAcrossBudgets(
+          remaining,
+          budgets,
+          Number(material.quantity ?? 0)
+        );
+        remaining = allocation.remaining;
+        for (const take of allocation.takes) {
+          if (!take.budget.isInventory) continue;
+          for (const row of splitTakeByBin(take)) {
+            itemLedgerInserts.push({
+              postingDate,
+              entryType: "Consumption",
+              documentType: "Job Consumption",
+              documentId: material.jobId,
+              documentLineId: id,
+              companyId,
+              itemId: take.budget.itemId,
+              locationId: job?.locationId,
+              storageUnitId: row.storageUnitId,
+              quantity: -row.quantity,
+              // The stripe the budget's pick or lineside stock holds.
+              projectId: take.budget.projectId,
+              createdBy: userId
+            });
+          }
+        }
+      }
+      if (item?.itemTrackingType === "Inventory" && remaining !== 0) {
+        const strictSettings =
+          adjustmentType !== "Positive Adjmt." &&
+          remaining > 0 &&
+          !fromStorageUnitId
+            ? await getStrictBackflushSettings(trx, companyId, job?.locationId)
+            : null;
+        if (strictSettings?.strict) {
+          storageUnitId =
+            (await resolvePullFromStorageUnits(trx, companyId, [material])).get(
+              material.id
+            ) ?? null;
+          await assertBinCovers(trx, {
+            companyId,
+            itemId: material.itemId,
+            locationId: job?.locationId!,
+            storageUnitId,
+            quantity: remaining,
+            plannedRows: itemLedgerInserts,
+            preventNegative: refuseShort || strictSettings.preventNegative,
+            jobReadableId: job?.jobId ?? material.jobId
+          });
+        }
+        const rows =
+          adjustmentType === "Positive Adjmt."
+            ? await reverseUntrackedIssues(
+                material.itemId,
+                material.jobId,
+                pluckUnique(
+                  [id, material.jobOperationId],
+                  (operationId) => operationId
+                ),
+                Number(remaining)
+              )
+            : fromStorageUnitId
+              ? await binRows(
+                  material.itemId,
+                  fromStorageUnitId,
+                  -Number(remaining)
+                )
+              : !strictSettings?.strict && remaining > 0
+                ? await planBinDraws(
+                    material.itemId,
+                    material.storageUnitId ??
+                      (material.defaultStorageUnit
+                        ? await getNettableDefaultStorageUnitId(
+                            trx,
+                            material.itemId,
+                            job?.locationId!,
+                            companyId
+                          )
+                        : null),
+                    Number(remaining)
+                  )
+                : await binRows(
+                    material.itemId,
+                    storageUnitId ?? null,
+                    -Number(remaining)
+                  );
+        for (const row of rows) {
+          itemLedgerInserts.push({
+            postingDate,
+            entryType: "Consumption",
+            documentType: "Job Consumption",
+            documentId: material.jobId,
+            documentLineId: id,
+            companyId,
+            itemId: material.itemId,
+            locationId: job?.locationId,
+            storageUnitId: row.storageUnitId,
+            quantity: row.quantity,
+            projectId: row.stripe,
+            createdBy: userId
+          });
+        }
+      }
+    }
+
+    await trx
+      .updateTable("jobMaterial")
+      .set({
+        // A positive adjustment returns material to inventory, so it
+        // reduces quantityIssued — otherwise the backflush cap sees
+        // returned material as still issued.
+        quantityIssued: round(
+          round(Number(material?.quantityIssued) ?? 0) +
+            (adjustmentType === "Positive Adjmt."
+              ? -quantityToIssue
+              : quantityToIssue)
+        )
+      })
+      .where("id", "=", materialId)
+      .where("companyId", "=", companyId)
+      .execute();
+
+    if (itemLedgerInserts.length > 0) {
+      await trx.insertInto("itemLedger").values(itemLedgerInserts).execute();
+
+      // Update pickMethod defaultStorageUnitId if needed for each inserted ledger
+      await updatePickMethodDefaultStorageUnits(
+        trx,
+        itemLedgerInserts,
+        companyId,
+        userId
+      );
+    }
+  } else {
+    let storageUnitId: string | null | undefined;
+    if (item?.itemTrackingType === "Inventory") {
+      const defaultStorageUnitId = await getNettableDefaultStorageUnitId(
+        trx,
+        itemId,
+        job?.locationId!,
+        companyId
+      );
+      const rows =
+        adjustmentType === "Positive Adjmt."
+          ? await reverseUntrackedIssues(
+              itemId!,
+              jobOperation.jobId,
+              [id],
+              Number(quantity)
+            )
+          : Number(quantity) > 0
+            ? fromStorageUnitId
+              ? await binRows(itemId!, fromStorageUnitId, -Number(quantity))
+              : await planBinDraws(
+                  itemId!,
+                  defaultStorageUnitId,
+                  Number(quantity)
+                )
+            : await binRows(
+                itemId!,
+                defaultStorageUnitId ??
+                  (
+                    await getStorageUnitWithHighestQuantity(trx, {
+                      companyId,
+                      itemId: itemId,
+                      locationId: job?.locationId!,
+                      stripes
+                    })
+                  )?.storageUnitId ??
+                  null,
+                -Number(quantity)
+              );
+      storageUnitId = rows[0]?.storageUnitId ?? null;
+
+      for (const row of rows) {
+        itemLedgerInserts.push({
+          postingDate,
+          entryType: "Consumption",
+          documentType: "Job Consumption",
+          documentId: jobOperation?.jobId,
+          documentLineId: id,
+          companyId,
+          itemId: itemId!,
+          quantity: row.quantity,
+          locationId: job?.locationId,
+          storageUnitId: row.storageUnitId,
+          projectId: row.stripe,
+          createdBy: userId
+        });
+      }
+    }
+
+    const itemCost = await trx
+      .selectFrom("itemCost")
+      .where("itemId", "=", itemId!)
+      .select("unitCost")
+      .executeTakeFirst();
+
+    const newJobMaterial = await trx
+      .insertInto("jobMaterial")
+      .values({
+        companyId,
+        createdBy: userId,
+        description: item?.name ?? "",
+        estimatedQuantity: 0,
+        itemId: itemId!,
+        itemType: item?.type ?? "Part",
+        jobId: jobOperation?.jobId!,
+        jobMakeMethodId: jobOperation?.jobMakeMethodId!,
+        jobOperationId: id,
+        storageUnitId: storageUnitId ?? undefined,
+        methodType: "Pull from Inventory",
+        quantity: 0,
+        quantityIssued: round(Number(quantity ?? 0)),
+        unitCost: itemCost?.unitCost ?? 0
+      })
+      .returning("id")
+      .executeTakeFirst();
+
+    // Scope this unplanned part to the step it was issued on (assembly
+    // view), so it shows on that step rather than as a General material.
+    if (jobOperationStepId && newJobMaterial?.id) {
+      await trx
+        .insertInto("jobMaterialStep")
+        .values({
+          jobMaterialId: newJobMaterial.id,
+          jobOperationStepId
+        })
+        .onConflict((oc) => oc.doNothing())
+        .execute();
+    }
+
+    if (itemLedgerInserts.length > 0) {
+      await trx.insertInto("itemLedger").values(itemLedgerInserts).execute();
+
+      // Update pickMethod defaultStorageUnitId if needed for each inserted ledger
+      await updatePickMethodDefaultStorageUnits(
+        trx,
+        itemLedgerInserts,
+        companyId,
+        userId
+      );
+    }
+  }
+
+  if (itemLedgerInserts.length > 0) {
+    const jobOperation = await trx
+      .selectFrom("jobOperation")
+      .where("id", "=", id)
+      .select(["jobId"])
+      .executeTakeFirst();
+
+    const jobRecord = jobOperation?.jobId
+      ? await trx
+          .selectFrom("job")
+          .where("id", "=", jobOperation.jobId)
+          .select(["itemId", "locationId"])
+          .executeTakeFirst()
+      : null;
+
+    const projectCharge = await loadJobProjectCharge(
+      trx,
+      companyId,
+      jobOperation?.jobId!
+    );
+    await createMaterialWipEntries(trx, {
+      consumptionLedgers: itemLedgerInserts.map((l) => ({
+        itemId: l.itemId as string,
+        quantity: Number(l.quantity),
+        trackedEntityId: l.trackedEntityId,
+        projectId: l.projectId ?? null
+      })),
+      jobId: jobOperation?.jobId!,
+      operationId: id,
+      description: "Manual Material Issue",
+      wipAccount:
+        projectCharge?.accountId ?? accountDefaults.workInProgressAccount,
+      projectCharge,
+      rawMaterialsAccount: accountDefaults.rawMaterialsAccount,
+      finishedGoodsAccount: accountDefaults.finishedGoodsAccount,
+      dimensionMap,
+
+      jobLocationId: jobRecord?.locationId ?? null,
+      db,
+      companyId,
+      userId,
+      postingStatus
+    });
   }
 }
 
@@ -32281,9 +36737,6 @@ export async function issueMaterial(
   };
 
   logger.info("Issuing material", validatedPayload);
-
-  const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-    [];
 
   switch (validatedPayload.type) {
     case "jobOperation": {
@@ -32389,7 +36842,8 @@ export async function issueMaterial(
         .where("op.id", "=", row.jobOperationId)
         .where("op.companyId", "=", companyId)
         .executeTakeFirst();
-      if (!jobOperation) throw new NotFoundError("Job operation not found");
+      if (!jobOperation)
+        throw new NotFoundError({ message: "Job operation not found" });
 
       // Final production can trigger a job receipt in this transaction. Both
       // MES and a manual receipt take the job before any of its units.
@@ -32400,10 +36854,17 @@ export async function issueMaterial(
           job.status === "Closed" ||
           job.status === "Cancelled"
         ) {
-          throw new InvalidInputError(
-            `The job is already ${job.status.toLowerCase()}. Reload the operation.`
-          );
+          throw new ValidationError({
+            message: `The job is already ${job.status.toLowerCase()}. Reload the operation.`
+          });
         }
+        // The completion's quantity can finish the operation: step order
+        // under Block refuses it as it refuses Done.
+        const outOfOrder = await quantityStepOrderRefusal(trx, {
+          companyId,
+          jobOperationIds: [row.jobOperationId]
+        });
+        if (outOfOrder) throw new RuleError({ message: outOfOrder });
         return job;
       };
 
@@ -32468,9 +36929,9 @@ export async function issueMaterial(
       }
 
       if (row.quantity !== 1) {
-        throw new InvalidInputError(
-          "Complete one unit at a time on a serial-tracked operation"
-        );
+        throw new ValidationError({
+          message: "Complete one unit at a time on a serial-tracked operation"
+        });
       }
 
       // UNIT-AXIS order, identical to the apps' getTrackedEntitiesByMakeMethodId:
@@ -32490,7 +36951,7 @@ export async function issueMaterial(
       );
 
       if (!trackedEntities.data || trackedEntities.data.length === 0) {
-        throw new NotFoundError("Tracked entities not found");
+        throw new NotFoundError({ message: "Tracked entities not found" });
       }
 
       // The unit this completion is for, as the 0-based axis index its step
@@ -32503,9 +36964,9 @@ export async function issueMaterial(
       // The unit id comes from the request, and a completion cuts an unsplit
       // seed to one unit: another job's seed would lose the units it holds.
       if (completedUnitIndex < 0) {
-        throw new InvalidInputError(
-          "The unit does not belong to this operation"
-        );
+        throw new ValidationError({
+          message: "The unit does not belong to this operation"
+        });
       }
 
       // A rework copy applies only to the units sent into it.
@@ -32521,9 +36982,9 @@ export async function issueMaterial(
           (scope) => scope.trackedEntityId === trackedEntityId
         )
       ) {
-        throw new InvalidInputError(
-          "This unit is not part of this rework operation"
-        );
+        throw new ValidationError({
+          message: "This unit is not part of this rework operation"
+        });
       }
 
       const relatedTrackedEntities = trackedEntities.data.filter(
@@ -32560,10 +37021,12 @@ export async function issueMaterial(
           .executeTakeFirst();
 
         if (!trackedEntity) {
-          throw new NotFoundError("Tracked entity not found");
+          throw new NotFoundError({ message: "Tracked entity not found" });
         }
         if (trackedEntity.status === "Scrapped") {
-          throw new InvalidInputError("This unit has already been scrapped.");
+          throw new ValidationError({
+            message: "This unit has already been scrapped."
+          });
         }
         await assertSerialsOffQualityHold(trx, companyId, [trackedEntityId]);
         // A manual receipt can complete the routing without a per-unit
@@ -32580,9 +37043,9 @@ export async function issueMaterial(
             .where("trackedEntityId", "=", trackedEntityId)
             .executeTakeFirst();
           if (priorReceipt) {
-            throw new InvalidInputError(
-              "This serial has already been received for this job."
-            );
+            throw new ValidationError({
+              message: "This serial has already been received for this job."
+            });
           }
         }
         // A unit completes once per operation, including units whose first
@@ -32595,9 +37058,9 @@ export async function issueMaterial(
             trackedEntity
           )
         ) {
-          throw new InvalidInputError(
-            "This unit is already complete on this operation"
-          );
+          throw new ValidationError({
+            message: "This unit is already complete on this operation"
+          });
         }
 
         // First-touch numbering: numbers a unit that has none yet, whatever
@@ -32669,6 +37132,7 @@ export async function issueMaterial(
           })
           .where("id", "=", trackedEntityId)
           .where("companyId", "=", companyId)
+          .where("status", "in", trackedEntityStatus.from("Available"))
           .execute();
 
         // An unsplit seed is cut to one unit above; its other units go to the
@@ -32826,98 +37290,70 @@ export async function issueMaterial(
       });
       const operation = operationRes.data;
       if (!operation || !operation.jobMakeMethodId) {
-        throw new NotFoundError("Job operation not found");
+        throw new NotFoundError({ message: "Job operation not found" });
       }
 
-      const [makeMethodRes, jobRes, trackedEntitiesRes, companyRecordScrapOp] =
-        await inOrder([
-          () =>
-            single(
-              db,
-              "jobMakeMethod",
-              { id: operation.jobMakeMethodId, companyId },
-              {
-                columns: [
-                  "id",
-                  "itemId",
-                  "requiresSerialTracking",
-                  "requiresBatchTracking",
-                  "parentMaterialId"
-                ]
-              }
-            ),
-          () =>
-            single(
-              db,
-              "job",
-              { id: operation.jobId, companyId },
-              { columns: ["id", "jobId", "locationId"] }
-            ),
-          () =>
-            many(
-              db,
-              "trackedEntity",
-              {
-                attributes: contains({
-                  "Job Make Method": operation.jobMakeMethodId
-                }),
-                companyId
-              },
-              { columns: ["id"] }
-            ),
-          () =>
-            single(
-              db,
-              "company",
-              { id: companyId },
-              { columns: ["companyGroupId"] }
-            )
-        ]);
+      const [makeMethodRes, jobRes, trackedEntitiesRes] = await inOrder([
+        () =>
+          single(
+            db,
+            "jobMakeMethod",
+            { id: operation.jobMakeMethodId, companyId },
+            {
+              columns: [
+                "id",
+                "itemId",
+                "requiresSerialTracking",
+                "requiresBatchTracking",
+                "parentMaterialId"
+              ]
+            }
+          ),
+        () =>
+          single(
+            db,
+            "job",
+            { id: operation.jobId, companyId },
+            { columns: ["id", "jobId", "locationId"] }
+          ),
+        () =>
+          many(
+            db,
+            "trackedEntity",
+            {
+              attributes: contains({
+                "Job Make Method": operation.jobMakeMethodId
+              }),
+              companyId
+            },
+            { columns: ["id"] }
+          )
+      ]);
       if (makeMethodRes.error || !makeMethodRes.data) {
-        throw new NotFoundError("Job make method not found");
+        throw new NotFoundError({ message: "Job make method not found" });
       }
       if (jobRes.error || !jobRes.data)
-        throw new NotFoundError("Job not found");
-      if (companyRecordScrapOp.error) {
-        throw new Error("Failed to fetch company");
-      }
+        throw new NotFoundError({ message: "Job not found" });
       const makeMethod = makeMethodRes.data;
       const job = jobRes.data;
       const existingEntityCount = trackedEntitiesRes.data?.length ?? 0;
 
-      const accountDefaultsScrapOp = await getDefaultPostingGroup(
-        db,
-        companyId
+      const {
+        accountDefaults: accountDefaultsScrapOp,
+        dimensions: dimensionsScrapOp
+      } = await readPostingContext(db, companyId, [
+        "ItemPostingGroup",
+        "Item",
+        "Location",
+        "ScrapReason",
+        "WorkCenter",
+        "Employee",
+        "Project",
+        "ProjectElement"
+      ]);
+      const dimensionMapScrapOp = new Map<string, string>(
+        dimensionsScrapOp.map((dim) => [dim.entityType, dim.id])
       );
-      if (accountDefaultsScrapOp.error || !accountDefaultsScrapOp.data) {
-        throw new Error("Error getting account defaults");
-      }
-
-      const dimensionsScrapOp = await many(
-        db,
-        "dimension",
-        {
-          companyGroupId: companyRecordScrapOp.data.companyGroupId!,
-          active: true,
-          entityType: [
-            "ItemPostingGroup",
-            "Item",
-            "Location",
-            "ScrapReason",
-            "WorkCenter",
-            "Employee",
-            "Project",
-            "ProjectElement"
-          ]
-        },
-        { columns: ["id", "entityType"] }
-      );
-      const dimensionMapScrapOp = new Map<string, string>();
-      if (dimensionsScrapOp.data) {
-        for (const dim of dimensionsScrapOp.data) {
-          if (dim.entityType) dimensionMapScrapOp.set(dim.entityType, dim.id);
-        }
-      }
 
       const isSerial = makeMethod.requiresSerialTracking === true;
       if (isSerial && !scrapEntityId) {
@@ -32935,9 +37371,9 @@ export async function issueMaterial(
         if (
           !trackedEntitiesRes.data?.some((unit) => unit.id === scrapEntityId)
         ) {
-          throw new InvalidInputError(
-            "The unit does not belong to this operation"
-          );
+          throw new ValidationError({
+            message: "The unit does not belong to this operation"
+          });
         }
         // A rework copy works only the units sent into it, so only those
         // units can be scrapped against it.
@@ -32953,9 +37389,9 @@ export async function issueMaterial(
             (scope) => scope.trackedEntityId === scrapEntityId
           )
         ) {
-          throw new InvalidInputError(
-            "This unit is not part of this rework operation"
-          );
+          throw new ValidationError({
+            message: "This unit is not part of this rework operation"
+          });
         }
       }
 
@@ -32998,7 +37434,7 @@ export async function issueMaterial(
           companyId,
           userId,
           postingStatus,
-          accountDefaults: accountDefaultsScrapOp.data,
+          accountDefaults: accountDefaultsScrapOp,
           dimensionMap: dimensionMapScrapOp,
           db
         });
@@ -33016,7 +37452,8 @@ export async function issueMaterial(
             .where("companyId", "=", companyId)
             .forUpdate()
             .executeTakeFirst();
-          if (!entity) throw new NotFoundError("Tracked entity not found");
+          if (!entity)
+            throw new NotFoundError({ message: "Tracked entity not found" });
           await assertSerialsOffQualityHold(trx, companyId, [scrapEntityId]);
           if (entity.status === "Consumed" || entity.status === "Scrapped") {
             throw new Error("Tracked entity is not in progress");
@@ -33030,9 +37467,10 @@ export async function issueMaterial(
             .where("companyId", "=", companyId)
             .executeTakeFirst();
           if (Number(onHand?.quantity ?? 0) > 0) {
-            throw new InvalidInputError(
-              "The unit is already in stock. Scrap it from inventory instead."
-            );
+            throw new ValidationError({
+              message:
+                "The unit is already in stock. Scrap it from inventory instead."
+            });
           }
           if (
             await isSerialCompleteAtOperation(
@@ -33042,9 +37480,9 @@ export async function issueMaterial(
               entity
             )
           ) {
-            throw new InvalidInputError(
-              "This unit is already complete on this operation"
-            );
+            throw new ValidationError({
+              message: "This unit is already complete on this operation"
+            });
           }
           scrappedEntityAttributes =
             entity.attributes as TrackedEntityAttributes;
@@ -33105,6 +37543,7 @@ export async function issueMaterial(
             })
             .where("id", "=", scrapEntityId)
             .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("Scrapped"))
             .execute();
         }
 
@@ -33161,7 +37600,8 @@ export async function issueMaterial(
                   scrappedEntity?.sourceDocumentReadableId,
                 quantity: replacementUnits,
                 status: "Reserved",
-                attributes: scrappedEntityAttributes as unknown as Json,
+                attributes:
+                  scrappedEntityAttributes as unknown as NonNullable<Json>,
                 itemId: makeMethod.itemId ?? null,
                 expirationDate: scrappedEntity?.expirationDate ?? null,
                 readableId: spawnReadableId,
@@ -33179,7 +37619,7 @@ export async function issueMaterial(
         //    backflush cost + prior operations\' estimated material cost
         //    (jobMaterial per-unit quantity × itemCost.unitCost). Labor and
         //    overhead already absorbed stay in WIP and settle via close-job
-        //    variance (spec decision 6).
+        //    variance.
         let priorUnitMaterialCost = 0;
         const priorOperations = await trx
           .selectFrom("jobOperation")
@@ -33259,7 +37699,7 @@ export async function issueMaterial(
 
           // An empty scrapAccount falls back to the variance account.
           const scrapAccountId = resolveDefaultAccount(
-            accountDefaultsScrapOp.data,
+            accountDefaultsScrapOp,
             "scrapAccount",
             postingStatus
           ).accountId;
@@ -33283,7 +37723,7 @@ export async function issueMaterial(
                 journalId: journalResult.id,
                 accountId:
                   scrapProjectCharge?.accountId ??
-                  accountDefaultsScrapOp.data.workInProgressAccount,
+                  accountDefaultsScrapOp.workInProgressAccount,
                 description:
                   scrapProjectCharge && !scrapProjectCharge.keepsWip
                     ? "Project Material"
@@ -33396,6 +37836,7 @@ export async function issueMaterial(
         jobOperationStepId,
         adjustmentType,
         refuseOverIssue,
+        refuseShort,
         maxQuantityIssued
       } = validatedPayload;
 
@@ -33410,637 +37851,283 @@ export async function issueMaterial(
 
       const { accountDefaults, dimensionMap } =
         await loadConsumeAccountingContext(db, companyId);
+      const postingDate = datetime
+        .today(await getCompanyTimeZone(db, companyId))
+        .toString();
 
-      await db.transaction().execute(async (trx) => {
-        // Provisional before the company's accounting cutover, Posted after it.
-        const postingStatus = await journalPostingStatus(trx, companyId);
-        // The issue modal lists every material of the job, so the material
-        // may belong to another operation.
-        const materialOwner = materialId
-          ? await trx
-              .selectFrom("jobMaterial")
-              .where("id", "=", materialId)
-              .where("companyId", "=", companyId)
-              .select(["jobId", "jobOperationId", "itemId"])
-              .executeTakeFirst()
-          : undefined;
-        if (materialId && !materialOwner) {
-          throw new NotFoundError("Job material not found");
-        }
-        // The lock each operation's completion backflush takes, in id order
-        // so two issues cannot deadlock.
-        const lockedOperations = await trx
-          .selectFrom("jobOperation")
-          .where(
-            "id",
-            "in",
-            pluckUnique(
-              [id, materialOwner?.jobOperationId].filter(
-                (operationId): operationId is string => !!operationId
-              ),
-              (operationId) => operationId
-            )
-          )
-          .where("companyId", "=", companyId)
-          .select(["id", "jobId", "jobMakeMethodId"])
-          .orderBy("id")
-          .forUpdate()
-          .execute();
-        const jobOperation = lockedOperations.find(
-          (operation) => operation.id === id
-        );
-        if (!jobOperation) throw new NotFoundError("Job operation not found");
-        if (materialOwner && materialOwner.jobId !== jobOperation.jobId) {
-          throw new InvalidInputError(
-            "The material is not on this operation's job"
-          );
-        }
-
-        const [job, item] = await Promise.all([
-          trx
-            .selectFrom("job")
-            .where("id", "=", jobOperation?.jobId!)
-            .where("companyId", "=", companyId)
-            .select(["locationId", "jobId", "projectId"])
-            .executeTakeFirst(),
-          trx
-            .selectFrom("item")
-            .where("id", "=", itemId)
-            .where("companyId", "=", companyId)
-            .select([
-              "id",
-              "itemTrackingType",
-              "name",
-              "readableIdWithRevision",
-              "type"
-            ])
-            .executeTakeFirst()
-        ]);
-
-        // The stock stripes this job's demand may draw (Projects Phase 2a).
-        const stripes = await loadDemandStripes(trx, companyId, job?.projectId);
-        // A draw at one bin takes the stripes in order.
-        const untrackedRows = async (
-          rowItemId: string,
-          storageUnitId: string | null | undefined,
-          signedQuantity: number
-        ): Promise<StripeQuantity[]> =>
-          signedQuantity > 0
-            ? [{ stripe: stripes[0] ?? null, quantity: signedQuantity }]
-            : (
-                await drawUntrackedAtBin(trx, {
-                  companyId,
-                  itemId: rowItemId,
-                  locationId: job?.locationId!,
-                  storageUnitId,
-                  stripes,
-                  quantity: -signedQuantity
-                })
-              ).map((draw) => ({ ...draw, quantity: -draw.quantity }));
-        const binRows = async (
-          rowItemId: string,
-          storageUnitId: string | null,
-          signedQuantity: number
-        ) =>
-          (await untrackedRows(rowItemId, storageUnitId, signedQuantity)).map(
-            (row) => ({ ...row, storageUnitId })
-          );
-        const reverseUntrackedIssues = async (
-          rowItemId: string,
-          jobId: string,
-          operationIds: string[],
-          returnQuantity: number
-        ) => {
-          // Net every untracked draw of the item on this job by bin and
-          // stripe. A completion backflush writes no operation (the job's SQL
-          // backflush) or another operation's, so the operation only orders
-          // the sources: its own draws are returned first.
-          const priorDraws = (
-            await trx
-              .selectFrom("itemLedger")
-              .select([
-                "storageUnitId",
-                "projectId",
-                (eb) => eb.fn.sum<number>("quantity").as("balance"),
-                sql<
-                  number | null
-                >`max("entryNumber") filter (where "quantity" < 0)`.as(
-                  "latestDraw"
-                ),
-                sql<
-                  number | null
-                >`max("entryNumber") filter (where "quantity" < 0 and "documentLineId" in (${sql.join(operationIds)}))`.as(
-                  "latestOwnDraw"
-                )
-              ])
-              .where("companyId", "=", companyId)
-              .where("documentType", "=", "Job Consumption")
-              .where("documentId", "=", jobId)
-              .where("itemId", "=", rowItemId)
-              .where("locationId", "=", job?.locationId!)
-              .where("entryType", "=", "Consumption")
-              .where("trackedEntityId", "is", null)
-              .groupBy(["storageUnitId", "projectId"])
-              .execute()
-          ).sort(
-            (a, b) =>
-              Number(b.latestOwnDraw ?? -1) - Number(a.latestOwnDraw ?? -1) ||
-              Number(b.latestDraw ?? -1) - Number(a.latestDraw ?? -1)
-          );
-          let left = round(returnQuantity);
-          const returned: {
-            storageUnitId: string | null;
-            stripe: string | null;
-            quantity: number;
-          }[] = [];
-          for (const draw of priorDraws) {
-            const take = round(
-              Math.min(left, Math.max(0, -Number(draw.balance)))
-            );
-            if (take <= 0) continue;
-            returned.push({
-              storageUnitId: draw.storageUnitId,
-              stripe: draw.projectId ?? null,
-              quantity: take
-            });
-            left = round(left - take);
-            if (left <= 0) break;
-          }
-          if (left > 0) {
-            throw new InvalidInputError(
-              "The issued source quantities do not balance"
-            );
-          }
-          return returned;
-        };
-        // A draw no bin rule decides, net of the rows this call planned.
-        const planBinDraws = async (
-          rowItemId: string,
-          preferredStorageUnitId: string | null,
-          drawQuantity: number
-        ) => {
-          const bins =
-            (
-              await getUntrackedBinStock(trx, {
-                companyId,
-                itemIds: [rowItemId],
-                locationId: job?.locationId!,
-                stripes
-              })
-            ).get(rowItemId) ?? [];
-          const planned = (
-            storageUnitId: string | null,
-            projectId: string | null
-          ) =>
-            itemLedgerInserts
-              .filter(
-                (row) =>
-                  row.itemId === rowItemId &&
-                  (row.storageUnitId ?? null) === storageUnitId &&
-                  (row.projectId ?? null) === projectId
-              )
-              .reduce((sum, row) => sum + Number(row.quantity ?? 0), 0);
-          return planStripedUntrackedDraw({
-            bins: bins.map((bin) => ({
-              ...bin,
-              quantity:
-                bin.quantity + planned(bin.storageUnitId, bin.projectId ?? null)
-            })),
-            stripes,
-            preferredStorageUnitId,
-            quantity: drawQuantity
-          }).map((draw) => ({
-            storageUnitId: draw.storageUnitId,
-            stripe: draw.projectId,
-            quantity: -draw.quantity
-          }));
-        };
-
-        if (!job?.locationId) {
-          throw new InvalidInputError("The job has no location");
-        }
-        // Before the material row: the completion's lock order is operation,
-        // draw, material.
-        await lockUntrackedDraws(trx, {
+      await db.transaction().execute((trx) =>
+        issuePartToOperation(trx, {
+          db,
+          id,
           companyId,
-          locationId: job.locationId,
-          itemIds: pluckUnique(
-            [itemId, materialOwner?.itemId].filter(
-              (drawnItemId): drawnItemId is string => !!drawnItemId
-            ),
-            (drawnItemId) => drawnItemId
-          )
+          userId,
+          itemId,
+          quantity,
+          materialId,
+          materialItemId: refuseOverIssue ? itemId : undefined,
+          jobOperationStepId,
+          adjustmentType,
+          refuseOverIssue,
+          refuseShort,
+          maxQuantityIssued,
+          accountDefaults,
+          dimensionMap,
+          postingDate
+        })
+      );
+      break;
+    }
+    case "resolveMaterialRequest": {
+      const {
+        materialRequestId,
+        storageUnitId,
+        quantity,
+        trackedEntities: lots,
+        companyId,
+        userId
+      } = validatedPayload;
+      // No bin and no lots means "close without delivering": nothing posts,
+      // so nothing to load for posting.
+      if (!storageUnitId && quantity) {
+        throw new ValidationError({
+          message: "Choose the bin to deliver from"
         });
-
-        if (materialId) {
-          // Locked, so two issues of one material never both write
-          // quantityIssued from the same read.
-          const material = await trx
-            .selectFrom("jobMaterial")
-            .where("id", "=", materialId)
-            .where("companyId", "=", companyId)
-            .selectAll()
-            .forUpdate()
-            .executeTakeFirst();
-          if (!material) throw new NotFoundError("Job material not found");
-
-          let storageUnitId: string | null | undefined;
-          // Prioritize material.storageUnitId if available
-          if (material?.storageUnitId) {
-            storageUnitId = material.storageUnitId;
-          } else if (material?.defaultStorageUnit) {
-            // The item's default when it is nettable, else the fullest nettable
-            // bin, as the backflush does.
-            storageUnitId =
-              (await getNettableDefaultStorageUnitId(
-                trx,
-                itemId,
-                job?.locationId!,
-                companyId
-              )) ??
-              (
-                await getStorageUnitWithHighestQuantity(trx, {
-                  companyId,
-                  itemId: itemId,
-                  locationId: job?.locationId!,
-                  stripes
-                })
-              )?.storageUnitId ??
-              null;
-          } else {
-            storageUnitId =
-              (
-                await getStorageUnitWithHighestQuantity(trx, {
-                  companyId,
-                  itemId: itemId,
-                  locationId: job?.locationId!,
-                  stripes
-                })
-              )?.storageUnitId ?? null;
+      }
+      if (lots && (storageUnitId || quantity)) {
+        throw new ValidationError({
+          message: "Deliver from a bin or from scanned lots, not both"
+        });
+      }
+      const companyToday =
+        storageUnitId || lots
+          ? datetime.today(await getCompanyTimeZone(db, companyId))
+          : null;
+      const posting = companyToday
+        ? {
+            ...(await loadConsumeAccountingContext(db, companyId)),
+            postingDate: companyToday.toString()
           }
-
-          // Rounded once here: it drives the ledger rows, the budget
-          // allocation and the quantityIssued write below.
-          const previouslyIssued = Math.max(
-            0,
-            round(material.quantityIssued ?? 0)
-          );
-          if (
-            adjustmentType === "Positive Adjmt." &&
-            round(quantity) > previouslyIssued
-          ) {
-            throw new InvalidInputError(
-              "Cannot unissue more than the material's issued quantity"
-            );
+        : null;
+      // What the request records as delivered, and what a retry must match.
+      const asked = lots
+        ? {
+            storageUnitId: null,
+            quantity: round(lots.reduce((sum, lot) => sum + lot.quantity, 0))
           }
-          // An item scan counts pieces against the requirement it read
-          // before this lock. Another device, or the completion backflush,
-          // may have filled the material since: refuse rather than over-issue.
-          if (refuseOverIssue && adjustmentType === "Negative Adjmt.") {
-            const stillNeeded = round(
-              (material.estimatedQuantity ?? material.quantity ?? 0) -
-                previouslyIssued
-            );
-            const name =
-              item?.readableIdWithRevision ??
-              material.description ??
-              "material";
-            if (stillNeeded <= EPSILON) {
-              throw new InvalidInputError(
-                `This job already has all its ${name}`
-              );
-            }
-            if (round(quantity) - stillNeeded > EPSILON) {
-              throw new InvalidInputError(
-                `This job needs only ${stillNeeded} more ${name}`
-              );
-            }
+        : {
+            storageUnitId: posting ? storageUnitId! : null,
+            quantity: posting ? quantity! : null
+          };
+
+      return db.transaction().execute(async (trx) => {
+        // Locked, so two feeders delivering one request serialize: the
+        // second reads it resolved and posts nothing.
+        const request = await trx
+          .selectFrom("materialRequest")
+          .leftJoin("item", (join) =>
+            join
+              .onRef("item.id", "=", "materialRequest.itemId")
+              .onRef("item.companyId", "=", "materialRequest.companyId")
+          )
+          // The line as it is now: `materialRequestDelivery` decides whether
+          // it still plans this part.
+          .leftJoin("jobMaterial", (join) =>
+            join
+              .onRef("jobMaterial.id", "=", "materialRequest.jobMaterialId")
+              .onRef("jobMaterial.companyId", "=", "materialRequest.companyId")
+          )
+          .where("materialRequest.id", "=", materialRequestId)
+          .where("materialRequest.companyId", "=", companyId)
+          .select([
+            "materialRequest.status",
+            "materialRequest.storageUnitId",
+            "materialRequest.deliveredQuantity",
+            "materialRequest.itemId",
+            "materialRequest.locationId",
+            "materialRequest.jobOperationId",
+            "materialRequest.parentTrackedEntityId",
+            "materialRequest.quantity as requestedQuantity",
+            "jobMaterial.id as lineId",
+            "jobMaterial.itemId as lineItemId",
+            "jobMaterial.methodType as lineMethodType",
+            "item.type as itemType",
+            "item.itemTrackingType"
+          ])
+          .forUpdate("materialRequest")
+          .executeTakeFirst();
+        if (!request)
+          throw new NotFoundError({ message: "Material request not found" });
+        // A second copy of the same delivery posts nothing and answers as the
+        // first did. Any other answer to a resolved request, or one the floor
+        // dismissed or cancelled, is refused: it was not what happened.
+        if (request.status === "Resolved") {
+          if (isSameDelivery(request, asked, { anyBin: !!lots })) {
+            return {
+              success: true,
+              alreadyResolved: true,
+              message: "This request is already resolved"
+            };
           }
-          // A step backflush planned its quantity from an unlocked read: a
-          // completion or another step that issued since has covered part of
-          // it.
-          const consumingQuantity =
-            maxQuantityIssued === undefined
-              ? Number(quantity)
-              : Math.min(
-                  Number(quantity),
-                  Math.max(0, round(maxQuantityIssued) - previouslyIssued)
-                );
-          const quantityToIssue = round(
-            adjustmentType === "Positive Adjmt."
-              ? Number(quantity)
-              : adjustmentType === "Negative Adjmt."
-                ? consumingQuantity
-                : round(Number(quantity)) -
-                  round(Number(material?.quantityIssued)) // set quantity
-          );
-
-          if (material && material.methodType !== "Make to Order") {
-            let remaining = Number(quantityToIssue);
-            if (adjustmentType !== "Positive Adjmt." && remaining > 0) {
-              const budgets = orderOldFirst(
-                await getPickedBudgets(trx, {
-                  material,
-                  locationId: job?.locationId!,
-                  companyId,
-                  opStorageUnitId: await getOperationLinesideBin(trx, {
-                    jobOperationId: material.jobOperationId,
-                    companyId
-                  }),
-                  stripes
-                }),
-                material.itemId
-              );
-              const allocation = allocateAcrossBudgets(
-                remaining,
-                budgets,
-                Number(material.quantity ?? 0)
-              );
-              remaining = allocation.remaining;
-              for (const take of allocation.takes) {
-                if (!take.budget.isInventory) continue;
-                for (const row of splitTakeByBin(take)) {
-                  itemLedgerInserts.push({
-                    entryType: "Consumption",
-                    documentType: "Job Consumption",
-                    documentId: material.jobId,
-                    documentLineId: id,
-                    companyId,
-                    itemId: take.budget.itemId,
-                    locationId: job?.locationId,
-                    storageUnitId: row.storageUnitId,
-                    quantity: -row.quantity,
-                    // The stripe the budget's pick or lineside stock holds.
-                    projectId: take.budget.projectId,
-                    createdBy: userId
-                  });
-                }
-              }
-            }
-            if (item?.itemTrackingType === "Inventory" && remaining !== 0) {
-              const strictSettings =
-                adjustmentType !== "Positive Adjmt." && remaining > 0
-                  ? await getStrictBackflushSettings(
-                      trx,
-                      companyId,
-                      job?.locationId
-                    )
-                  : null;
-              if (strictSettings?.strict) {
-                storageUnitId =
-                  (
-                    await resolvePullFromStorageUnits(trx, companyId, [
-                      material
-                    ])
-                  ).get(material.id) ?? null;
-                await assertBinCovers(trx, {
-                  companyId,
-                  itemId: material.itemId,
-                  locationId: job?.locationId!,
-                  storageUnitId,
-                  quantity: remaining,
-                  plannedRows: itemLedgerInserts,
-                  preventNegative: strictSettings.preventNegative,
-                  jobReadableId: job?.jobId ?? material.jobId
-                });
-              }
-              const rows =
-                adjustmentType === "Positive Adjmt."
-                  ? await reverseUntrackedIssues(
-                      material.itemId,
-                      material.jobId,
-                      pluckUnique(
-                        [id, material.jobOperationId],
-                        (operationId) => operationId
-                      ),
-                      Number(remaining)
-                    )
-                  : !strictSettings?.strict && remaining > 0
-                    ? await planBinDraws(
-                        material.itemId,
-                        material.storageUnitId ??
-                          (material.defaultStorageUnit
-                            ? await getNettableDefaultStorageUnitId(
-                                trx,
-                                material.itemId,
-                                job?.locationId!,
-                                companyId
-                              )
-                            : null),
-                        Number(remaining)
-                      )
-                    : await binRows(
-                        material.itemId,
-                        storageUnitId ?? null,
-                        -Number(remaining)
-                      );
-              for (const row of rows) {
-                itemLedgerInserts.push({
-                  entryType: "Consumption",
-                  documentType: "Job Consumption",
-                  documentId: material.jobId,
-                  documentLineId: id,
-                  companyId,
-                  itemId: material.itemId,
-                  locationId: job?.locationId,
-                  storageUnitId: row.storageUnitId,
-                  quantity: row.quantity,
-                  projectId: row.stripe,
-                  createdBy: userId
-                });
-              }
-            }
-          }
-
-          await trx
-            .updateTable("jobMaterial")
-            .set({
-              // A positive adjustment returns material to inventory, so it
-              // reduces quantityIssued — otherwise the backflush cap sees
-              // returned material as still issued.
-              quantityIssued: round(
-                round(Number(material?.quantityIssued) ?? 0) +
-                  (adjustmentType === "Positive Adjmt."
-                    ? -quantityToIssue
-                    : quantityToIssue)
-              )
-            })
-            .where("id", "=", materialId)
-            .where("companyId", "=", companyId)
-            .execute();
-
-          if (itemLedgerInserts.length > 0) {
-            await trx
-              .insertInto("itemLedger")
-              .values(itemLedgerInserts)
-              .execute();
-
-            // Update pickMethod defaultStorageUnitId if needed for each inserted ledger
-            await updatePickMethodDefaultStorageUnits(
-              trx,
-              itemLedgerInserts,
-              companyId,
-              userId
-            );
-          }
-        } else {
-          let storageUnitId: string | null | undefined;
-          if (item?.itemTrackingType === "Inventory") {
-            const defaultStorageUnitId = await getNettableDefaultStorageUnitId(
-              trx,
-              itemId,
-              job?.locationId!,
-              companyId
-            );
-            const rows =
-              adjustmentType === "Positive Adjmt."
-                ? await reverseUntrackedIssues(
-                    itemId!,
-                    jobOperation.jobId,
-                    [id],
-                    Number(quantity)
-                  )
-                : Number(quantity) > 0
-                  ? await planBinDraws(
-                      itemId!,
-                      defaultStorageUnitId,
-                      Number(quantity)
-                    )
-                  : await binRows(
-                      itemId!,
-                      defaultStorageUnitId ??
-                        (
-                          await getStorageUnitWithHighestQuantity(trx, {
-                            companyId,
-                            itemId: itemId,
-                            locationId: job?.locationId!,
-                            stripes
-                          })
-                        )?.storageUnitId ??
-                        null,
-                      -Number(quantity)
-                    );
-            storageUnitId = rows[0]?.storageUnitId ?? null;
-
-            for (const row of rows) {
-              itemLedgerInserts.push({
-                entryType: "Consumption",
-                documentType: "Job Consumption",
-                documentId: jobOperation?.jobId,
-                documentLineId: id,
-                companyId,
-                itemId: itemId!,
-                quantity: row.quantity,
-                locationId: job?.locationId,
-                storageUnitId: row.storageUnitId,
-                projectId: row.stripe,
-                createdBy: userId
-              });
-            }
-          }
-
-          const itemCost = await trx
-            .selectFrom("itemCost")
-            .where("itemId", "=", itemId!)
-            .select("unitCost")
-            .executeTakeFirst();
-
-          const newJobMaterial = await trx
-            .insertInto("jobMaterial")
-            .values({
-              companyId,
-              createdBy: userId,
-              description: item?.name ?? "",
-              estimatedQuantity: 0,
-              itemId: itemId!,
-              itemType: item?.type ?? "Part",
-              jobId: jobOperation?.jobId!,
-              jobMakeMethodId: jobOperation?.jobMakeMethodId!,
-              jobOperationId: id,
-              storageUnitId: storageUnitId ?? undefined,
-              methodType: "Pull from Inventory",
-              quantity: 0,
-              quantityIssued: round(Number(quantity ?? 0)),
-              unitCost: itemCost?.unitCost ?? 0
-            })
-            .returning("id")
-            .executeTakeFirst();
-
-          // Scope this unplanned part to the step it was issued on (assembly
-          // view), so it shows on that step rather than as a General material.
-          if (jobOperationStepId && newJobMaterial?.id) {
-            await trx
-              .insertInto("jobMaterialStep")
-              .values({
-                jobMaterialId: newJobMaterial.id,
-                jobOperationStepId
-              })
-              .onConflict((oc) => oc.doNothing())
-              .execute();
-          }
-
-          if (itemLedgerInserts.length > 0) {
-            await trx
-              .insertInto("itemLedger")
-              .values(itemLedgerInserts)
-              .execute();
-
-            // Update pickMethod defaultStorageUnitId if needed for each inserted ledger
-            await updatePickMethodDefaultStorageUnits(
-              trx,
-              itemLedgerInserts,
-              companyId,
-              userId
-            );
-          }
-        }
-
-        if (itemLedgerInserts.length > 0) {
-          const jobOperation = await trx
-            .selectFrom("jobOperation")
-            .where("id", "=", id)
-            .select(["jobId"])
-            .executeTakeFirst();
-
-          const jobRecord = jobOperation?.jobId
-            ? await trx
-                .selectFrom("job")
-                .where("id", "=", jobOperation.jobId)
-                .select(["itemId", "locationId"])
-                .executeTakeFirst()
-            : null;
-
-          const projectCharge = await loadJobProjectCharge(
-            trx,
-            companyId,
-            jobOperation?.jobId!
-          );
-          await createMaterialWipEntries(trx, {
-            consumptionLedgers: itemLedgerInserts.map((l) => ({
-              itemId: l.itemId as string,
-              quantity: Number(l.quantity),
-              trackedEntityId: l.trackedEntityId,
-              projectId: l.projectId ?? null
-            })),
-            jobId: jobOperation?.jobId!,
-            operationId: id,
-            description: "Manual Material Issue",
-            wipAccount:
-              projectCharge?.accountId ?? accountDefaults.workInProgressAccount,
-            projectCharge,
-            rawMaterialsAccount: accountDefaults.rawMaterialsAccount,
-            finishedGoodsAccount: accountDefaults.finishedGoodsAccount,
-            dimensionMap,
-
-            jobLocationId: jobRecord?.locationId ?? null,
-            db,
-            companyId,
-            userId,
-            postingStatus
+          throw new ConflictError({
+            message: "This request was already resolved another way"
           });
         }
+        // `from(to)` admits `to` itself; a delivery starts only from Open.
+        const resolvable = materialRequestStatus.from("Resolved", ["Open"]);
+        if (!resolvable.includes(request.status)) {
+          throw new MoveRefusedError(
+            materialRequestStatus.refusal(request.status, "Resolved")
+          );
+        }
+
+        const delivery = materialRequestDelivery({
+          item:
+            request.itemId && request.itemType && request.itemTrackingType
+              ? {
+                  id: request.itemId,
+                  type: request.itemType,
+                  itemTrackingType: request.itemTrackingType
+                }
+              : null,
+          line:
+            request.lineItemId && request.lineMethodType
+              ? {
+                  itemId: request.lineItemId,
+                  methodType: request.lineMethodType
+                }
+              : null,
+          hasUnit: !!request.parentTrackedEntityId
+        });
+
+        let recorded = asked;
+        let warning: string | undefined;
+        if (posting && lots) {
+          if (delivery === "close") {
+            throw new ValidationError({
+              message: "This request names no part to deliver"
+            });
+          }
+          if (delivery === "bring") {
+            throw new ValidationError({ message: bringRefusal(request) });
+          }
+          if (request.itemTrackingType === "Inventory") {
+            throw new ValidationError({
+              message: "Choose a bin and a quantity for this part"
+            });
+          }
+          const delivered = await deliverMaterialRequestLots(trx, {
+            db,
+            request: {
+              itemId: request.itemId!,
+              itemTrackingType: request.itemTrackingType!,
+              locationId: request.locationId,
+              jobOperationId: request.jobOperationId,
+              parentTrackedEntityId: request.parentTrackedEntityId!,
+              requestedQuantity: request.requestedQuantity,
+              lineId: delivery === "issue" ? request.lineId : null
+            },
+            lots,
+            companyId,
+            userId,
+            companyToday: companyToday!,
+            accountDefaults: posting.accountDefaults,
+            dimensionMap: posting.dimensionMap
+          });
+          recorded = { ...asked, storageUnitId: delivered.storageUnitId };
+          warning = delivered.warning;
+        } else if (posting) {
+          if (delivery === "close") {
+            throw new ValidationError({
+              message: "This request names no part to deliver"
+            });
+          }
+          if (delivery === "bring") {
+            throw new ValidationError({ message: bringRefusal(request) });
+          }
+          if (request.itemTrackingType !== "Inventory") {
+            throw new ValidationError({
+              message: "Scan the serial or batch numbers you deliver"
+            });
+          }
+          if (!quantity) {
+            throw new ValidationError({
+              message: "Choose the quantity to deliver"
+            });
+          }
+          if (!request.jobOperationId) {
+            throw new ValidationError({
+              message: "The request has no operation to issue to"
+            });
+          }
+          // Checked before the draw, so a bin is refused by what it is rather
+          // than by an empty stock count. Only a warehouse bin is delivered
+          // from, as `get_material_request_bins` lists them: not a station's
+          // lineside bin, nor stock that does not count (inspection hold).
+          const bin = await trx
+            .selectFrom("storageUnit")
+            .where("id", "=", storageUnitId!)
+            .where("companyId", "=", companyId)
+            .select([
+              "locationId",
+              "active",
+              "effectiveNettable",
+              sql<
+                string | null
+              >`get_effective_work_center_id(${sql.ref("id")})`.as(
+                "workCenterId"
+              )
+            ])
+            .executeTakeFirst();
+          const binRefusal = deliveryBinRefusal(bin, request.locationId);
+          if (binRefusal) throw new ValidationError({ message: binRefusal });
+          await issuePartToOperation(trx, {
+            db,
+            id: request.jobOperationId,
+            companyId,
+            userId,
+            itemId: request.itemId!,
+            quantity,
+            materialId: delivery === "issue" ? request.lineId : null,
+            adjustmentType: "Negative Adjmt.",
+            fromStorageUnitId: storageUnitId,
+            materialItemId:
+              delivery === "issue" ? (request.itemId ?? undefined) : undefined,
+            ...posting
+          });
+        }
+
+        const now = datetime.timestamp();
+        const resolved = await trx
+          .updateTable("materialRequest")
+          .set({
+            status: "Resolved",
+            resolvedBy: userId,
+            resolvedAt: now,
+            storageUnitId: recorded.storageUnitId,
+            deliveredQuantity: recorded.quantity,
+            updatedBy: userId,
+            updatedAt: now
+          })
+          .where("id", "=", materialRequestId)
+          .where("companyId", "=", companyId)
+          .where("status", "in", resolvable)
+          .returning("id")
+          .executeTakeFirst();
+        if (!resolved) {
+          throw new MoveRefusedError(
+            materialRequestStatus.refusal(request.status, "Resolved")
+          );
+        }
+        const message = !posting
+          ? "Request closed"
+          : delivery === "extra"
+            ? "Delivered, and added to the job as an extra part"
+            : "Delivered";
+        return {
+          success: true,
+          message: warning ? `${message}. ${warning}` : message
+        };
       });
-      break;
     }
     case "scrapJobPart": {
       const {
@@ -34075,7 +38162,8 @@ export async function issueMaterial(
         getScrappableParts(db, { companyId, jobOperationId }),
         loadScrapAccountingContext(db, companyId)
       ]);
-      if (!operation) throw new NotFoundError("Job operation not found");
+      if (!operation)
+        throw new NotFoundError({ message: "Job operation not found" });
 
       // Each line against what the operation lists: an untracked part by
       // item, a tracked one by the serial or batch that was used.
@@ -34085,54 +38173,95 @@ export async function issueMaterial(
         itemId: string,
         trackedEntityId: string | null
       ) => `${materialId}:${itemId}:${trackedEntityId ?? ""}`;
+      // A part comes off the shelf only when its item says the operator may
+      // get it, and only if untracked or a batch used on the unit: the water
+      // spider brings a serial, or a part of a kit, to be scanned in.
+      const refuseShelf = (
+        readableId: string,
+        unit: Parameters<typeof shelfReplacementAllowed>[0]
+      ) => {
+        if (replacement !== "Shelf" || shelfReplacementAllowed(unit)) return;
+        throw new ValidationError({
+          message: !unit.operatorPicksScrapReplacement
+            ? `${readableId} is not set to come off the shelf: ask the water spider`
+            : "Ask the water spider for a serial or a part of a kit: it is scanned in at the station"
+        });
+      };
       const lines = validatedPayload.lines.map((line) => {
         const material = materialById.get(line.materialId);
         const quantity = round(line.quantity);
         if (quantity <= 0) {
-          throw new InvalidInputError("Scrap a quantity above zero");
+          throw new ValidationError({
+            message: "Scrap a quantity above zero"
+          });
         }
         if ("trackedEntityId" in line) {
           const entity = material?.tracked.find(
             (e) => e.trackedEntityId === line.trackedEntityId
           );
           if (!entity) {
-            throw new InvalidInputError(
-              "This serial or batch was not used at this operation"
-            );
+            throw new ValidationError({
+              message: "This serial or batch was not used at this operation"
+            });
           }
           if (
             quantity > round(entity.quantity) ||
             (entity.trackingType === "Serial" &&
               !isFullDraw(entity.quantity, quantity))
           ) {
-            throw new InvalidInputError(
-              `${entity.readableId} holds ${entity.quantity}`
-            );
+            throw new ValidationError({
+              message: `${entity.readableId} holds ${entity.quantity}`
+            });
+          }
+          refuseShelf(entity.itemReadableId, entity);
+          // The batch taken off the shelf is named, so its bin is known.
+          const replacementId = line.replacementTrackedEntityId ?? null;
+          if ((replacement === "Shelf") !== (replacementId !== null)) {
+            throw new ValidationError({
+              message:
+                replacement === "Shelf"
+                  ? `Scan the ${entity.itemReadableId} batch you took off the shelf`
+                  : "Only a batch taken off the shelf is named as the replacement"
+            });
+          }
+          if (
+            replacementId === entity.trackedEntityId ||
+            !entity.parentEntityId
+          ) {
+            throw new ValidationError({
+              message: `Scan another ${entity.itemReadableId} batch from the shelf`
+            });
           }
           return {
             materialId: line.materialId,
             itemId: entity.itemId,
             quantity,
-            entity
+            entity,
+            replacementId
           };
         }
-        if (!material?.parts.some((p) => p.itemId === line.itemId)) {
-          throw new InvalidInputError(
-            "This part cannot be scrapped at this operation"
-          );
+        const part = material?.parts.find((p) => p.itemId === line.itemId);
+        if (!part) {
+          throw new ValidationError({
+            message: "This part cannot be scrapped at this operation"
+          });
         }
+        refuseShelf(part.readableId, part);
         return {
           materialId: line.materialId,
           itemId: line.itemId,
           quantity,
-          entity: null
+          entity: null,
+          replacementId: null
         };
       });
       const keys = lines.map((l) =>
         lineKey(l.materialId, l.itemId, l.entity?.trackedEntityId ?? null)
       );
       if (new Set(keys).size !== keys.length) {
-        throw new InvalidInputError("Each part can be listed once");
+        throw new ValidationError({
+          message: "Each part can be listed once"
+        });
       }
       const lineByKey = new Map(lines.map((l, i) => [keys[i], l]));
       // A used part's cost is relieved from WIP, which a finished job has
@@ -34141,11 +38270,21 @@ export async function issueMaterial(
         lines.some((line) => line.entity) &&
         ["Completed", "Closed", "Cancelled"].includes(operation.jobStatus ?? "")
       ) {
-        throw new InvalidInputError(
-          "This job is finished: its used parts can no longer be scrapped"
-        );
+        throw new ValidationError({
+          message:
+            "This job is finished: its used parts can no longer be scrapped"
+        });
       }
       const itemIds = [...new Set(lines.map((line) => line.itemId))];
+      // Batches taken off the shelf are issued as the Issue dialog does.
+      const consumeContext = lines.some((line) => line.replacementId)
+        ? await Promise.all([
+            getCompanyTimeZone(db, companyId).then((zone) =>
+              datetime.today(zone)
+            ),
+            loadConsumeAccountingContext(db, companyId)
+          ])
+        : null;
 
       await db.transaction().execute(async (trx) => {
         await assertPostingStatusUnchanged(
@@ -34216,9 +38355,11 @@ export async function issueMaterial(
         ]);
         const itemById = new Map(items.map((item) => [item.id, item]));
         const costByItem = new Map(itemCosts.map((c) => [c.itemId, c]));
-        const projectCharge = lines.some((line) => line.entity)
-          ? await loadJobProjectCharge(trx, companyId, operation.jobId)
-          : null;
+        // Relieving WIP to scrap charges the job's project when it has one.
+        const projectCharge =
+          replacement === "Water Spider" || lines.some((line) => line.entity)
+            ? await loadJobProjectCharge(trx, companyId, operation.jobId)
+            : null;
         const wipAccounting = {
           postingStatus: scrapAccounting.postingStatus,
           accountingPeriodId: scrapAccounting.accountingPeriodId,
@@ -34229,11 +38370,56 @@ export async function issueMaterial(
           dimensionMap: scrapAccounting.dimensionMap,
           projectCharge
         };
-        // Replacements for the water spider, one request per part.
+        // Replacements for the water spider, one request per material line
+        // and part.
+        const requestKey = (jobMaterialId: string | null, itemId: string) =>
+          `${jobMaterialId ?? ""}:${itemId}`;
         const toRequest = new Map<
           string,
-          { quantity: number; scrapIds: string[] }
+          {
+            itemId: string;
+            jobMaterialId: string | null;
+            quantity: number;
+            scrapIds: string[];
+          }
         >();
+
+        // What a water spider's scrap reopens: the issued quantity of each
+        // untracked line it names, read under one lock taken in id order, so
+        // two scraps of the same lines cannot deadlock. A part inside a kit
+        // was consumed with the kit, so its line is not reopened.
+        const reopened = new Map<string, number>();
+        const reopenIds =
+          replacement === "Water Spider"
+            ? [
+                ...new Set(
+                  lines
+                    .filter(
+                      (line) =>
+                        !line.entity &&
+                        !materialById.get(line.materialId)?.isKit
+                    )
+                    .map((line) => line.materialId)
+                )
+              ]
+            : [];
+        const issuedLeft = new Map(
+          reopenIds.length === 0
+            ? []
+            : (
+                await trx
+                  .selectFrom("jobMaterial")
+                  .select(["id", "quantityIssued"])
+                  .where("id", "in", reopenIds)
+                  .where("companyId", "=", companyId)
+                  .orderBy("id")
+                  .forUpdate()
+                  .execute()
+              ).map((material) => [
+                material.id,
+                Math.max(0, round(Number(material.quantityIssued ?? 0)))
+              ])
+        );
 
         for (const scrap of scraps) {
           const line = lineByKey.get(
@@ -34242,6 +38428,23 @@ export async function issueMaterial(
           const { itemId, quantity } = line;
           const item = itemById.get(itemId)!;
           const itemCost = costByItem.get(itemId);
+          // A tracked part counted out of a kit, not named by its serial or
+          // batch: none of them was recorded in the kit.
+          const countedTracked =
+            !line.entity &&
+            (item.itemTrackingType === "Serial" ||
+              item.itemTrackingType === "Batch");
+          if (
+            countedTracked &&
+            item.itemTrackingType === "Serial" &&
+            !Number.isInteger(quantity)
+          ) {
+            throw new ValidationError({
+              message: `${item.readableIdWithRevision ?? "A serial part"} is scrapped in whole units`
+            });
+          }
+          // The untracked parts still to write off from the shelf.
+          let fromShelf = line.entity ? 0 : quantity;
 
           if (line.entity) {
             await scrapConsumedEntity(trx, {
@@ -34259,9 +38462,75 @@ export async function issueMaterial(
               operation,
               accounting: wipAccounting
             });
+            if (line.replacementId && consumeContext) {
+              await issueShelfReplacement(trx, {
+                db,
+                companyId,
+                userId,
+                materialId: line.materialId,
+                entity: line.entity,
+                replacementId: line.replacementId,
+                quantity,
+                locationId: operation.locationId,
+                companyToday: consumeContext[0],
+                postingStatus: scrapAccounting.postingStatus,
+                ...consumeContext[1]
+              });
+            }
           } else {
-            // The bad parts go to scrap and good ones come off the shelf, so
-            // the material stays whole: a scrap from the shelf bin.
+            // A water spider's replacement is issued when its request
+            // resolves, so a bad part that was already consumed is relieved
+            // from WIP to scrap and its requirement reopens. A part inside a
+            // kit was consumed with the kit: its replacement issues as its
+            // own line.
+            if (replacement === "Water Spider") {
+              let consumed = quantity;
+              const left = issuedLeft.get(line.materialId);
+              if (left !== undefined) {
+                consumed = round(Math.min(quantity, left));
+                issuedLeft.set(line.materialId, round(left - consumed));
+                reopened.set(
+                  line.materialId,
+                  round((reopened.get(line.materialId) ?? 0) + consumed)
+                );
+              }
+              if (consumed > 0) {
+                await relieveConsumedToScrap(trx, {
+                  companyId,
+                  userId,
+                  jobId: operation.jobId,
+                  locationId: operation.locationId,
+                  itemId,
+                  itemReadableId: item.readableIdWithRevision ?? "",
+                  itemPostingGroupId: itemCost?.itemPostingGroupId ?? null,
+                  unitCost: Number(itemCost?.unitCost ?? 0),
+                  quantity: consumed,
+                  scrapReasonId,
+                  workCenterId: operation.workCenterId,
+                  lineReference: `scrapJobPart:${scrap.id}`,
+                  accounting: wipAccounting
+                });
+              }
+              fromShelf = round(quantity - consumed);
+            }
+            // Its request names no unit, so the water spider only brings it:
+            // the job needs it scanned in, as for a part inside a kit serial.
+            if (countedTracked) {
+              await requireReplacementPart(trx, {
+                companyId,
+                userId,
+                jobOperationId,
+                operation,
+                item,
+                quantity,
+                unitCost: Number(itemCost?.unitCost ?? 0)
+              });
+            }
+          }
+          // The bad parts not yet issued go to scrap and good ones come off
+          // the shelf, so the material stays whole: a scrap from the shelf
+          // bin.
+          if (fromShelf > 0) {
             const storageUnitId =
               (await getNettableDefaultStorageUnitId(
                 trx,
@@ -34284,7 +38553,7 @@ export async function issueMaterial(
               locationId: operation.locationId,
               storageUnitId,
               stripes,
-              quantity
+              quantity: fromShelf
             });
 
             for (const draw of draws) {
@@ -34350,35 +38619,88 @@ export async function issueMaterial(
           }
 
           if (replacement === "Water Spider") {
-            const pending = toRequest.get(itemId) ?? {
+            const jobMaterialId =
+              line.entity || materialById.get(line.materialId)?.isKit
+                ? null
+                : line.materialId;
+            const key = requestKey(jobMaterialId, itemId);
+            const pending = toRequest.get(key) ?? {
+              itemId,
+              jobMaterialId,
               quantity: 0,
               scrapIds: []
             };
             pending.quantity = round(pending.quantity + quantity);
             pending.scrapIds.push(scrap.id);
-            toRequest.set(itemId, pending);
+            toRequest.set(key, pending);
           }
         }
 
-        for (const [itemId, pending] of toRequest) {
-          const request = await trx
+        // Every reopened line in one write, relative to what it holds now.
+        const reopenedLines = [...reopened].filter(([, n]) => n > 0);
+        if (reopenedLines.length > 0) {
+          await trx
+            .updateTable("jobMaterial")
+            .set((eb) => ({
+              quantityIssued: sql<number>`greatest(0, ${eb.ref("quantityIssued")} - CASE "id" ${sql.join(
+                reopenedLines.map(
+                  ([id, n]) => sql`WHEN ${id} THEN ${n}::numeric`
+                ),
+                sql` `
+              )} END)`
+            }))
+            .where(
+              "id",
+              "in",
+              reopenedLines.map(([id]) => id)
+            )
+            .where("companyId", "=", companyId)
+            .execute();
+        }
+
+        if (toRequest.size > 0) {
+          const requests = await trx
             .insertInto("materialRequest")
-            .values({
-              companyId,
-              // The station's line feed, as createMaterialRequest files it.
-              locationId: operation.requestLocationId,
-              workCenterId: operation.workCenterId,
-              jobOperationId,
-              itemId,
-              note: `${pending.quantity} to replace scrap`,
-              createdBy: userId
-            })
-            .returning(["id"])
-            .executeTakeFirstOrThrow();
+            .values(
+              [...toRequest.values()].map((pending) => ({
+                companyId,
+                // The station's line feed, as createMaterialRequest files it.
+                locationId: operation.requestLocationId,
+                workCenterId: operation.workCenterId,
+                jobOperationId,
+                itemId: pending.itemId,
+                jobMaterialId: pending.jobMaterialId,
+                quantity: pending.quantity,
+                note: "To replace scrap",
+                createdBy: userId
+              }))
+            )
+            .returning(["id", "jobMaterialId", "itemId"])
+            .execute();
+          // Each scrap points at the request that replaces it.
+          const links = requests.flatMap((request) => {
+            const pending = toRequest.get(
+              requestKey(request.jobMaterialId, request.itemId ?? "")
+            );
+            // Every row came from toRequest; a miss would leave its scraps
+            // unlinked, so the whole scrap rolls back instead.
+            if (!pending) {
+              throw new Error("A replacement request matches no scrapped part");
+            }
+            return pending.scrapIds.map(
+              (scrapId) => sql`WHEN ${scrapId} THEN ${request.id}`
+            );
+          });
           await trx
             .updateTable("jobMaterialScrap")
-            .set({ materialRequestId: request.id })
-            .where("id", "in", pending.scrapIds)
+            .set({
+              materialRequestId: sql<string>`CASE "id" ${sql.join(links, sql` `)} END`
+            })
+            .where(
+              "id",
+              "in",
+              [...toRequest.values()].flatMap((pending) => pending.scrapIds)
+            )
             .where("companyId", "=", companyId)
             .execute();
         }
@@ -34393,6 +38715,7 @@ export async function issueMaterial(
         parentTrackedEntityId,
         scrapReasonId,
         makeReplacement,
+        expectedQuantity,
         companyId,
         userId
       } = validatedPayload;
@@ -34419,11 +38742,11 @@ export async function issueMaterial(
       ]);
 
       if (!trackedEntity.data) {
-        throw new NotFoundError("Tracked entity not found");
+        throw new NotFoundError({ message: "Tracked entity not found" });
       }
 
       if (!jobMaterial.data) {
-        throw new NotFoundError("Job material not found");
+        throw new NotFoundError({ message: "Job material not found" });
       }
       if (trackedEntity.data.status === "Scrapped") {
         throw new Error("Tracked entity has already been scrapped");
@@ -34445,7 +38768,25 @@ export async function issueMaterial(
         await assertPostingStatusUnchanged(trx, companyId, postingStatusScrap);
         const entity = trackedEntity.data!;
         const material = jobMaterial.data!;
-        const quantity = Number(entity.quantity);
+        let quantity = Number(entity.quantity);
+        // A scrap an approval valued scraps only that quantity: the entity is
+        // re-read under its lock, so a write since the approval cannot raise it.
+        if (expectedQuantity !== undefined) {
+          const locked = await trx
+            .selectFrom("trackedEntity")
+            .select("quantity")
+            .where("id", "=", trackedEntityId)
+            .where("companyId", "=", companyId)
+            .forUpdate()
+            .executeTakeFirst();
+          if (!locked || !equals(Number(locked.quantity), expectedQuantity)) {
+            throw new ConflictError({
+              message:
+                "The quantity of this part changed since the scrap was approved. Scrap it again so an approver can approve the new quantity."
+            });
+          }
+          quantity = expectedQuantity;
+        }
 
         const job = await trx
           .selectFrom("job")
@@ -34513,6 +38854,7 @@ export async function issueMaterial(
           })
           .where("id", "=", trackedEntityId)
           .where("companyId", "=", companyId)
+          .where("status", "in", trackedEntityStatus.from("Scrapped"))
           .execute();
 
         const consumedItemId = entity.sourceDocumentId ?? material.itemId!;
@@ -34629,7 +38971,7 @@ export async function issueMaterial(
         } else {
           // CONSUMED → the material cost was moved into WIP at consumption.
           // Relieve it to scrap (Dr scrapAccount / Cr WIP at the item's unit
-          // cost — materials-only, spec decision 6) and reopen the material
+          // cost — materials only) and reopen the material
           // requirement so a replacement can be issued.
           await relieveConsumedToScrap(trx, {
             companyId,
@@ -34781,6 +39123,7 @@ export async function issueMaterial(
         overrideReason,
         travelerScan,
         allowOverIssue,
+        refuseOvershoot,
         companyId,
         userId
       } = validatedPayload;
@@ -34827,6 +39170,7 @@ export async function issueMaterial(
           overrideReason,
           travelerScan,
           refuseOverIssue: !travelerScan && !allowOverIssue,
+          refuseOvershoot,
           companyId,
           userId,
           companyToday,
@@ -34840,6 +39184,31 @@ export async function issueMaterial(
         success: true,
         splitEntities: result.splitEntities,
         warning: result.warning
+      };
+    }
+    case "trackedEntityToNewUnit": {
+      const { jobOperationId, materialId, trackedEntityId, companyId, userId } =
+        validatedPayload;
+
+      const [timeZone, accounting] = await Promise.all([
+        getCompanyTimeZone(db, companyId),
+        loadConsumeAccountingContext(db, companyId)
+      ]);
+      const started = await startTrackedEntityUnit(db, {
+        companyId,
+        userId,
+        jobOperationId,
+        materialId,
+        trackedEntityId,
+        companyToday: datetime.today(timeZone),
+        accounting
+      });
+
+      return {
+        success: true,
+        trackedEntityId: started.trackedEntityId,
+        readableId: started.readableId,
+        warning: started.warning
       };
     }
     case "trackedEntitiesToBatch": {
@@ -34890,7 +39259,7 @@ export async function issueMaterial(
           .where("companyId", "=", companyId)
           .executeTakeFirst();
         if (!batch) {
-          throw new NotFoundError("Batch not found");
+          throw new NotFoundError({ message: "Batch not found" });
         }
         if (batch.status === "Completed") {
           throw new Error("Batch is already completed");
@@ -35123,7 +39492,7 @@ export async function issueMaterial(
           .execute();
 
         if (parents.length !== trackedEntityIds.length) {
-          throw new NotFoundError("Tracked entities not found");
+          throw new NotFoundError({ message: "Tracked entities not found" });
         }
 
         // Order by the caller's list, not the DB's row order: the builder
@@ -35132,7 +39501,10 @@ export async function issueMaterial(
         const parentById = new Map(parents.map((p) => [p.id, p]));
         const orderedParents = trackedEntityIds.map((id) => {
           const row = parentById.get(id);
-          if (!row) throw new NotFoundError("Tracked entities not found");
+          if (!row)
+            throw new NotFoundError({
+              message: "Tracked entities not found"
+            });
           return row;
         });
 
@@ -35159,9 +39531,10 @@ export async function issueMaterial(
           )
         );
         if (parentStripes.size > 1) {
-          throw new InvalidInputError(
-            "These lots belong to different stock owners and cannot be merged. Transfer them to one owner first."
-          );
+          throw new ValidationError({
+            message:
+              "These lots belong to different stock owners and cannot be merged. Transfer them to one owner first."
+          });
         }
         const mergeStripe: StockStripe =
           parentStripes.values().next().value ?? null;
@@ -35222,7 +39595,8 @@ export async function issueMaterial(
             sourceDocument: records.mergedEntityInsert.sourceDocument as string,
             sourceDocumentId: records.mergedEntityInsert
               .sourceDocumentId as string,
-            attributes: records.mergedEntityInsert.attributes as Json
+            attributes: records.mergedEntityInsert
+              .attributes as NonNullable<Json>
           })
           .execute();
 
@@ -35230,7 +39604,7 @@ export async function issueMaterial(
           .insertInto("trackedActivity")
           .values({
             ...records.activityInsert,
-            attributes: records.activityInsert.attributes as Json
+            attributes: records.activityInsert.attributes as NonNullable<Json>
           })
           .execute();
 
@@ -35262,7 +39636,8 @@ export async function issueMaterial(
           records.parentUpdates.map((update) => ({
             id: update.id,
             data: { status: update.status }
-          }))
+          })),
+          trackedEntityStatus
         );
 
         return {
@@ -35293,62 +39668,74 @@ export async function issueMaterial(
         accountDefaults: accountDefaultsUnconsume,
         dimensionMap: dimensionMapUnconsume
       } = await loadConsumeAccountingContext(db, companyId);
+      const postingDate = datetime
+        .today(await getCompanyTimeZone(db, companyId))
+        .toString();
 
       await db.transaction().execute(async (trx) => {
         // Provisional before the company's accounting cutover, Posted after it.
         const postingStatus = await journalPostingStatus(trx, companyId);
-        const trackedEntities = await trx
-          .selectFrom("trackedEntity")
-          .where(
-            "id",
-            "in",
-            children.map((child) => child.trackedEntityId)
-          )
-          .where("companyId", "=", companyId)
-          .selectAll()
-          .execute();
-
-        // Newest first: a unit returns to the bin of its latest consumption.
-        const itemLedgers = await trx
-          .selectFrom("itemLedger")
-          .where("trackedEntityId", "in", [
-            ...children.map((child) => child.trackedEntityId)
-          ])
-          .where("companyId", "=", companyId)
-          .orderBy("createdAt", "desc")
-          .selectAll()
-          .execute();
-
-        if (trackedEntities.length !== children.length) {
-          throw new NotFoundError("Tracked entities not found");
-        }
-
-        if (trackedEntities.some((entity) => entity.status !== "Consumed")) {
-          throw new Error(
-            "Tracked entities must be in Consumed status to unconsume"
-          );
-        }
-
+        const childIds = children.map((child) => child.trackedEntityId);
         const jobMaterial = await trx
           .selectFrom("jobMaterial")
           .where("id", "=", materialId)
           .where("companyId", "=", companyId)
           .selectAll()
           .executeTakeFirst();
-        if (!jobMaterial) throw new NotFoundError("Job material not found");
+        if (!jobMaterial)
+          throw new NotFoundError({ message: "Job material not found" });
+        // Before the parts, as a correction takes them, and held to the end:
+        // a close must not write WIP off under this return.
+        const job = await trx
+          .selectFrom("job")
+          .select(["id", "locationId", "status"])
+          .where("id", "=", jobMaterial.jobId)
+          .where("companyId", "=", companyId)
+          .forUpdate()
+          .executeTakeFirst();
+
+        // Locked before the status is read (id order, as an issue takes
+        // them): two give-backs of one part must not both return it.
+        const trackedEntities = await trx
+          .selectFrom("trackedEntity")
+          .where("id", "in", childIds)
+          .where("companyId", "=", companyId)
+          .selectAll()
+          .orderBy("id")
+          .forUpdate()
+          .execute();
+
+        // Newest first: a unit returns to the bin of its latest consumption.
+        const itemLedgers = await trx
+          .selectFrom("itemLedger")
+          .where("trackedEntityId", "in", childIds)
+          .where("companyId", "=", companyId)
+          .orderBy("createdAt", "desc")
+          .selectAll()
+          .execute();
+
+        if (trackedEntities.length !== children.length) {
+          throw new NotFoundError({ message: "Tracked entities not found" });
+        }
+
+        if (trackedEntities.some((entity) => entity.status !== "Consumed")) {
+          throw new ConflictError({
+            message: "Tracked entities must be in Consumed status to unconsume"
+          });
+        }
+
+        await assertConsumedOnMaterial(trx, {
+          companyId,
+          materialId,
+          parentTrackedEntityId,
+          trackedEntities
+        });
 
         // Get item details
         const item = await trx
           .selectFrom("item")
           .where("id", "=", jobMaterial?.itemId!)
           .select(["readableIdWithRevision"])
-          .executeTakeFirst();
-
-        // Get job location
-        const job = await trx
-          .selectFrom("job")
-          .select(["id", "locationId"])
-          .where("id", "=", jobMaterial?.jobId!)
           .executeTakeFirst();
 
         // Get parent tracked entity details
@@ -35366,7 +39753,9 @@ export async function issueMaterial(
           .executeTakeFirst();
 
         if (!parentTrackedEntity) {
-          throw new NotFoundError("Parent tracked entity not found");
+          throw new NotFoundError({
+            message: "Parent tracked entity not found"
+          });
         }
 
         // Create tracked activity for unconsume
@@ -35401,31 +39790,21 @@ export async function issueMaterial(
           })
           .execute();
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
         const trackedActivityOutputs: Database["public"]["Tables"]["trackedActivityOutput"]["Insert"][] =
           [];
 
         // Process each child tracked entity
-        const trackedEntityUpdates: {
-          id: string;
-          data: Database["public"]["Tables"]["trackedEntity"]["Update"];
-        }[] = [];
+        const unconsumedEntityIds: string[] = [];
         for (const child of children) {
           const trackedEntity = trackedEntities.find(
             (entity) => entity.id === child.trackedEntityId
           );
           if (!trackedEntity) {
-            throw new NotFoundError("Tracked entity not found");
+            throw new NotFoundError({ message: "Tracked entity not found" });
           }
           const { trackedEntityId, quantity } = child;
-          // Update tracked entity status back to Available
-          trackedEntityUpdates.push({
-            id: trackedEntityId,
-            data: {
-              status: "Available"
-            }
-          });
+          unconsumedEntityIds.push(trackedEntityId);
 
           trackedActivityOutputs.push({
             trackedActivityId: activityId,
@@ -35447,6 +39826,7 @@ export async function issueMaterial(
                 Number(itemLedger.quantity) < 0
             );
             itemLedgerInserts.push({
+              postingDate,
               entryType: "Consumption",
               documentType: "Job Consumption",
               documentId: job?.id!,
@@ -35461,12 +39841,15 @@ export async function issueMaterial(
             });
           }
         }
-        await updateRowsById(
-          trx,
-          "trackedEntity",
-          companyId,
-          trackedEntityUpdates
-        );
+        if (unconsumedEntityIds.length > 0) {
+          await trx
+            .updateTable("trackedEntity")
+            .set({ status: "Available" })
+            .where("id", "in", unconsumedEntityIds)
+            .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("Available"))
+            .execute();
+        }
 
         if (trackedActivityOutputs.length > 0) {
           await trx
@@ -35504,9 +39887,11 @@ export async function issueMaterial(
             jobId: job?.id!,
             operationId: jobMaterial?.jobOperationId ?? materialId,
             description: "Unconsume Material Return",
-            wipAccount:
-              projectCharge?.accountId ??
-              accountDefaultsUnconsume.workInProgressAccount,
+            wipAccount: materialCostAccount(
+              accountDefaultsUnconsume,
+              projectCharge,
+              job?.status === "Closed"
+            ),
             projectCharge,
             rawMaterialsAccount: accountDefaultsUnconsume.rawMaterialsAccount,
             finishedGoodsAccount: accountDefaultsUnconsume.finishedGoodsAccount,
@@ -35522,18 +39907,11 @@ export async function issueMaterial(
 
         const totalChildQuantity = roundedChildTotal(children);
 
-        const currentQuantityIssued = round(
-          Number(jobMaterial?.quantityIssued) || 0
-        );
-        const newQuantityIssued = round(
-          currentQuantityIssued - totalChildQuantity
-        );
-
         await trx
           .updateTable("jobMaterial")
-          .set({
-            quantityIssued: newQuantityIssued
-          })
+          .set((eb) => ({
+            quantityIssued: sql<number>`greatest(0, coalesce(${eb.ref("quantityIssued")}, 0) - ${totalChildQuantity})`
+          }))
           .where("id", "=", materialId)
           .where("companyId", "=", companyId)
           .execute();
@@ -35544,6 +39922,10 @@ export async function issueMaterial(
     case "convertEntity": {
       const { trackedEntityId, newRevision, quantity, companyId, userId } =
         validatedPayload;
+
+      const postingDate = datetime
+        .today(await getCompanyTimeZone(db, companyId))
+        .toString();
 
       const convertedEntity = await db.transaction().execute(async (trx) => {
         const trackedEntity = await trx
@@ -35724,38 +40106,39 @@ export async function issueMaterial(
         // Create item ledger entries
         if (oldItem.id && newItem?.id) {
           const oldQuantity = Number(trackedEntity.quantity);
-          const ledgerEntries: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-            [
-              // Remove old revision quantity
-              {
-                entryType: "Negative Adjmt.",
-                documentType: "Batch Split",
-                documentId: conversionActivityId,
-                companyId,
-                itemId: oldItem.id,
-                quantity: -oldQuantity,
-                locationId: existingLedger?.locationId,
-                storageUnitId: existingLedger?.storageUnitId,
-                trackedEntityId,
-                // the conversion keeps the entity's stripe
-                projectId: existingLedger?.projectId ?? null,
-                createdBy: userId
-              },
-              // Add new revision quantity
-              {
-                entryType: "Positive Adjmt.",
-                documentType: "Batch Split",
-                documentId: conversionActivityId,
-                companyId,
-                itemId: newItem.id,
-                quantity: quantity,
-                locationId: existingLedger?.locationId,
-                storageUnitId: existingLedger?.storageUnitId,
-                trackedEntityId,
-                projectId: existingLedger?.projectId ?? null,
-                createdBy: userId
-              }
-            ];
+          const ledgerEntries: ItemLedgerInsert[] = [
+            // Remove old revision quantity
+            {
+              postingDate,
+              entryType: "Negative Adjmt.",
+              documentType: "Batch Split",
+              documentId: conversionActivityId,
+              companyId,
+              itemId: oldItem.id,
+              quantity: -oldQuantity,
+              locationId: existingLedger?.locationId,
+              storageUnitId: existingLedger?.storageUnitId,
+              trackedEntityId,
+              // the conversion keeps the entity's stripe
+              projectId: existingLedger?.projectId ?? null,
+              createdBy: userId
+            },
+            // Add new revision quantity
+            {
+              postingDate,
+              entryType: "Positive Adjmt.",
+              documentType: "Batch Split",
+              documentId: conversionActivityId,
+              companyId,
+              itemId: newItem.id,
+              quantity: quantity,
+              locationId: existingLedger?.locationId,
+              storageUnitId: existingLedger?.storageUnitId,
+              trackedEntityId,
+              projectId: existingLedger?.projectId ?? null,
+              createdBy: userId
+            }
+          ];
 
           await trx.insertInto("itemLedger").values(ledgerEntries).execute();
         }
@@ -35868,6 +40251,7 @@ export async function issueMaterial(
               .insertInto("itemLedger")
               .values(
                 draws.map((draw) => ({
+                  postingDate,
                   entryType: "Consumption" as const,
                   documentType: "Maintenance Consumption" as const,
                   documentId: dispatch.id,
@@ -35961,7 +40345,7 @@ export async function issueMaterial(
             .select(["id", "readableIdWithRevision"])
             .executeTakeFirst();
           if (!item) {
-            throw new NotFoundError("Item not found");
+            throw new NotFoundError({ message: "Item not found" });
           }
 
           // The sum of the rounded draws the allocations book.
@@ -36009,7 +40393,9 @@ export async function issueMaterial(
             .execute();
 
           if (trackedEntities.length !== children.length) {
-            throw new NotFoundError("Some tracked entities not found");
+            throw new NotFoundError({
+              message: "Some tracked entities not found"
+            });
           }
 
           if (
@@ -36017,9 +40403,9 @@ export async function issueMaterial(
               (entity) => (entity.itemId ?? entity.sourceDocumentId) !== itemId
             )
           ) {
-            throw new InvalidInputError(
-              "Some tracked entities are not of the dispatched item"
-            );
+            throw new ValidationError({
+              message: "Some tracked entities are not of the dispatched item"
+            });
           }
 
           if (trackedEntities.some((entity) => entity.status !== "Available")) {
@@ -36084,8 +40470,7 @@ export async function issueMaterial(
             })
             .execute();
 
-          const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-            [];
+          const itemLedgerInserts: ItemLedgerInsert[] = [];
           const trackedActivityInputs: Database["public"]["Tables"]["trackedActivityInput"]["Insert"][] =
             [];
           const junctionInserts: {
@@ -36110,7 +40495,9 @@ export async function issueMaterial(
               (entity) => entity.id === child.trackedEntityId
             );
             if (!trackedEntity) {
-              throw new NotFoundError("Tracked entity not found");
+              throw new NotFoundError({
+                message: "Tracked entity not found"
+              });
             }
             const { trackedEntityId } = child;
 
@@ -36224,6 +40611,7 @@ export async function issueMaterial(
               })
               .where("id", "=", consumedEntityId)
               .where("companyId", "=", companyId)
+              .where("status", "in", trackedEntityStatus.from("Consumed"))
               .execute();
 
             trackedActivityInputs.push({
@@ -36244,6 +40632,7 @@ export async function issueMaterial(
             });
 
             itemLedgerInserts.push({
+              postingDate: companyToday.toString(),
               entryType: "Consumption",
               documentType: "Maintenance Consumption",
               documentId: dispatch.id,
@@ -36370,7 +40759,9 @@ export async function issueMaterial(
           .execute();
 
         if (trackedEntities.length !== children.length) {
-          throw new NotFoundError("Some tracked entities not found");
+          throw new NotFoundError({
+            message: "Some tracked entities not found"
+          });
         }
 
         if (trackedEntities.some((entity) => entity.status !== "Consumed")) {
@@ -36404,8 +40795,7 @@ export async function issueMaterial(
           })
           .execute();
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
         const trackedActivityOutputs: Database["public"]["Tables"]["trackedActivityOutput"]["Insert"][] =
           [];
 
@@ -36415,7 +40805,7 @@ export async function issueMaterial(
             (entity) => entity.id === child.trackedEntityId
           );
           if (!trackedEntity) {
-            throw new NotFoundError("Tracked entity not found");
+            throw new NotFoundError({ message: "Tracked entity not found" });
           }
           const { trackedEntityId, quantity } = child;
 
@@ -36427,6 +40817,7 @@ export async function issueMaterial(
             })
             .where("id", "=", trackedEntityId)
             .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("Available"))
             .execute();
 
           trackedActivityOutputs.push({
@@ -36451,6 +40842,7 @@ export async function issueMaterial(
           );
 
           itemLedgerInserts.push({
+            postingDate,
             entryType: "Consumption",
             documentType: "Maintenance Consumption",
             documentId: dispatch.id,
@@ -36604,8 +40996,7 @@ export async function issueMaterial(
             })
             .execute();
 
-          const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-            [];
+          const itemLedgerInserts: ItemLedgerInsert[] = [];
           const trackedActivityOutputs: Database["public"]["Tables"]["trackedActivityOutput"]["Insert"][] =
             [];
 
@@ -36635,6 +41026,7 @@ export async function issueMaterial(
             );
 
             itemLedgerInserts.push({
+              postingDate,
               entryType: "Consumption",
               documentType: "Maintenance Consumption",
               documentId: dispatch.id,
@@ -36656,6 +41048,7 @@ export async function issueMaterial(
               .set({ status: "Available" })
               .where("id", "in", availableEntityIds)
               .where("companyId", "=", companyId)
+              .where("status", "in", trackedEntityStatus.from("Available"))
               .execute();
           }
 
@@ -36724,6 +41117,7 @@ export async function issueMaterial(
               .insertInto("itemLedger")
               .values(
                 returns.map((ret) => ({
+                  postingDate,
                   entryType: "Consumption" as const,
                   documentType: "Maintenance Consumption" as const,
                   documentId: dispatch.id,
@@ -36797,14 +41191,15 @@ export async function issueMaterial(
             .where("companyId", "=", companyId)
             .executeTakeFirst()
         ]);
-        if (!item) throw new NotFoundError("Item not found");
+        if (!item) throw new NotFoundError({ message: "Item not found" });
         if (
           item.itemTrackingType === "Serial" ||
           item.itemTrackingType === "Batch"
         ) {
-          throw new InvalidInputError(
-            "Issue a serial or batch part by its serial or batch numbers."
-          );
+          throw new ValidationError({
+            message:
+              "Issue a serial or batch part by its serial or batch numbers."
+          });
         }
 
         // A service job draws common stock from the bins that hold it: the
@@ -36845,6 +41240,7 @@ export async function issueMaterial(
           .insertInto("itemLedger")
           .values(
             draws.map((draw) => ({
+              postingDate,
               entryType: "Consumption" as const,
               documentType: "Service Job Consumption" as const,
               documentId: job.id,
@@ -36937,7 +41333,7 @@ export async function issueMaterial(
             .executeTakeFirst()
         ]);
         if (!item) {
-          throw new NotFoundError("Item not found");
+          throw new NotFoundError({ message: "Item not found" });
         }
 
         // The sum of the rounded draws the ledger books.
@@ -36987,7 +41383,9 @@ export async function issueMaterial(
           .execute();
 
         if (trackedEntities.length !== children.length) {
-          throw new NotFoundError("Some tracked entities not found");
+          throw new NotFoundError({
+            message: "Some tracked entities not found"
+          });
         }
 
         if (
@@ -36995,9 +41393,9 @@ export async function issueMaterial(
             (entity) => (entity.itemId ?? entity.sourceDocumentId) !== itemId
           )
         ) {
-          throw new InvalidInputError(
-            "Some tracked entities are not of the issued item"
-          );
+          throw new ValidationError({
+            message: "Some tracked entities are not of the issued item"
+          });
         }
 
         if (trackedEntities.some((entity) => entity.status !== "Available")) {
@@ -37062,8 +41460,7 @@ export async function issueMaterial(
           })
           .execute();
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
         const trackedActivityInputs: Database["public"]["Tables"]["trackedActivityInput"]["Insert"][] =
           [];
 
@@ -37081,7 +41478,7 @@ export async function issueMaterial(
             (entity) => entity.id === child.trackedEntityId
           );
           if (!trackedEntity) {
-            throw new NotFoundError("Tracked entity not found");
+            throw new NotFoundError({ message: "Tracked entity not found" });
           }
           const { trackedEntityId } = child;
 
@@ -37193,6 +41590,7 @@ export async function issueMaterial(
             })
             .where("id", "=", consumedEntityId)
             .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("Consumed"))
             .execute();
 
           trackedActivityInputs.push({
@@ -37204,6 +41602,7 @@ export async function issueMaterial(
           });
 
           itemLedgerInserts.push({
+            postingDate: companyToday.toString(),
             entryType: "Consumption",
             documentType: "Service Job Consumption",
             documentId: job.id,
@@ -37298,7 +41697,8 @@ export async function issueMaterial(
           .where("companyId", "=", companyId)
           .where("lineType", "=", "Part")
           .executeTakeFirst();
-        if (!located) throw new NotFoundError("Service job part not found");
+        if (!located)
+          throw new NotFoundError({ message: "Service job part not found" });
 
         const job = await lockServiceJob(trx, {
           serviceJobId: located.serviceJobId,
@@ -37315,7 +41715,8 @@ export async function issueMaterial(
           .where("lineType", "=", "Part")
           .forUpdate()
           .executeTakeFirst();
-        if (!jobItem) throw new NotFoundError("Service job part not found");
+        if (!jobItem)
+          throw new NotFoundError({ message: "Service job part not found" });
 
         const [item, ledger] = await Promise.all([
           trx
@@ -37342,8 +41743,7 @@ export async function issueMaterial(
             .execute()
         ]);
 
-        const itemLedgerInserts: Database["public"]["Tables"]["itemLedger"]["Insert"][] =
-          [];
+        const itemLedgerInserts: ItemLedgerInsert[] = [];
         let returned = 0;
 
         if (
@@ -37372,19 +41772,21 @@ export async function issueMaterial(
                 quantity: issued
               }));
           if (units.length === 0) {
-            throw new InvalidInputError("Nothing of this part is issued.");
+            throw new ValidationError({
+              message: "Nothing of this part is issued."
+            });
           }
           for (const unit of units) {
             const issued = outstanding.get(unit.trackedEntityId) ?? 0;
             if (issued <= EPSILON) {
-              throw new InvalidInputError(
-                "A serial or batch was not issued to this line."
-              );
+              throw new ValidationError({
+                message: "A serial or batch was not issued to this line."
+              });
             }
             if (Math.abs(unit.quantity - issued) > EPSILON) {
-              throw new InvalidInputError(
-                "Return the whole serial or batch that was issued."
-              );
+              throw new ValidationError({
+                message: "Return the whole serial or batch that was issued."
+              });
             }
           }
 
@@ -37399,7 +41801,9 @@ export async function issueMaterial(
             .where("companyId", "=", companyId)
             .execute();
           if (entities.length !== units.length) {
-            throw new NotFoundError("Some tracked entities not found");
+            throw new NotFoundError({
+              message: "Some tracked entities not found"
+            });
           }
           if (entities.some((entity) => entity.status !== "Consumed")) {
             throw new Error("Some tracked entities are not in consumed status");
@@ -37433,6 +41837,7 @@ export async function issueMaterial(
               units.map((unit) => unit.trackedEntityId)
             )
             .where("companyId", "=", companyId)
+            .where("status", "in", trackedEntityStatus.from("Available"))
             .execute();
 
           await trx
@@ -37450,6 +41855,7 @@ export async function issueMaterial(
 
           for (const unit of units) {
             itemLedgerInserts.push({
+              postingDate,
               entryType: "Consumption",
               documentType: "Service Job Consumption",
               documentId: job.id,
@@ -37470,13 +41876,15 @@ export async function issueMaterial(
             0
           );
           if (issued <= EPSILON) {
-            throw new InvalidInputError("Nothing of this part is issued.");
+            throw new ValidationError({
+              message: "Nothing of this part is issued."
+            });
           }
           const back = quantity ?? issued;
           if (back > issued + EPSILON) {
-            throw new InvalidInputError(
-              `Only ${issued} of this part is issued to the job.`
-            );
+            throw new ValidationError({
+              message: `Only ${issued} of this part is issued to the job.`
+            });
           }
           // Back to the bins the line's issues drew from, newest draw
           // first, each up to what it still has out; the rest to the line's
@@ -37498,6 +41906,7 @@ export async function issueMaterial(
           });
           for (const ret of returns) {
             itemLedgerInserts.push({
+              postingDate,
               entryType: "Consumption",
               documentType: "Service Job Consumption",
               documentId: job.id,
@@ -37586,8 +41995,1666 @@ export function kanbanKeyGate(card: {
     case "Make":
       return { "production.jobs": card.autoRelease ? "Edit" : "Create" };
     case "Buy":
-      return { "purchasing.purchaseOrders": "Create" };
+      return Permissions.Purchasing.PurchaseOrders.Create;
     default:
       return null;
+  }
+}
+
+// Grouped receipt
+
+// Projects Phase 3: distribution at the physical event. A PO line made for a
+// planning group (`purchaseOrderLine.planningGroupId`) has no project. Its
+// receipt splits into member stripes by the line's current pegs:
+// `harden_pegs_for_supply` turns the pegs it covers Hard and returns one row
+// per stripe; the receipt writes its item ledger rows and cost layers per
+// returned row. The remainder follows the group's excess rule (the last row).
+
+type Db = Kysely<KyselyDatabase> | Transaction<KyselyDatabase>;
+
+/** One row of `harden_pegs_for_supply`: a member stripe of the supply, or the
+ *  excess (`pegId` null; `projectId` the exception project or null for
+ *  common stock). */
+export interface PegStripe {
+  projectId: string | null;
+  quantity: number;
+  pegId: string | null;
+}
+
+/** Calls the one peg split rule for `quantity` units of a supply. */
+export async function hardenPegsForSupply(
+  trx: Db,
+  args: {
+    companyId: string;
+    userId: string;
+    supplyType: Database["public"]["Enums"]["projectPegSupplyType"];
+    supplyId: string;
+    quantity: number;
+  }
+): Promise<PegStripe[]> {
+  const { rows } = await sql<{
+    projectId: string | null;
+    quantity: string | number;
+    pegId: string | null;
+  }>`SELECT "projectId", "quantity", "pegId" FROM harden_pegs_for_supply(
+      ${args.companyId}, ${args.userId},
+      ${args.supplyType}::"projectPegSupplyType", ${args.supplyId},
+      ${args.quantity}::numeric
+    )`.execute(trx);
+  return rows.map((row) => ({
+    projectId: row.projectId,
+    quantity: Number(row.quantity),
+    pegId: row.pegId
+  }));
+}
+
+/**
+ * The reverse of `hardenPegsForSupply`, for a negative receipt on a grouped
+ * PO line. `soften_pegs_for_return` takes the units back from the excess
+ * first (what the line received beyond its Hard pegs), then from the Hard
+ * pegs latest first, and turns the pegs it takes Soft again. One row per
+ * stripe, with positive quantities.
+ */
+export async function softenPegsForReturn(
+  trx: Db,
+  args: {
+    companyId: string;
+    userId: string;
+    supplyType: Database["public"]["Enums"]["projectPegSupplyType"];
+    supplyId: string;
+    quantity: number;
+    /** What the supply received before this return, in inventory units. */
+    receivedQuantity: number;
+  }
+): Promise<PegStripe[]> {
+  const { rows } = await sql<{
+    projectId: string | null;
+    quantity: string | number;
+    pegId: string | null;
+  }>`SELECT "projectId", "quantity", "pegId" FROM soften_pegs_for_return(
+      ${args.companyId}, ${args.userId},
+      ${args.supplyType}::"projectPegSupplyType", ${args.supplyId},
+      ${args.quantity}::numeric, ${args.receivedQuantity}::numeric
+    )`.execute(trx);
+  return rows.map((row) => ({
+    projectId: row.projectId,
+    quantity: Number(row.quantity),
+    pegId: row.pegId
+  }));
+}
+
+export interface StripePiece {
+  /** The index of the row the piece comes from. */
+  rowIndex: number;
+  quantity: number;
+  stripe: PegStripe;
+}
+
+/**
+ * Walks `quantities` (the rows of one receipt line, in order) and `stripes`
+ * together and cuts each row where a stripe ends. A row that spans 2 stripes
+ * gives 2 pieces. What the stripes do not cover goes to the last stripe; the
+ * caller passes stripes that add up to the rows, so that is float noise only.
+ */
+function allocateToStripes(
+  quantities: readonly number[],
+  stripes: readonly PegStripe[]
+): StripePiece[] {
+  const pieces: StripePiece[] = [];
+  if (stripes.length === 0) return pieces;
+  let stripeIndex = 0;
+  let stripeLeft = stripes[0]!.quantity;
+  quantities.forEach((rowQuantity, rowIndex) => {
+    let rowLeft = rowQuantity;
+    while (rowLeft > EPSILON) {
+      const isLastStripe = stripeIndex === stripes.length - 1;
+      if (stripeLeft <= EPSILON && !isLastStripe) {
+        stripeIndex += 1;
+        stripeLeft = stripes[stripeIndex]!.quantity;
+        continue;
+      }
+      const take = isLastStripe ? rowLeft : Math.min(rowLeft, stripeLeft);
+      pieces.push({
+        rowIndex,
+        quantity: round(take),
+        stripe: stripes[stripeIndex]!
+      });
+      rowLeft -= take;
+      stripeLeft -= take;
+    }
+  });
+  return pieces;
+}
+
+type StripeItemLedgerInsert = {
+  quantity: number;
+  projectId?: string | null;
+};
+
+/** The item ledger rows of one grouped receipt line, one per stripe piece.
+ *  A lot that spans 2 stripes gives 2 rows with the same `trackedEntityId`.
+ *  `pegIds` is parallel to `rows`. */
+export function stripeItemLedgerRows<T extends StripeItemLedgerInsert>(
+  rows: readonly T[],
+  stripes: readonly PegStripe[]
+): { rows: (T & { projectId: string | null })[]; pegIds: (string | null)[] } {
+  const pieces = allocateToStripes(
+    rows.map((row) => Number(row.quantity)),
+    stripes
+  );
+  return {
+    rows: pieces.map((piece) => ({
+      ...rows[piece.rowIndex]!,
+      quantity: piece.quantity,
+      projectId: piece.stripe.projectId
+    })),
+    pegIds: pieces.map((piece) => piece.stripe.pegId)
+  };
+}
+
+type CostLedgerInsert = {
+  quantity?: number | null;
+  cost?: number | null;
+  nominalCost?: number | null;
+  remainingQuantity?: number | null;
+  projectId?: string | null;
+};
+
+/** The cost layers of one grouped receipt line, one per stripe piece, at the
+ *  receipt's unit cost. The last piece of a layer takes the rounding rest, so
+ *  the pieces add up to the layer exactly. */
+export function stripeCostLedgerRows<T extends CostLedgerInsert>(
+  rows: readonly T[],
+  stripes: readonly PegStripe[]
+): (T & { projectId: string | null })[] {
+  const pieces = allocateToStripes(
+    rows.map((row) => Number(row.quantity ?? 0)),
+    stripes
+  );
+  // What the earlier pieces of each layer already took.
+  const taken = new Map<
+    number,
+    { cost: number; nominalCost: number; remainingQuantity: number }
+  >();
+  return pieces.map((piece, index) => {
+    const row = rows[piece.rowIndex]!;
+    const rowQuantity = Number(row.quantity ?? 0);
+    const isLastOfRow = pieces[index + 1]?.rowIndex !== piece.rowIndex;
+    const before = taken.get(piece.rowIndex) ?? {
+      cost: 0,
+      nominalCost: 0,
+      remainingQuantity: 0
+    };
+    const share = rowQuantity === 0 ? 0 : piece.quantity / rowQuantity;
+    const part = (value: number | null | undefined, sum: number) =>
+      isLastOfRow
+        ? round(Number(value ?? 0) - sum)
+        : round(Number(value ?? 0) * share);
+    const cost = part(row.cost, before.cost);
+    const nominalCost = part(row.nominalCost, before.nominalCost);
+    const remainingQuantity = part(
+      row.remainingQuantity,
+      before.remainingQuantity
+    );
+    taken.set(piece.rowIndex, {
+      cost: before.cost + cost,
+      nominalCost: before.nominalCost + nominalCost,
+      remainingQuantity: before.remainingQuantity + remainingQuantity
+    });
+    return {
+      ...row,
+      quantity: piece.quantity,
+      cost,
+      nominalCost: row.nominalCost == null ? row.nominalCost : nominalCost,
+      remainingQuantity,
+      projectId: piece.stripe.projectId
+    };
+  });
+}
+
+/** Points each Hard peg at the first item ledger row written for it. The one
+ *  in-place peg update the plan allows. */
+export async function linkPegsToItemLedger(
+  trx: Db,
+  companyId: string,
+  links: readonly { pegId: string; itemLedgerId: string }[]
+): Promise<void> {
+  if (links.length === 0) return;
+  const values = sql.join(
+    links.map((link) => sql`(${link.pegId}, ${link.itemLedgerId})`)
+  );
+  await sql`UPDATE "projectPeg" AS pp
+    SET "itemLedgerId" = v."itemLedgerId"
+    FROM (VALUES ${values}) AS v("pegId", "itemLedgerId")
+    WHERE pp."id" = v."pegId" AND pp."companyId" = ${companyId}`.execute(trx);
+}
+
+/**
+ * The void of a grouped receipt: supersede the Hard pegs of the receipt's item
+ * ledger rows and insert a Soft copy of each, so the next MRP run can re-peg
+ * the open supply. One statement.
+ */
+export async function softenPegsOfItemLedger(
+  trx: Db,
+  args: { companyId: string; userId: string; itemLedgerIds: readonly string[] }
+): Promise<number> {
+  if (args.itemLedgerIds.length === 0) return 0;
+  const { rows } = await sql<{ id: string }>`
+    WITH hard AS (
+      UPDATE "projectPeg"
+      SET "supersededAt" = now()
+      WHERE "companyId" = ${args.companyId}
+        AND "supersededAt" IS NULL
+        AND "state" = 'Hard'
+        AND "itemLedgerId" IN (${sql.join(args.itemLedgerIds)})
+      RETURNING *
+    )
+    INSERT INTO "projectPeg" (
+      "companyId", "planningGroupId", "itemId", "locationId", "supplyType",
+      "supplyId", "projectId", "projectElementId", "demandSourceType",
+      "demandSourceId", "parentPegId", "quantity", "needDate", "state",
+      "createdByRunId", "createdBy"
+    )
+    SELECT "companyId", "planningGroupId", "itemId", "locationId", "supplyType",
+      "supplyId", "projectId", "projectElementId", "demandSourceType",
+      "demandSourceId", "parentPegId", "quantity", "needDate", 'Soft',
+      "createdByRunId", ${args.userId}
+    FROM hard
+    RETURNING "id"`.execute(trx);
+  return rows.length;
+}
+
+// Receipt project routes
+
+// Which purchase order lines of a receipt charge a project, and the account
+// their receipt debits instead of inventory, indirect cost or WIP.
+
+export type ReceiptProjectRoute = {
+  projectId: string;
+  projectElementId: string | null;
+  /** The project account the receipt debits. */
+  accountId: string;
+  /** The consume-to-project job of an outside processing line. */
+  jobId: string | null;
+  /** The asset a Capitalize line builds, else null. */
+  fixedAssetId: string | null;
+  postCapitalization: boolean;
+  /** `isUnallowableCharge` for `accountId`. */
+  unallowable: boolean;
+};
+
+type RoutablePurchaseOrderLine = {
+  id: string;
+  jobId: string | null;
+  projectId: string | null;
+  projectElementId: string | null;
+};
+
+/**
+ * The project route of each purchase order line, keyed by line id. A line
+ * has a route when:
+ * - the order is outside processing and the line's job consumes to a project
+ *   (the job's project account in place of WIP);
+ * - the order is outside processing and the line's job is a capital job
+ *   (`loadJobProjectCharge`'s `keepsWip`): the receipt keeps WIP, which the
+ *   job's completion sweeps onto its asset, and the route only writes the
+ *   project's ledger row, with no CIP row of its own; or
+ * - the order is not outside processing and the line carries a project whose
+ *   treatment on `postingDate` is not Statistical.
+ * A Statistical project keeps today's posting, so it has no route. Every
+ * routed line must take postings (`assertChargeable("commitment")`).
+ * Three queries at most (the jobs, the posting contexts, and the WIP account
+ * for a capital job), never one per line.
+ */
+export async function loadReceiptProjectRoutes(
+  db: Kysely<DB>,
+  companyId: string,
+  args: {
+    purchaseOrderLines: RoutablePurchaseOrderLine[];
+    isOutsideProcessing: boolean;
+    postingDate: string;
+  }
+): Promise<Map<string, ReceiptProjectRoute>> {
+  const routes = new Map<string, ReceiptProjectRoute>();
+  const charges = new Map<
+    string,
+    {
+      projectId: string;
+      projectElementId: string | null;
+      jobId: string | null;
+      capitalJob: boolean;
+    }
+  >();
+
+  if (args.isOutsideProcessing) {
+    const jobIds = [
+      ...new Set(
+        args.purchaseOrderLines
+          .map((line) => line.jobId)
+          .filter((id): id is string => Boolean(id))
+      )
+    ];
+    if (jobIds.length === 0) return routes;
+    const jobs = await db
+      .selectFrom("job")
+      .select(["id", "projectId", "projectElementId", "consumeToProject"])
+      .where("id", "in", jobIds)
+      .where("companyId", "=", companyId)
+      .where((eb) =>
+        eb.or([
+          eb("consumeToProject", "=", true),
+          eb("fixedAssetId", "is not", null)
+        ])
+      )
+      .execute();
+    const jobById = new Map(jobs.map((job) => [job.id, job]));
+    for (const line of args.purchaseOrderLines) {
+      const job = line.jobId ? jobById.get(line.jobId) : undefined;
+      if (!job?.projectId) continue;
+      charges.set(line.id, {
+        projectId: job.projectId,
+        projectElementId: job.projectElementId,
+        jobId: job.id,
+        capitalJob: !job.consumeToProject
+      });
+    }
+  } else {
+    for (const line of args.purchaseOrderLines) {
+      if (!line.projectId) continue;
+      charges.set(line.id, {
+        projectId: line.projectId,
+        projectElementId: line.projectElementId,
+        jobId: null,
+        capitalJob: false
+      });
+    }
+  }
+
+  if (charges.size === 0) return routes;
+
+  const contexts = await loadProjectPostingContexts(db, companyId, [
+    ...charges.values()
+  ]);
+  const hasCapitalJob = [...charges.values()].some((c) => c.capitalJob);
+  const wipAccount = hasCapitalJob
+    ? (
+        await db
+          .selectFrom("accountDefault")
+          .select("workInProgressAccount")
+          .where("companyId", "=", companyId)
+          .executeTakeFirst()
+      )?.workInProgressAccount
+    : null;
+
+  for (const [lineId, { capitalJob, ...charge }] of charges) {
+    const context = contexts.get(
+      projectPostingKey(charge.projectId, charge.projectElementId)
+    );
+    if (!context) {
+      throw new ProjectChargeError(
+        "The project or element of a purchase order line does not exist"
+      );
+    }
+    const { treatment, accountId, fixedAssetId, postCapitalization } =
+      resolveProjectPostingAccount(context, args.postingDate);
+    if (capitalJob) {
+      // Not a capital job unless it builds a Capitalize project's asset;
+      // its receipt then debits WIP with no project row, as before.
+      if (treatment !== "Capitalize") continue;
+      if (!wipAccount) {
+        throw new Error(
+          "workInProgressAccount not configured in account defaults"
+        );
+      }
+      assertChargeable(context, "commitment");
+      routes.set(lineId, {
+        ...charge,
+        accountId: wipAccount,
+        fixedAssetId: null,
+        postCapitalization: false,
+        // The cost ends on the asset the job builds, so its account decides.
+        unallowable: isUnallowableCharge(context, accountId)
+      });
+      continue;
+    }
+    if (treatment === "Statistical" || !accountId) {
+      // A consume-to-project job cannot charge a Statistical project.
+      if (charge.jobId) {
+        throw new ProjectChargeError(
+          "A job cannot consume to a project with no project accounting"
+        );
+      }
+      continue;
+    }
+    assertChargeable(context, "commitment");
+    routes.set(lineId, {
+      ...charge,
+      accountId,
+      fixedAssetId,
+      postCapitalization,
+      unallowable: isUnallowableCharge(context, accountId)
+    });
+  }
+
+  return routes;
+}
+
+// Shipment customer assets
+
+// A shipped serial is a customer asset: whose it is, where it is, and its
+// warranty.
+
+/**
+ * Creates one customer asset per shipped serial, in one statement. The
+ * warranty ends `shippedDate` + the item's `laborWarrantyMonths` and
+ * `partsWarrantyMonths` (null without months). A serial that is already an
+ * asset is a new sale: it moves to the new customer and site, and its ship
+ * date, shipment and warranty dates start again.
+ */
+export async function upsertShippedCustomerAssets(
+  trx: Transaction<DB>,
+  args: {
+    companyId: string;
+    userId: string;
+    shipmentId: string;
+    trackedEntityIds: string[];
+    customerId: string;
+    customerLocationId: string | null;
+    /** YYYY-MM-DD, the company's today. */
+    shippedDate: string;
+  }
+): Promise<void> {
+  const ids = [...new Set(args.trackedEntityIds)];
+  if (ids.length === 0) return;
+
+  // Postgres adds months as a calendar does: Jan 31 + 1 month is Feb 28.
+  await sql`
+    INSERT INTO "customerAsset" (
+      "trackedEntityId", "itemId", "customerId", "customerLocationId",
+      "status", "shippedDate", "laborWarrantyEndDate", "partsWarrantyEndDate",
+      "shipmentId", "source", "companyId", "createdBy"
+    )
+    SELECT te."id", te."itemId", ${args.customerId}, ${args.customerLocationId},
+      'In Service', ${args.shippedDate}::date,
+      CASE WHEN price."laborWarrantyMonths" IS NULL THEN NULL
+        ELSE (${args.shippedDate}::date + make_interval(months => price."laborWarrantyMonths"))::date END,
+      CASE WHEN price."partsWarrantyMonths" IS NULL THEN NULL
+        ELSE (${args.shippedDate}::date + make_interval(months => price."partsWarrantyMonths"))::date END,
+      ${args.shipmentId}, 'Shipment', te."companyId", ${args.userId}
+    FROM "trackedEntity" te
+    LEFT JOIN LATERAL (
+      SELECT p."laborWarrantyMonths", p."partsWarrantyMonths"
+      FROM "itemUnitSalePrice" p
+      WHERE p."itemId" = te."itemId" AND p."companyId" = te."companyId"
+      ORDER BY p."createdAt"
+      LIMIT 1
+    ) price ON TRUE
+    WHERE te."id" IN (${sql.join(ids)})
+      AND te."companyId" = ${args.companyId}
+      AND te."itemId" IS NOT NULL
+    ON CONFLICT ("trackedEntityId", "companyId") DO UPDATE SET
+      "customerId" = EXCLUDED."customerId",
+      "customerLocationId" = EXCLUDED."customerLocationId",
+      "status" = 'In Service',
+      "shippedDate" = EXCLUDED."shippedDate",
+      "laborWarrantyEndDate" = EXCLUDED."laborWarrantyEndDate",
+      "partsWarrantyEndDate" = EXCLUDED."partsWarrantyEndDate",
+      "shipmentId" = EXCLUDED."shipmentId",
+      "updatedBy" = ${args.userId},
+      "updatedAt" = NOW()
+    WHERE "customerAsset"."status"::text = ANY(${[...customerAssetStatus.from("In Service")]}::text[])
+  `.execute(trx);
+}
+
+// Shipment customer contract
+
+// A contract delivery hands over the parts of an Active project contract's
+// part CLINs. The job that built each part consumed it to
+// the project, so nothing moves in stock and no journal is posted: the
+// delivery records custody, the typed serial and the date. A Fixed Price
+// line's delivered units move their share of its next billing event to the
+// delivery date; void puts it back.
+
+export async function postContractShipment(
+  db: Kysely<KyselyDatabase>,
+  args: {
+    shipmentId: string;
+    companyId: string;
+    userId: string;
+    today: string;
+    postingDate?: string;
+  }
+): Promise<void> {
+  const { shipmentId, companyId, userId, today } = args;
+  const scope = { companyId, userId };
+
+  await db.transaction().execute(async (trx) => {
+    const deliveredOn = args.postingDate ?? today;
+    const future = futureDeliveryError(deliveredOn, today);
+    if (future) throw new ValidationError({ message: future });
+
+    const shipment = await trx
+      .selectFrom("shipment")
+      .select(["id", "shipmentId", "sourceDocumentId", "status"])
+      .where("id", "=", shipmentId)
+      .where("companyId", "=", companyId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!shipment) throw new NotFoundError({ message: "Shipment not found" });
+    if (!shipmentStatus.can(shipment.status, "Posted")) {
+      throw new ValidationError({
+        message: shipmentStatus.refusal(shipment.status, "Posted")
+      });
+    }
+    if (!shipment.sourceDocumentId) {
+      throw new NotFoundError({ message: "Contract not found" });
+    }
+
+    const contract = await trx
+      .selectFrom("customerContract")
+      .select(["id", "customerContractId", "status"])
+      .where("id", "=", shipment.sourceDocumentId)
+      .where("companyId", "=", companyId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!contract) throw new NotFoundError({ message: "Contract not found" });
+    if (contract.status !== "Active") {
+      throw new ValidationError({
+        message: `Contract ${contract.customerContractId} is ${contract.status}; parts are delivered on an Active contract`
+      });
+    }
+
+    const deliveryLines = (
+      await trx
+        .selectFrom("shipmentLine")
+        .select(["id", "lineId", "shippedQuantity"])
+        .where("shipmentId", "=", shipmentId)
+        .where("companyId", "=", companyId)
+        .orderBy("createdAt")
+        .orderBy("id")
+        .execute()
+    ).filter((line) => line.lineId && Number(line.shippedQuantity) > 0);
+    if (deliveryLines.length === 0) {
+      throw new ValidationError({ message: "Enter a quantity to deliver" });
+    }
+    const lineIds = [...new Set(deliveryLines.map((line) => line.lineId!))];
+
+    const [contractLines, jobs, delivered] = await Promise.all([
+      trx
+        .selectFrom("customerContractLine as l")
+        .leftJoin("item as i", (join) =>
+          join
+            .onRef("i.id", "=", "l.itemId")
+            .onRef("i.companyId", "=", "l.companyId")
+        )
+        .select([
+          "l.id",
+          "l.customerContractId",
+          "l.lineItemNumber",
+          "l.description",
+          "l.quantity",
+          "l.rate",
+          "l.billingMethod",
+          "i.readableIdWithRevision"
+        ])
+        .where("l.id", "in", lineIds)
+        .where("l.companyId", "=", companyId)
+        .execute(),
+      trx
+        .selectFrom("job")
+        .select(["customerContractLineId", "quantityComplete"])
+        .where("customerContractLineId", "in", lineIds)
+        .where("companyId", "=", companyId)
+        .where("status", "<>", "Cancelled")
+        .execute(),
+      trx
+        .selectFrom("shipmentLine as sl")
+        .innerJoin("shipment as s", (join) =>
+          join
+            .onRef("s.id", "=", "sl.shipmentId")
+            .onRef("s.companyId", "=", "sl.companyId")
+        )
+        .select(["sl.lineId", "sl.shippedQuantity"])
+        .where("s.sourceDocument", "=", "Customer Contract")
+        .where("s.status", "=", "Posted")
+        .where("sl.lineId", "in", lineIds)
+        .where("sl.companyId", "=", companyId)
+        .execute()
+    ]);
+    const lineById = new Map(contractLines.map((line) => [line.id, line]));
+    const sum = (rows: { key: string | null; value: number }[]) => {
+      const totals = new Map<string, number>();
+      for (const row of rows) {
+        if (!row.key) continue;
+        totals.set(row.key, (totals.get(row.key) ?? 0) + row.value);
+      }
+      return totals;
+    };
+    const completed = sum(
+      jobs.map((job) => ({
+        key: job.customerContractLineId,
+        value: Number(job.quantityComplete)
+      }))
+    );
+    const deliveredBefore = sum(
+      delivered.map((row) => ({
+        key: row.lineId,
+        value: Number(row.shippedQuantity)
+      }))
+    );
+    const deliveringNow = sum(
+      deliveryLines.map((line) => ({
+        key: line.lineId,
+        value: Number(line.shippedQuantity)
+      }))
+    );
+
+    for (const [lineId, quantity] of deliveringNow) {
+      const line = lineById.get(lineId);
+      if (!line || line.customerContractId !== contract.id) {
+        throw new NotFoundError({ message: "Contract line not found" });
+      }
+      const label =
+        line.lineItemNumber ??
+        line.description ??
+        line.readableIdWithRevision ??
+        "The line";
+      const done = deliveredBefore.get(lineId) ?? 0;
+      const open = Math.min(
+        (completed.get(lineId) ?? 0) - done,
+        Number(line.quantity) - done
+      );
+      if (quantity > open + 1e-9) {
+        throw new ValidationError({
+          message: `${label}: ${quantity} to deliver, but only ${Math.max(open, 0)} built and not delivered`
+        });
+      }
+    }
+
+    for (const deliveryLine of deliveryLines) {
+      const line = lineById.get(deliveryLine.lineId!)!;
+      if (line.billingMethod !== "Fixed") continue;
+      const moved = await splitBillingRowForDelivery(trx, {
+        scope,
+        contractId: contract.id,
+        customerContractLineId: line.id,
+        amount: Number(deliveryLine.shippedQuantity) * Number(line.rate),
+        deliveredOn
+      });
+      if (!moved) continue;
+      await trx
+        .updateTable("shipmentLine")
+        .set({
+          customerContractInvoiceLineId: moved.rowId,
+          previousInvoiceDate: moved.previousInvoiceDate,
+          updatedBy: userId
+        })
+        .where("id", "=", deliveryLine.id)
+        .where("companyId", "=", companyId)
+        .execute();
+    }
+
+    await trx
+      .updateTable("shipment")
+      .set({
+        status: "Posted",
+        postingDate: deliveredOn,
+        postedBy: userId
+      })
+      .where("id", "=", shipmentId)
+      .where("companyId", "=", companyId)
+      .execute();
+  });
+}
+
+/** Voids a Posted contract delivery: each Fixed Price line's billing returns
+ *  to where it was. Refused once a moved billing event is invoiced. */
+export async function voidContractShipment(
+  db: Kysely<KyselyDatabase>,
+  args: { shipmentId: string; companyId: string; userId: string }
+): Promise<void> {
+  const { shipmentId, companyId, userId } = args;
+  const scope = { companyId, userId };
+
+  await db.transaction().execute(async (trx) => {
+    const shipment = await trx
+      .selectFrom("shipment")
+      .select(["id", "sourceDocumentId", "status"])
+      .where("id", "=", shipmentId)
+      .where("companyId", "=", companyId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!shipment) throw new NotFoundError({ message: "Shipment not found" });
+    if (!shipmentStatus.can(shipment.status, "Voided")) {
+      throw new ValidationError({
+        message: shipmentStatus.refusal(shipment.status, "Voided")
+      });
+    }
+    if (!shipment.sourceDocumentId) {
+      throw new NotFoundError({ message: "Contract not found" });
+    }
+    const contract = await trx
+      .selectFrom("customerContract")
+      .select(["id"])
+      .where("id", "=", shipment.sourceDocumentId)
+      .where("companyId", "=", companyId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!contract) throw new NotFoundError({ message: "Contract not found" });
+
+    const moved = await trx
+      .selectFrom("shipmentLine")
+      .select(["id", "customerContractInvoiceLineId", "previousInvoiceDate"])
+      .where("shipmentId", "=", shipmentId)
+      .where("companyId", "=", companyId)
+      .where("customerContractInvoiceLineId", "is not", null)
+      .execute();
+    for (const line of moved) {
+      await restoreBillingRowAfterVoid(trx, {
+        scope,
+        contractId: contract.id,
+        row: {
+          rowId: line.customerContractInvoiceLineId!,
+          previousInvoiceDate: line.previousInvoiceDate
+        }
+      });
+    }
+    if (moved.length > 0) {
+      await trx
+        .updateTable("shipmentLine")
+        .set({
+          customerContractInvoiceLineId: null,
+          previousInvoiceDate: null,
+          updatedBy: userId
+        })
+        .where(
+          "id",
+          "in",
+          moved.map((line) => line.id)
+        )
+        .where("companyId", "=", companyId)
+        .execute();
+    }
+
+    await trx
+      .updateTable("shipment")
+      .set({
+        status: "Voided",
+        updatedBy: userId,
+        updatedAt: datetime.timestamp()
+      })
+      .where("id", "=", shipmentId)
+      .where("companyId", "=", companyId)
+      .execute();
+  });
+}
+
+// Shipment service return
+
+// Shipping a serviced unit back on its RMA, and the warranty replacement. A
+// Return for Service or Return for Warranty line ships the customer's own
+// unit: it never entered stock, so the line writes no stock ledger, no cost
+// layer and no journal. Its serial, Available while it was at the depot, is
+// Consumed again. Its asset goes back In Service at the RMA's site. A sales order line that replaces a Return for
+// Warranty line is shipped to warranty expense, not cost of goods sold.
+
+/** A unit shipped back on a Service or Warranty line. */
+export type ServiceUnit = {
+  salesReturnOrderLineId: string;
+  /** The unit's serial, else null. */
+  trackedEntityId: string | null;
+  quantity: number;
+};
+
+/** The job statuses a serviced unit can ship back from. A Cancelled job's
+ *  unit goes back unrepaired. */
+export const SHIP_BACK_JOB_STATUSES = [
+  "Completed",
+  "Invoiced",
+  "Cancelled"
+] as const;
+
+/**
+ * The job of each RMA line among `salesReturnOrderLineIds`: the newest one
+ * not Cancelled, else the newest Cancelled one (as `liveServiceJob`), with its
+ * customer asset.
+ */
+export async function loadReturnLineJobs(
+  db: Kysely<DB> | Transaction<DB>,
+  companyId: string,
+  salesReturnOrderLineIds: string[]
+) {
+  const byLine = new Map<
+    string,
+    {
+      status: string;
+      assetId: string | null;
+      assetStatus: string | null;
+    }
+  >();
+  if (salesReturnOrderLineIds.length === 0) return byLine;
+  const jobs = await db
+    .selectFrom("serviceJob as sj")
+    .leftJoin("customerAsset as ca", (join) =>
+      join
+        .onRef("ca.id", "=", "sj.customerAssetId")
+        .on("ca.companyId", "=", companyId)
+    )
+    .select([
+      "sj.salesReturnOrderLineId",
+      "sj.status",
+      "ca.id as assetId",
+      "ca.status as assetStatus"
+    ])
+    .where("sj.salesReturnOrderLineId", "in", salesReturnOrderLineIds)
+    .where("sj.companyId", "=", companyId)
+    .orderBy(sql`"sj"."status" = 'Cancelled'`)
+    .orderBy("sj.createdAt", "desc")
+    .execute();
+  for (const job of jobs) {
+    if (!job.salesReturnOrderLineId || byLine.has(job.salesReturnOrderLineId))
+      continue;
+    byLine.set(job.salesReturnOrderLineId, {
+      status: job.status,
+      assetId: job.assetId,
+      assetStatus: job.assetStatus
+    });
+  }
+  return byLine;
+}
+
+/** The RMA lines among `salesReturnOrderLineIds` that are Return for Service
+ *  or Return for Warranty. */
+export async function loadServiceReturnLineIds(
+  db: Kysely<DB> | Transaction<DB>,
+  companyId: string,
+  salesReturnOrderLineIds: string[]
+): Promise<Set<string>> {
+  if (salesReturnOrderLineIds.length === 0) return new Set();
+  const lines = await db
+    .selectFrom("salesReturnOrderLine")
+    .select("id")
+    .where("id", "in", salesReturnOrderLineIds)
+    .where("returnType", "in", ["Return for Service", "Return for Warranty"])
+    .where("companyId", "=", companyId)
+    .execute();
+  return new Set(lines.map((line) => line.id));
+}
+
+/** The RMA lines among `salesReturnOrderLineIds` that are Return for
+ *  Warranty: a sales order line that names one is a warranty replacement. */
+export async function loadWarrantyReturnLineIds(
+  db: Kysely<DB> | Transaction<DB>,
+  companyId: string,
+  salesReturnOrderLineIds: string[]
+): Promise<Set<string>> {
+  if (salesReturnOrderLineIds.length === 0) return new Set();
+  const lines = await db
+    .selectFrom("salesReturnOrderLine")
+    .select("id")
+    .where("id", "in", salesReturnOrderLineIds)
+    .where("returnType", "=", "Return for Warranty")
+    .where("companyId", "=", companyId)
+    .execute();
+  return new Set(lines.map((line) => line.id));
+}
+
+/**
+ * Ships serviced units back, in the posting transaction:
+ * 1. Refuses a unit whose line's job (the live one, else the latest
+ *    Cancelled one) is not Completed, Invoiced or Cancelled, or whose asset
+ *    is no longer At Depot.
+ * 2. Sets the serials Consumed and writes one `Return Shipment` activity
+ *    with `At Depot: false`, the serials as its inputs.
+ * 3. Sets the jobs' assets In Service at the RMA's site (else their own),
+ *    shipped today on this shipment.
+ */
+export async function shipServiceUnits(
+  trx: Transaction<DB>,
+  args: {
+    companyId: string;
+    userId: string;
+    today: string;
+    shipmentId: string;
+    shipmentReadableId: string;
+    salesReturnOrderId: string;
+    customerLocationId: string | null;
+    units: ServiceUnit[];
+  }
+): Promise<void> {
+  const { companyId, userId, units } = args;
+  if (units.length === 0) return;
+
+  const jobs = await loadReturnLineJobs(
+    trx,
+    companyId,
+    units.map((unit) => unit.salesReturnOrderLineId)
+  );
+
+  const assetIds: string[] = [];
+  for (const unit of units) {
+    const job = jobs.get(unit.salesReturnOrderLineId);
+    if (
+      !job ||
+      !(SHIP_BACK_JOB_STATUSES as readonly string[]).includes(job.status)
+    ) {
+      throw new ValidationError({
+        message: "Complete the unit's service job before you ship it back"
+      });
+    }
+    if (job.assetId) {
+      if (job.assetStatus !== "At Depot") {
+        throw new ValidationError({
+          message: "A unit on this shipment is not at the depot"
+        });
+      }
+      assetIds.push(job.assetId);
+    }
+  }
+
+  const serials = units.filter((unit) => unit.trackedEntityId);
+  if (serials.length > 0) {
+    await trx
+      .updateTable("trackedEntity")
+      .set({ status: "Consumed" })
+      .where(
+        "id",
+        "in",
+        serials.map((unit) => unit.trackedEntityId!)
+      )
+      .where("companyId", "=", companyId)
+      .where("status", "in", trackedEntityStatus.from("Consumed"))
+      .execute();
+    const activity = await trx
+      .insertInto("trackedActivity")
+      .values({
+        type: "Return Shipment",
+        sourceDocument: "Shipment",
+        sourceDocumentId: args.shipmentId,
+        sourceDocumentReadableId: args.shipmentReadableId,
+        attributes: {
+          "Sales Return Order": args.salesReturnOrderId,
+          Shipment: args.shipmentId,
+          Employee: userId,
+          "At Depot": false
+        },
+        companyId,
+        createdBy: userId,
+        createdAt: args.today
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await trx
+      .insertInto("trackedActivityInput")
+      .values(
+        serials.map((unit) => ({
+          trackedActivityId: activity.id,
+          trackedEntityId: unit.trackedEntityId!,
+          quantity: unit.quantity,
+          companyId,
+          createdBy: userId,
+          createdAt: args.today
+        }))
+      )
+      .execute();
+  }
+
+  if (assetIds.length > 0) {
+    // The At Depot check above, again in the UPDATE: an asset moved since the
+    // read is refused, not overwritten.
+    const shipped = await trx
+      .updateTable("customerAsset")
+      .set({
+        status: "In Service",
+        shippedDate: args.today,
+        shipmentId: args.shipmentId,
+        customerLocationId: (eb) =>
+          eb.fn.coalesce(
+            eb.val(args.customerLocationId),
+            eb.ref("customerAsset.customerLocationId")
+          ),
+        updatedBy: userId,
+        updatedAt: datetime.timestamp()
+      })
+      .where("id", "in", assetIds)
+      .where("companyId", "=", companyId)
+      .where(
+        "status",
+        "in",
+        customerAssetStatus.from("In Service", ["At Depot"])
+      )
+      .executeTakeFirst();
+    if (Number(shipped.numUpdatedRows) !== new Set(assetIds).size) {
+      throw new ValidationError({
+        message: "A unit on this shipment is not at the depot"
+      });
+    }
+  }
+}
+
+/**
+ * The void of a ship-back, in the void transaction: the jobs' assets go back
+ * At Depot. There is no ledger to reverse. The caller sets the serials back
+ * to Available.
+ */
+export async function unshipServiceUnits(
+  trx: Transaction<DB>,
+  args: { companyId: string; userId: string; salesReturnOrderLineIds: string[] }
+): Promise<void> {
+  if (args.salesReturnOrderLineIds.length === 0) return;
+  await trx
+    .updateTable("customerAsset")
+    .set({
+      status: "At Depot",
+      updatedBy: args.userId,
+      updatedAt: datetime.timestamp()
+    })
+    .where("id", "in", (eb) =>
+      eb
+        .selectFrom("serviceJob")
+        .select("customerAssetId")
+        .where("salesReturnOrderLineId", "in", args.salesReturnOrderLineIds)
+        .where("status", "!=", "Cancelled")
+        .where("customerAssetId", "is not", null)
+        .where("companyId", "=", args.companyId)
+        .$narrowType<{ customerAssetId: string }>()
+    )
+    .where("companyId", "=", args.companyId)
+    .where("status", "in", customerAssetStatus.from("At Depot"))
+    .execute();
+}
+
+/**
+ * Adds each RMA line's shipped quantity to `quantityShipped` (a void passes
+ * negative quantities; the column never goes below 0). One statement.
+ */
+export async function addReturnLineQuantityShipped(
+  trx: Transaction<DB>,
+  args: {
+    companyId: string;
+    userId: string;
+    shippedByLine: ReadonlyMap<string, number>;
+  }
+): Promise<void> {
+  const rows = [...args.shippedByLine].filter(([, quantity]) => quantity !== 0);
+  if (rows.length === 0) return;
+  const values = sql.join(
+    rows.map(([id, quantity]) => sql`(${id}, ${quantity}::numeric)`)
+  );
+  await sql`
+    UPDATE "salesReturnOrderLine" AS line
+    SET "quantityShipped" = GREATEST(0, line."quantityShipped" + v.quantity),
+      "updatedBy" = ${args.userId},
+      "updatedAt" = NOW()
+    FROM (VALUES ${values}) AS v(id, quantity)
+    WHERE line."id" = v.id AND line."companyId" = ${args.companyId}
+  `.execute(trx);
+}
+
+// Supersession pick
+
+// Picking-side supersession resolution: given a job material's item and its
+// supersession config, decide which item a pick should actually target.
+//
+// This is intentionally SEPARATE from the MRP / job-creation redirect map
+// `get_picking_schedule` mirrors this exactly.
+//
+// Dates are ISO "YYYY-MM-DD" strings; lexicographic comparison is exact for that
+// format (same convention as the shared redirect map).
+
+export type PickSupersession = {
+  supersessionMode: Database["public"]["Enums"]["supersessionMode"];
+  successorItemId: string | null;
+  successorEffectivityDate: string | null;
+  conversionFactor: number | string | null;
+};
+
+export type PickTarget =
+  | { kind: "pick"; itemId: string; factor: number }
+  | { kind: "skip" };
+
+/**
+ * The successor item id when it is effective as of `asOfDate`, else null.
+ * A null effectivity date means "effective immediately".
+ */
+export function effectiveSuccessorId(
+  ss: PickSupersession,
+  asOfDate: string
+): string | null {
+  if (!ss.successorItemId) return null;
+  if (ss.successorEffectivityDate && ss.successorEffectivityDate > asOfDate) {
+    return null;
+  }
+  return ss.successorItemId;
+}
+
+function toFactor(value: number | string | null | undefined): number {
+  const n = Number(value ?? 1);
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+
+export function pickSupersessionItemId(material: {
+  itemId: string;
+  substitutedFromItemId?: string | null;
+}): string {
+  return material.substitutedFromItemId ?? material.itemId;
+}
+
+export function resolvePickRule<R extends PickSupersession>(
+  material: { itemId: string; substitutedFromItemId?: string | null },
+  ruleByItem: Map<string, R>
+): { rule: R | undefined; swappedFromItemId: string | null } {
+  const ownRule = ruleByItem.get(material.itemId);
+  const from = material.substitutedFromItemId ?? null;
+  if (from && ownRule?.successorItemId === from) {
+    return { rule: ownRule, swappedFromItemId: null };
+  }
+  const swappedRule = from ? ruleByItem.get(from) : undefined;
+  if (swappedRule) return { rule: swappedRule, swappedFromItemId: from };
+  return { rule: ownRule, swappedFromItemId: null };
+}
+
+/**
+ * Resolve the item a pick should target for a job material.
+ *
+ * - No supersession → pick the material's own item.
+ * - `No Stock` → skip (obsolete, no successor).
+ * - `Stock Only` → pick the effective successor (never the spares-only
+ *   predecessor); skip when there is no effective successor.
+ * - `Prefer New` → pick the effective successor; fall back to the predecessor
+ * - `Consume First` → pick the predecessor; redirect to the successor ONLY when
+ *   the predecessor has no warehouse stock and an effective successor with stock
+ *
+ */
+export function resolvePickTarget(args: {
+  itemId: string;
+  substitutedFromItemId?: string | null;
+  substitutionFactor?: number | string | null;
+  supersession: PickSupersession | undefined;
+  /** predecessor has a resolvable warehouse source (non-lineside on-hand). */
+  predecessorInStock: boolean;
+  /** successor has a resolvable warehouse source (non-lineside on-hand). */
+  successorInStock: boolean;
+  asOfDate: string;
+}): PickTarget {
+  const { itemId, substitutedFromItemId, supersession: ss } = args;
+  if (!ss) return { kind: "pick", itemId, factor: 1 };
+
+  if (substitutedFromItemId) {
+    const predecessor = {
+      kind: "pick" as const,
+      itemId: substitutedFromItemId,
+      factor: 1 / toFactor(args.substitutionFactor)
+    };
+    const successor = { kind: "pick" as const, itemId, factor: 1 };
+    switch (ss.supersessionMode) {
+      case "Consume First":
+        return args.predecessorInStock ? predecessor : successor;
+      case "Prefer New":
+        return !args.successorInStock && args.predecessorInStock
+          ? predecessor
+          : successor;
+      default:
+        return successor;
+    }
+  }
+
+  const successor = effectiveSuccessorId(ss, args.asOfDate);
+  const factor = toFactor(ss.conversionFactor);
+
+  switch (ss.supersessionMode) {
+    case "No Stock":
+      return { kind: "skip" };
+    case "Stock Only":
+      return successor
+        ? { kind: "pick", itemId: successor, factor }
+        : { kind: "skip" };
+    case "Prefer New":
+      if (successor && (args.successorInStock || !args.predecessorInStock)) {
+        return { kind: "pick", itemId: successor, factor };
+      }
+      return { kind: "pick", itemId, factor: 1 };
+    case "Consume First":
+      if (successor && !args.predecessorInStock && args.successorInStock) {
+        return { kind: "pick", itemId: successor, factor };
+      }
+      return { kind: "pick", itemId, factor: 1 };
+    default:
+      return { kind: "pick", itemId, factor: 1 };
+  }
+}
+
+export type ConsumeFirstPick = {
+  item: "predecessor" | "successor";
+  quantity: number;
+};
+
+export function splitConsumeFirstPick(args: {
+  needOld: number;
+  perAssemblyOld: number;
+  newPerOld: number;
+  stagedOld: number;
+  stagedNew: number;
+  warehouseOld: number;
+  successorInStock: boolean;
+}): {
+  picks: ConsumeFirstPick[];
+  warehouseOldUsed: number;
+  stagedOldUsed: number;
+  stagedNewUsed: number;
+} {
+  const {
+    needOld,
+    perAssemblyOld,
+    stagedOld,
+    stagedNew,
+    warehouseOld,
+    successorInStock
+  } = args;
+  const newPerOld = args.newPerOld > 0 ? args.newPerOld : 1;
+  const perAssemblyNew = perAssemblyOld * newPerOld;
+  const stagedOldUsed = Math.min(
+    needOld,
+    consumableInWholeAssemblies(stagedOld, perAssemblyOld)
+  );
+  const stagedNewUsed = Math.min(
+    (needOld - stagedOldUsed) * newPerOld,
+    consumableInWholeAssemblies(stagedNew, perAssemblyNew)
+  );
+  const remaining = Math.max(
+    0,
+    needOld - stagedOldUsed - stagedNewUsed / newPerOld
+  );
+  if (remaining <= 0) {
+    return { picks: [], warehouseOldUsed: 0, stagedOldUsed, stagedNewUsed };
+  }
+
+  const usable = Math.min(
+    remaining,
+    consumableInWholeAssemblies(warehouseOld, perAssemblyOld)
+  );
+  const picks: ConsumeFirstPick[] = [];
+  if (usable > 0) picks.push({ item: "predecessor", quantity: usable });
+  const rest = remaining - usable;
+  if (rest > 0) {
+    picks.push(
+      usable > 0 || successorInStock
+        ? { item: "successor", quantity: rest * newPerOld }
+        : { item: "predecessor", quantity: rest }
+    );
+  }
+  return { picks, warehouseOldUsed: usable, stagedOldUsed, stagedNewUsed };
+}
+
+// Receipt service returns
+
+// The receipt of a Return for Service or Return for Warranty line on an RMA.
+// The unit stays the customer's: no stock ledger, no cost layer, no journal.
+// Its serial goes from Consumed to Available while it is at the depot, and is
+// Consumed again when it ships back. Each received line gets one Open service
+// job at the receiving location (the depot), and its customer asset goes At
+// Depot.
+
+type ReturnLineType = Database["public"]["Enums"]["returnType"];
+
+/** A line of one of these types is serviced, not restocked. */
+export function isServiceReturnType(returnType: ReturnLineType): boolean {
+  return (
+    returnType === "Return for Service" || returnType === "Return for Warranty"
+  );
+}
+
+/** A received Service or Warranty line, as the receipt posts it. */
+export type ServiceReturnUnit = {
+  salesReturnOrderLineId: string;
+  returnType: ReturnLineType;
+  itemId: string;
+  /** The serial received on the line, else null. */
+  trackedEntityId: string | null;
+  /** The asset the RMA line names, else null. */
+  customerAssetId: string | null;
+  problem: string | null;
+  /** The receiving location: the depot that does the work. */
+  locationId: string;
+};
+
+/**
+ * Creates the service jobs of an RMA receipt, in the posting transaction:
+ * 1. Sets every received serial Available, and skips a line that already has
+ *    a live (not Cancelled) job.
+ * 2. Finds or creates the customer asset of each received serial, and sets
+ *    every unit's asset At Depot.
+ * 3. Inserts one Open Depot job per line: Billable for Return for Service,
+ *    Warranty for Return for Warranty, with the RMA's customer, site and
+ *    contact, the line's item, serial, asset and problem, and the company's
+ *    default bill rate.
+ * 4. Writes a `Return Receipt` activity per serial with `At Depot` and the
+ *    job's id, and the serial as its output.
+ */
+export async function createServiceJobsForReturn(
+  trx: Transaction<DB>,
+  args: {
+    companyId: string;
+    userId: string;
+    today: string;
+    receiptId: string;
+    receiptReadableId: string;
+    salesReturnOrder: Pick<
+      Database["public"]["Tables"]["salesReturnOrder"]["Row"],
+      "id" | "customerId" | "customerLocationId" | "customerContactId"
+    >;
+    units: ServiceReturnUnit[];
+  }
+): Promise<void> {
+  const { companyId, userId, salesReturnOrder } = args;
+  if (args.units.length === 0) return;
+
+  // The unit is back in our hands: Available until it ships back. It has no
+  // stock ledger, so it never counts as on-hand stock.
+  const receivedSerialIds = args.units.flatMap((unit) =>
+    unit.trackedEntityId ? [unit.trackedEntityId] : []
+  );
+  if (receivedSerialIds.length > 0) {
+    await trx
+      .updateTable("trackedEntity")
+      .set({ status: "Available" })
+      .where("id", "in", receivedSerialIds)
+      .where("companyId", "=", companyId)
+      .where("status", "in", trackedEntityStatus.from("Available"))
+      .execute();
+  }
+
+  const live = await trx
+    .selectFrom("serviceJob")
+    .select("salesReturnOrderLineId")
+    .where(
+      "salesReturnOrderLineId",
+      "in",
+      args.units.map((unit) => unit.salesReturnOrderLineId)
+    )
+    .where("status", "!=", "Cancelled")
+    .where("companyId", "=", companyId)
+    .execute();
+  const hasJob = new Set(live.map((job) => job.salesReturnOrderLineId));
+  const units = args.units.filter(
+    (unit) => !hasJob.has(unit.salesReturnOrderLineId)
+  );
+  if (units.length === 0) return;
+
+  const assetBySerial = await ensureCustomerAssets(trx, {
+    companyId,
+    userId,
+    trackedEntityIds: units.flatMap((unit) =>
+      unit.trackedEntityId ? [unit.trackedEntityId] : []
+    ),
+    customerId: salesReturnOrder.customerId,
+    customerLocationId: salesReturnOrder.customerLocationId
+  });
+  const assetOf = (unit: ServiceReturnUnit) =>
+    (unit.trackedEntityId ? assetBySerial.get(unit.trackedEntityId) : null) ??
+    unit.customerAssetId;
+
+  const assetIds = [...new Set(units.flatMap((unit) => assetOf(unit) ?? []))];
+  if (assetIds.length > 0) {
+    await trx
+      .updateTable("customerAsset")
+      .set({
+        status: "At Depot",
+        updatedBy: userId,
+        updatedAt: datetime.timestamp()
+      })
+      .where("id", "in", assetIds)
+      .where("companyId", "=", companyId)
+      .where("status", "in", customerAssetStatus.from("At Depot"))
+      .execute();
+  }
+
+  // A line that names an asset but received no serial is the asset's unit.
+  const serialOfAsset = new Map<string, string>();
+  const unitAssetIds = units.flatMap((unit) =>
+    !unit.trackedEntityId && unit.customerAssetId ? [unit.customerAssetId] : []
+  );
+  if (unitAssetIds.length > 0) {
+    const assets = await trx
+      .selectFrom("customerAsset")
+      .select(["id", "trackedEntityId"])
+      .where("id", "in", unitAssetIds)
+      .where("companyId", "=", companyId)
+      .execute();
+    for (const asset of assets) {
+      serialOfAsset.set(asset.id, asset.trackedEntityId);
+    }
+  }
+
+  const numbers = await sequence.getNextSequences(
+    trx,
+    "serviceJob",
+    companyId,
+    units.length
+  );
+  // Each job bills at the company's default rate (Settings → Service).
+  const settings = await trx
+    .selectFrom("companySettings")
+    .select("serviceLaborBillRate")
+    .where("id", "=", companyId)
+    .executeTakeFirst();
+  const jobs = await trx
+    .insertInto("serviceJob")
+    .values(
+      units.map((unit, index) => {
+        const customerAssetId = assetOf(unit);
+        return {
+          serviceJobId: numbers[index]!,
+          status: "Open" as const,
+          coverage:
+            unit.returnType === "Return for Warranty"
+              ? ("Warranty" as const)
+              : ("Billable" as const),
+          workSite: "Depot" as const,
+          customerId: salesReturnOrder.customerId,
+          customerLocationId: salesReturnOrder.customerLocationId,
+          customerContactId: salesReturnOrder.customerContactId,
+          customerAssetId,
+          itemId: unit.itemId,
+          trackedEntityId:
+            unit.trackedEntityId ??
+            (customerAssetId ? serialOfAsset.get(customerAssetId) : null) ??
+            null,
+          locationId: unit.locationId,
+          salesReturnOrderLineId: unit.salesReturnOrderLineId,
+          laborBillRate: settings?.serviceLaborBillRate ?? null,
+          // The RMA line's short text, as the rich text the job holds.
+          problem: toJson(textToRichTextDoc(unit.problem)),
+          companyId,
+          createdBy: userId
+        };
+      })
+    )
+    .returning(["id", "salesReturnOrderLineId", "trackedEntityId"])
+    .execute();
+
+  const serialJobs = jobs.filter((job) => job.trackedEntityId);
+  if (serialJobs.length === 0) return;
+  const activities = await trx
+    .insertInto("trackedActivity")
+    .values(
+      serialJobs.map((job) => ({
+        type: "Return Receipt",
+        sourceDocument: "Receipt",
+        sourceDocumentId: args.receiptId,
+        sourceDocumentReadableId: args.receiptReadableId,
+        attributes: {
+          "Sales Return Order": salesReturnOrder.id,
+          Receipt: args.receiptId,
+          Employee: userId,
+          "At Depot": true,
+          "Service Job": job.id
+        },
+        companyId,
+        createdBy: userId,
+        createdAt: args.today
+      }))
+    )
+    .returning(["id", "attributes"])
+    .execute();
+  const serialOfJob = new Map(
+    serialJobs.map((job) => [job.id, job.trackedEntityId as string])
+  );
+  await trx
+    .insertInto("trackedActivityOutput")
+    .values(
+      activities.map((activity) => ({
+        trackedActivityId: activity.id,
+        trackedEntityId: serialOfJob.get(
+          (activity.attributes as Record<string, string>)["Service Job"]!
+        )!,
+        quantity: 1,
+        companyId,
+        createdBy: userId,
+        createdAt: args.today
+      }))
+    )
+    .execute();
+}
+
+/**
+ * Finds or creates one customer asset per serial (source Manual) for the
+ * RMA's customer and site. Returns the asset id per serial.
+ */
+async function ensureCustomerAssets(
+  trx: Transaction<DB>,
+  args: {
+    companyId: string;
+    userId: string;
+    trackedEntityIds: string[];
+    customerId: string;
+    customerLocationId: string | null;
+  }
+): Promise<Map<string, string>> {
+  const { companyId } = args;
+  const assetBySerial = new Map<string, string>();
+  if (args.trackedEntityIds.length === 0) return assetBySerial;
+
+  const existing = await trx
+    .selectFrom("customerAsset")
+    .select(["id", "trackedEntityId"])
+    .where("trackedEntityId", "in", args.trackedEntityIds)
+    .where("companyId", "=", companyId)
+    .execute();
+  for (const asset of existing) {
+    assetBySerial.set(asset.trackedEntityId, asset.id);
+  }
+
+  const missing = args.trackedEntityIds.filter((id) => !assetBySerial.has(id));
+  if (missing.length === 0) return assetBySerial;
+
+  const entities = await trx
+    .selectFrom("trackedEntity")
+    .select(["id", "itemId"])
+    .where("id", "in", missing)
+    .where("companyId", "=", companyId)
+    .execute();
+  const itemBySerial = new Map(entities.map((e) => [e.id, e.itemId]));
+  if (missing.some((id) => !itemBySerial.get(id))) {
+    throw new ValidationError({
+      message: "The serial has no item, so it cannot be a customer asset"
+    });
+  }
+
+  const inserted = await trx
+    .insertInto("customerAsset")
+    .values(
+      missing.map((trackedEntityId) => ({
+        trackedEntityId,
+        itemId: itemBySerial.get(trackedEntityId)!,
+        customerId: args.customerId,
+        customerLocationId: args.customerLocationId,
+        source: "Manual",
+        companyId,
+        createdBy: args.userId
+      }))
+    )
+    .returning(["id", "trackedEntityId"])
+    .execute();
+  for (const asset of inserted) {
+    assetBySerial.set(asset.trackedEntityId, asset.id);
+  }
+  return assetBySerial;
+}
+
+/**
+ * The void of an RMA receipt, in the void transaction: cancels the live jobs
+ * of the received lines and sets their assets back In Service. Refuses when a
+ * job has work on it: a status past Open, a time entry, or an issued part.
+ */
+export async function voidServiceJobsForReturn(
+  trx: Transaction<DB>,
+  args: {
+    companyId: string;
+    userId: string;
+    salesReturnOrderLineIds: string[];
+  }
+): Promise<void> {
+  const { companyId, userId } = args;
+  if (args.salesReturnOrderLineIds.length === 0) return;
+
+  const jobs = await trx
+    .selectFrom("serviceJob")
+    .select(["id", "serviceJobId", "status", "customerAssetId"])
+    .where("salesReturnOrderLineId", "in", args.salesReturnOrderLineIds)
+    .where("status", "!=", "Cancelled")
+    .where("companyId", "=", companyId)
+    .forUpdate()
+    .execute();
+  if (jobs.length === 0) return;
+  const jobIds = jobs.map((job) => job.id);
+
+  const [time, parts] = await Promise.all([
+    trx
+      .selectFrom("serviceJobTime")
+      .select("serviceJobId")
+      .where("serviceJobId", "in", jobIds)
+      .where("companyId", "=", companyId)
+      .execute(),
+    trx
+      .selectFrom("serviceJobItem")
+      .select("serviceJobId")
+      .where("serviceJobId", "in", jobIds)
+      .where("lineType", "=", "Part")
+      .where("companyId", "=", companyId)
+      .execute()
+  ]);
+  const worked = new Set([
+    ...time.map((row) => row.serviceJobId),
+    ...parts.map((row) => row.serviceJobId)
+  ]);
+  const busy = jobs.find((job) => job.status !== "Open" || worked.has(job.id));
+  if (busy) {
+    throw new ValidationError({
+      message: `Service job ${busy.serviceJobId} has work on it. Cancel the job first.`
+    });
+  }
+
+  const now = datetime.timestamp();
+  await trx
+    .updateTable("serviceJob")
+    .set({ status: "Cancelled", updatedBy: userId, updatedAt: now })
+    .where("id", "in", jobIds)
+    .where("companyId", "=", companyId)
+    .where("status", "in", serviceJobStatus.from("Cancelled", ["Open"]))
+    .execute();
+  const assetIds = jobs.flatMap((job) => job.customerAssetId ?? []);
+  if (assetIds.length > 0) {
+    await trx
+      .updateTable("customerAsset")
+      .set({ status: "In Service", updatedBy: userId, updatedAt: now })
+      .where("id", "in", assetIds)
+      .where(
+        "status",
+        "in",
+        customerAssetStatus.from("In Service", ["At Depot"])
+      )
+      .where("companyId", "=", companyId)
+      .execute();
   }
 }

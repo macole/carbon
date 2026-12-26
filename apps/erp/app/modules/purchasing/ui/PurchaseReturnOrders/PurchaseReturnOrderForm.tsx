@@ -2,7 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { useCarbon } from "@carbon/auth";
+import { Permissions } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -12,13 +12,10 @@ import {
   CardHeader,
   CardTitle,
   cn,
-  toast,
-  toastError,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
-import { flushSync } from "react-dom";
 import type { z } from "zod";
 import {
   Currency,
@@ -34,11 +31,12 @@ import {
   SupplierLocation
 } from "~/components/Form";
 import { usePermissions, useRouteData } from "~/hooks";
-import { path } from "~/utils/path";
 import {
   isPurchaseReturnOrderLocked,
   purchaseReturnOrderValidator
-} from "../../purchasing.models";
+} from "~/modules/purchasing/purchasing.models";
+import { useSupplierAutofill } from "~/modules/purchasing/ui/Supplier/useSupplierAutofill";
+import { path } from "~/utils/path";
 
 type PurchaseReturnOrderFormValues = z.infer<
   typeof purchaseReturnOrderValidator
@@ -53,7 +51,6 @@ const PurchaseReturnOrderForm = ({
 }: PurchaseReturnOrderFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const { carbon } = useCarbon();
   const [supplier, setSupplier] = useState<{
     id: string | undefined;
     currencyCode: string | undefined;
@@ -75,50 +72,17 @@ const PurchaseReturnOrderForm = ({
     routeData?.purchaseReturnOrder?.status
   );
 
-  const onSupplierChange = async (
-    newValue: {
-      value: string | undefined;
-    } | null
-  ) => {
-    if (!carbon) {
-      toast.error(t`Carbon client not found`);
-      return;
-    }
-
-    if (newValue?.value) {
-      flushSync(() => {
-        // update the supplier immediately
-        setSupplier({
-          id: newValue?.value,
-          currencyCode: undefined,
-          supplierContactId: undefined,
-          supplierLocationId: undefined
-        });
-      });
-
-      const { data, error } = await carbon
-        ?.from("supplier")
-        .select("currencyCode, purchasingContactId")
-        .eq("id", newValue.value)
-        .single();
-      if (error) {
-        toastError(t`Error fetching supplier data`, error);
-      } else {
-        setSupplier((prev) => ({
-          ...prev,
-          currencyCode: data.currencyCode ?? undefined,
-          supplierContactId: data.purchasingContactId ?? undefined
-        }));
-      }
-    } else {
-      setSupplier({
-        id: undefined,
-        currencyCode: undefined,
-        supplierContactId: undefined,
-        supplierLocationId: undefined
-      });
-    }
+  // Picking a supplier clears the fields that belong to the previous one;
+  // the supplier's currency and contact then fill in.
+  const onSupplierChange = (newValue: { value: string | undefined } | null) => {
+    setSupplier({
+      id: newValue?.value,
+      currencyCode: undefined,
+      supplierContactId: undefined,
+      supplierLocationId: undefined
+    });
   };
+  const supplierAutofill = useSupplierAutofill(supplier, setSupplier);
 
   return (
     <Card>
@@ -169,6 +133,7 @@ const PurchaseReturnOrderForm = ({
                 autoFocus={!isEditing}
                 name="supplierId"
                 label={t`Supplier`}
+                isLoading={supplierAutofill.isFetching}
                 onChange={onSupplierChange}
               />
               <Input
@@ -225,8 +190,8 @@ const PurchaseReturnOrderForm = ({
           <Submit
             isDisabled={
               isEditing
-                ? !permissions.has({ "purchasing.returns": "Edit" })
-                : !permissions.has({ "purchasing.returns": "Create" })
+                ? !permissions.has(Permissions.Purchasing.Returns.Edit)
+                : !permissions.has(Permissions.Purchasing.Returns.Create)
             }
           >
             <Trans>Save</Trans>

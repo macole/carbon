@@ -18,6 +18,7 @@
  */
 
 import { DOCS_URL } from "@carbon/content/links";
+import { PAGES } from "@carbon/database/access";
 import toolMetadataJson from "./tool-metadata.json";
 
 type ToolSummary = {
@@ -53,7 +54,7 @@ export const MARKETING_URL = "https://carbon.ms";
 export const REPOSITORY_URL = "https://github.com/crbnos/carbon";
 
 /**
- * The four tools the server registers. Carbon publishes meta-tools rather than
+ * The five tools the server registers. Carbon publishes meta-tools rather than
  * ~1,400 flat ones: a client that loaded every ERP operation as a tool would
  * spend its whole context on definitions before doing any work.
  */
@@ -71,15 +72,21 @@ const TOOLS = [
     readOnly: true
   },
   {
-    name: "call_tool",
+    name: "call_read_tool",
     description:
-      "Call a READ or WRITE operation by name with its arguments, optionally returning only the named fields of each row. Lists come back as CSV. The company and user are taken from the credential, never from the arguments.",
+      "Call a READ operation by name with its arguments, optionally returning only the named fields of each row. Lists come back as CSV. The company and user are taken from the credential, never from the arguments. It refuses WRITE and DESTRUCTIVE operations, so a client can run it without asking.",
+    readOnly: true
+  },
+  {
+    name: "call_write_tool",
+    description:
+      "Call a WRITE operation (one that creates or changes) by name with its arguments, exactly as call_read_tool does. call_read_tool refuses these, so a client can ask before one runs.",
     readOnly: false
   },
   {
     name: "call_destructive_tool",
     description:
-      "Call a DESTRUCTIVE operation (one that deletes or removes) by name with its arguments, exactly as call_tool does. call_tool refuses these, so a client can ask before one runs.",
+      "Call a DESTRUCTIVE operation (one that deletes or removes) by name with its arguments, exactly as call_read_tool does. The other call tools refuse these, so a client can ask before one runs.",
     readOnly: false
   }
 ] as const;
@@ -91,6 +98,28 @@ const MODULES = [
 const CLASSIFICATIONS = [
   ...new Set(toolMetadata.tools.map((tool) => tool.classification))
 ].sort();
+
+/** `A, B and C`. */
+const listed = (items: readonly string[]) =>
+  items.length < 2
+    ? items.join("")
+    : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+
+/** The pages whose records RLS reads on that page only (`privateReads`). */
+const PRIVATE_READ_PAGES = PAGES.filter((page) => "privateReads" in page).map(
+  (page) => page.label
+);
+
+/** The pages whose record tools check that page only (`exactReads`). */
+const EXACT_READ_PAGES = PAGES.filter((page) => "exactReads" in page).map(
+  (page) => page.label
+);
+
+const SCOPE_MODEL = [
+  "A key is scoped to one company and to explicit page permissions (View, Create, Edit or Full on each page).",
+  `Row-level security in the database checks each table's module, except the records of ${listed(PRIVATE_READ_PAGES)}, which it reads on that exact page only.`,
+  `The record tools of ${listed(EXACT_READ_PAGES)} also check that exact page.`
+].join(" ");
 
 /**
  * Build the manifest for a given origin.
@@ -139,13 +168,12 @@ export function buildMcpManifest(origin: string) {
           /** RFC 9728 metadata, served by this same app. */
           protectedResourceMetadata: `${origin}/.well-known/oauth-protected-resource`,
           authorizationServerMetadata: `${origin}/.well-known/oauth-authorization-server`,
-          scopeModel:
-            "A key is scoped to one company and to explicit page permissions (View, Create, Edit or Full on each page); row-level security in the database enforces the same boundary as the app."
+          scopeModel: SCOPE_MODEL
         },
         tools: TOOLS,
         operations: {
           description:
-            "search_tools, describe_tool, call_tool and call_destructive_tool reach every ERP operation Carbon exposes, each classified READ, WRITE or DESTRUCTIVE.",
+            "search_tools, describe_tool, call_read_tool, call_write_tool and call_destructive_tool reach every ERP operation Carbon exposes, each classified READ, WRITE or DESTRUCTIVE and run by the call tool of its classification.",
           total: toolMetadata.totalTools,
           modules: MODULES,
           classifications: CLASSIFICATIONS

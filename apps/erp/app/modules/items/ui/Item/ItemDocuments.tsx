@@ -35,7 +35,8 @@ import {
   toast,
   toastError
 } from "@carbon/react";
-import { MODEL_RAW_KEEP_MAX_BYTES, requireAffected } from "@carbon/utils";
+import { MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils/const";
+import { requireAffected } from "@carbon/utils/require-affected";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { FileObject } from "@supabase/storage-js";
 import type { ChangeEvent } from "react";
@@ -51,12 +52,12 @@ import {
 } from "~/components";
 import DocumentIcon from "~/components/DocumentIcon";
 import { useFileUpload, usePermissions, useUser } from "~/hooks";
+import type { ItemFile } from "~/modules/items/types";
 import type { ItemType, OptimisticFileObject } from "~/modules/shared/types";
 import type { ModelUpload } from "~/types";
 import { downloadModelFile } from "~/utils/download";
 import { path } from "~/utils/path";
 import { stripSpecialCharacters } from "~/utils/string";
-import type { ItemFile } from "../../types";
 
 const logger = getLogger("erp", "itemdocuments");
 
@@ -156,9 +157,11 @@ const ItemDocuments = ({
                 <Tr>
                   <Td>
                     <HStack>
-                      <LuAxis3D className="text-emerald-500 w-6 h-6" />
+                      <LuAxis3D className="text-emerald-500 w-6 h-6 shrink-0" />
                       <Hyperlink target="_blank" to={getModelPath(modelUpload)}>
-                        {modelUpload.modelName}
+                        <span className="min-w-0 [overflow-wrap:anywhere]">
+                          {modelUpload.modelName}
+                        </span>
                       </Hyperlink>
                       <ModelOptimizedIndicator
                         modelPath={modelUpload.modelPath}

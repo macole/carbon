@@ -6,11 +6,13 @@ import { error, notFound } from "@carbon/auth";
 import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { Permissions } from "@carbon/database/access";
+import { getSalesOrderLinePartNumber } from "@carbon/documents/utils";
 import { validator } from "@carbon/form";
 import { getLogger } from "@carbon/logger";
 import type { JSONContent } from "@carbon/react";
 import { Card, CardHeader, CardTitle, RecordOutlet } from "@carbon/react";
-import { redirect } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Fragment, Suspense } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -51,7 +53,7 @@ const logger = getLogger("erp", "sales-order-line-details");
 export async function loader({ request, params }: LoaderFunctionArgs) {
   const { companyId } = await authorize(
     request,
-    { "sales.salesOrders": "View" },
+    Permissions.Sales.SalesOrders.View,
     { bypassRls: true }
   );
 
@@ -180,6 +182,7 @@ export default function EditSalesOrderLineRoute() {
         key={initialValues.id}
         // @ts-expect-error
         initialValues={initialValues}
+        partNumber={getSalesOrderLinePartNumber(line)}
       />
 
       <OpportunityLineNotes
@@ -252,7 +255,7 @@ export default function EditSalesOrderLineRoute() {
       </DeferredFiles>
       <CadModel
         isReadOnly={
-          isReadOnly || !permissions.has({ "sales.salesOrders": "Edit" })
+          isReadOnly || !permissions.has(Permissions.Sales.SalesOrders.Edit)
         }
         metadata={{
           salesOrderLineId: line?.id ?? undefined,

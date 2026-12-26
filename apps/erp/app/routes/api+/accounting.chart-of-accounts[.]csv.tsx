@@ -6,6 +6,7 @@
 // chart in the columns the import reads.
 
 import { authorize } from "@carbon/auth/auth.server";
+import { Permissions } from "@carbon/database/access";
 import { loadAccountImportContext } from "@carbon/database/account-import-reads";
 import { CSV_CONTENT_TYPE, encodeCsv } from "@carbon/files/csv";
 import { getLogger } from "@carbon/logger";
@@ -13,15 +14,16 @@ import type { LoaderFunctionArgs } from "react-router";
 import {
   CHART_CSV_COLUMNS,
   chartTemplate
-} from "~/modules/accounting/account-import-csv";
+} from "~/modules/accounting/accounting.utils";
 import { getDatabaseClient } from "~/services/database.server";
 
 const logger = getLogger("erp", "accounting", "chart-of-accounts-csv");
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { companyId, companyGroupId } = await authorize(request, {
-    "accounting.chartOfAccounts": "View"
-  });
+  const { companyId, companyGroupId } = await authorize(
+    request,
+    Permissions.Accounting.ChartOfAccounts.View
+  );
 
   let csv: string;
   try {

@@ -3,6 +3,9 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 import { useCarbon } from "@carbon/auth";
+import type { Database } from "@carbon/database";
+import { Permissions } from "@carbon/database/access";
+import { round } from "@carbon/database/precision";
 import { getLogger } from "@carbon/logger";
 import {
   Card,
@@ -20,14 +23,13 @@ import {
   toastError,
   VStack
 } from "@carbon/react";
-import type { TaxPair } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import type { TaxPair } from "@carbon/utils/tax";
 import {
-  INPUT_FORMAT,
-  round,
   taxableBase,
   taxPairFromAmount,
   taxPairFromPercent
-} from "@carbon/utils";
+} from "@carbon/utils/tax";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router";
@@ -39,22 +41,29 @@ import {
 } from "~/components/Form/RecoverableTax";
 import { useTaxCodes } from "~/components/Form/TaxCode";
 import { useUnitOfMeasure } from "~/components/Form/UnitOfMeasure";
+import Money from "~/components/Money";
 import {
   useCurrencyDecimals,
-  useCurrencyFormatter,
   usePermissions,
   useRouteData,
-  useUser
+  useUser,
+  useOwnEdits,
+  useSaveQueue
 } from "~/hooks";
 import type { LineTaxDecision } from "~/modules/accounting/accounting.utils";
-import { path } from "~/utils/path";
 import type {
   SupplierQuote,
   SupplierQuoteLine,
   SupplierQuoteLinePrice
-} from "../../types";
+} from "~/modules/purchasing/types";
+import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "supplierquotelinepricing");
+
+type PriceInsert =
+  Database["public"]["Tables"]["supplierQuoteLinePrice"]["Insert"];
+type PriceUpdate =
+  Database["public"]["Tables"]["supplierQuoteLinePrice"]["Update"];
 
 const SupplierQuoteLinePricing = ({
   line,
@@ -79,12 +88,15 @@ const SupplierQuoteLinePricing = ({
     prices: pricesByQuantity
   });
 
+  // The page's prices can be older than one typed here.
+  const { keep: keepEdit, merge: mergeLoaded } =
+    useOwnEdits<SupplierQuoteLinePrice>(lineId);
   useEffect(() => {
     setEditableFields((prev) => ({
       ...prev,
-      prices: pricesByQuantity
+      prices: mergeLoaded(pricesByQuantity)
     }));
-  }, [pricesByQuantity]);
+  }, [pricesByQuantity, mergeLoaded]);
 
   const routeData = useRouteData<{
     quote: SupplierQuote;
@@ -101,10 +113,11 @@ const SupplierQuoteLinePricing = ({
   );
   const isReverseCharge = useIsReverseCharge();
   const isEditable =
-    permissions.has({ "purchasing.supplierQuotes": "Edit" }) &&
+    permissions.has(Permissions.Purchasing.SupplierQuotes.Edit) &&
     ["Draft"].includes(routeData?.quote?.status ?? "");
 
   const { carbon } = useCarbon();
+  const { save, isSaving } = useSaveQueue();
   const { id: userId, company } = useUser();
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   // The loader's currency row first — correct on first paint; the hook covers
@@ -114,39 +127,35 @@ const SupplierQuoteLinePricing = ({
   const currencyDecimals =
     routeData?.presentationCurrency?.decimalPlaces ?? configuredDecimals;
 
-  const formatter = useCurrencyFormatter();
-  // The inventory-unit price (unitPrice / conversionFactor) is a RATE, not a
-  // settlement amount — `formatter` above is also used for an extended total
-  // (unitPrice*qty + shipping + tax), so it can't just take rate:true.
-  const inventoryPriceFormatter = useCurrencyFormatter({ rate: true });
-  const presentationCurrencyFormatter = useCurrencyFormatter({
-    currency: quoteCurrency
-  });
-
   /** One writer for every price-break field. The optimistic patch, the
    *  insert-or-update branch and the rollback are identical whichever field
    *  moved, so they live here once; callers say WHAT changed, not how to save
    *  it. */
   const onUpdateFields = useCallback(
-    async (quantity: number, patch: Partial<SupplierQuoteLinePrice>) => {
+    async (quantity: number, patch: PriceUpdate) => {
       const hasPrice = !!editableFields.prices[quantity];
 
       const oldPrices = { ...editableFields.prices };
       const newPrices = { ...oldPrices };
+      // The new break's own columns: the database computes the rest (the
+      // extended price, the converted amounts) and refuses a value for them.
+      const created: PriceInsert = {
+        supplierQuoteId: id,
+        supplierQuoteLineId: lineId,
+        quantity,
+        leadTime: 0,
+        exchangeRate: exchangeRate ?? 1,
+        supplierUnitPrice: 0,
+        supplierShippingCost: 0,
+        supplierTaxAmount: 0,
+        taxCodeId: defaultTaxCodeId,
+        taxPercent: defaultTaxPercent,
+        createdBy: userId,
+        ...patch,
+        companyId: company.id
+      };
       if (!hasPrice) {
-        newPrices[quantity] = {
-          supplierQuoteId: id,
-          supplierQuoteLineId: lineId,
-          quantity,
-          leadTime: 0,
-          exchangeRate: exchangeRate ?? 1,
-          supplierUnitPrice: 0,
-          supplierShippingCost: 0,
-          supplierTaxAmount: 0,
-          taxCodeId: defaultTaxCodeId,
-          taxPercent: defaultTaxPercent,
-          createdBy: userId
-        } as unknown as SupplierQuoteLinePrice;
+        newPrices[quantity] = created as unknown as SupplierQuoteLinePrice;
       }
       newPrices[quantity] = { ...newPrices[quantity], ...patch };
       // A supplier charges no tax on a reverse charge; posting refuses it.
@@ -180,18 +189,21 @@ const SupplierQuoteLinePricing = ({
         ...prev,
         prices: newPrices
       }));
+      keepEdit(quantity, newPrices[quantity]);
 
       if (hasPrice) {
-        const update = await carbon
-          ?.from("supplierQuoteLinePrice")
-          .update({
-            ...patch,
-            supplierQuoteLineId: lineId,
-            quantity,
-            updatedBy: userId
-          })
-          .eq("supplierQuoteLineId", lineId)
-          .eq("quantity", quantity);
+        const update = await save(async () =>
+          carbon
+            ?.from("supplierQuoteLinePrice")
+            .update({
+              ...patch,
+              supplierQuoteLineId: lineId,
+              quantity,
+              updatedBy: userId
+            })
+            .eq("supplierQuoteLineId", lineId)
+            .eq("quantity", quantity)
+        );
 
         if (update?.error) {
           logger.error("Failed to update a supplier quote line price", {
@@ -200,14 +212,18 @@ const SupplierQuoteLinePricing = ({
             error: update.error
           });
           toastError(t`Failed to update supplier quote line`, update.error);
+          keepEdit(quantity, oldPrices[quantity]);
           setEditableFields((prev) => ({ ...prev, prices: oldPrices }));
         }
       } else {
-        const insert = await carbon?.from("supplierQuoteLinePrice").insert({
-          ...newPrices[quantity],
-          supplierQuoteLineId: lineId,
-          quantity
-        });
+        const insert = await save(async () =>
+          carbon?.from("supplierQuoteLinePrice").insert({
+            ...created,
+            supplierTaxAmount: newPrices[quantity].supplierTaxAmount,
+            supplierQuoteLineId: lineId,
+            quantity
+          })
+        );
 
         if (insert?.error) {
           logger.error("Failed to insert a supplier quote line price", {
@@ -216,6 +232,7 @@ const SupplierQuoteLinePricing = ({
             error: insert.error
           });
           toastError(t`Failed to insert supplier quote line`, insert.error);
+          keepEdit(quantity, undefined);
           setEditableFields((prev) => ({ ...prev, prices: oldPrices }));
         }
       }
@@ -226,7 +243,10 @@ const SupplierQuoteLinePricing = ({
       lineId,
       exchangeRate,
       userId,
+      company.id,
       carbon,
+      save,
+      keepEdit,
       t,
       defaultTaxCodeId,
       defaultTaxPercent,
@@ -302,7 +322,7 @@ const SupplierQuoteLinePricing = ({
   const unitOfMeasures = useUnitOfMeasure();
 
   return (
-    <Card>
+    <Card aria-busy={isSaving || undefined}>
       <CardHeader>
         <CardTitle>
           <Trans>Prices</Trans>
@@ -408,9 +428,11 @@ const SupplierQuoteLinePricing = ({
                   <Td key={index} className="group-hover:bg-muted/50">
                     <VStack spacing={0}>
                       <span>
-                        {inventoryPriceFormatter.format(
-                          price / (line.conversionFactor ?? 1)
-                        )}
+                        <Money
+                          value={price / (line.conversionFactor ?? 1)}
+                          currency={baseCurrency}
+                          rate
+                        />
                       </span>
                     </VStack>
                   </Td>
@@ -568,7 +590,9 @@ const SupplierQuoteLinePricing = ({
                 return (
                   <Td key={index} className="group-hover:bg-muted/50">
                     <VStack spacing={0}>
-                      <span>{presentationCurrencyFormatter.format(price)}</span>
+                      <span>
+                        <Money value={price} currency={quoteCurrency} />
+                      </span>
                     </VStack>
                   </Td>
                 );
@@ -619,7 +643,9 @@ const SupplierQuoteLinePricing = ({
                     return (
                       <Td key={index} className="group-hover:bg-muted/50">
                         <VStack spacing={0}>
-                          <span>{formatter.format(price)}</span>
+                          <span>
+                            <Money value={price} currency={baseCurrency} />
+                          </span>
                         </VStack>
                       </Td>
                     );
