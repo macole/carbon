@@ -56,3 +56,4 @@ Academy アプリは研修用の動画レッスン置き場です。製品の柱
 
 - 仕組み: [02-architecture.md](./02-architecture.md)
 - リポジトリ: [03-repository.md](./03-repository.md)
+- 通常の MES との違い: [14-mes-and-carbon.md](./14-mes-and-carbon.md)

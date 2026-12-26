@@ -22,6 +22,7 @@
 | MES の現場サービス | `apps/mes/app/services/` |
 | MES のジョブ操作画面 | `apps/mes/app/components/JobOperation/` |
 | MES から ERP への書き込み | `apps/mes/app/services/erp.ts` |
+| 通常の MES との違い | `docs-ja/14-mes-and-carbon.md` |
 | Assembler | `apps/assembler/AGENTS.md` |
 
 ## データ

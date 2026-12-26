@@ -40,7 +40,7 @@
 - 品質イシュー、サービスジョブ、タイムシート、保全
 - コンソールモードと PIN
 
-ジョブ操作画面の規約は `apps/mes/app/components/JobOperation/AGENTS.md` です。製造の共有ロジックは `packages/lib/src/production/` にあります。
+ジョブ操作画面の規約は `apps/mes/app/components/JobOperation/AGENTS.md` です。製造の共有ロジックは `packages/lib/src/production/` にあります。通常の MES との違いは [14-mes-and-carbon.md](./14-mes-and-carbon.md) です。
 
 コンソールでは、端末アカウントは従業員のまま、PIN で入ったオペレーターの権限で操作します。詳細は [08-platform.md](./08-platform.md) です。
 

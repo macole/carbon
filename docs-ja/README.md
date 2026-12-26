@@ -23,6 +23,7 @@
 | 11 | [11-licensing.md](./11-licensing.md) | AGPL と商用ライセンス |
 | 12 | [12-glossary.md](./12-glossary.md) | 用語集 |
 | 13 | [13-source-map.md](./13-source-map.md) | 調べたいときの入口ファイル |
+| 14 | [14-mes-and-carbon.md](./14-mes-and-carbon.md) | 通常の MES と Carbon の違い |
 
 ## 関連する既存資料
 
